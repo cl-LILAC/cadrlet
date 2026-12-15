@@ -112,7 +112,7 @@
   (seed-demo-store st)
   (dolist (th '(:amber :paper :slate))
     (setf (app-theme app) th)
-    (dolist (rm '(:desk :terminal :transcript :listener :notebook :field))
+    (dolist (rm '(:desk :terminal :transcript :listener :notebook :field :docs))
       (setf (app-room app) rm)
       (check (format nil "render-~A-~A" rm th)
              (progn
@@ -125,9 +125,36 @@
                  (:transcript (render-transcript app))
                  (:listener   (render-listener app))
                  (:notebook   (render-notebook app))
-                 (:field      (render-field app)))
+                 (:field      (render-field app))
+                 (:docs       (render-docs app)))
                (render-bottom-bar app)
                (> (length (grid-diff-ansi (app-grid app))) 0)))))
+  ;; Verify all 7 F7 Docs chapters render cleanly and ? context-jumps cleanly
+  (dotimes (i (length *docs-topics*))
+    (setf (app-room app) :docs (app-docs-topic app) i (app-docs-scroll app) 0)
+    (check (format nil "render-docs-topic-~D" i) (progn (render-docs app) t)))
+  (setf (app-room app) :field (app-prev-room app) nil)
+  (open-context-docs app)
+  (check "context-docs-jump" (and (eq (app-room app) :docs)
+                                  (eq (app-prev-room app) :field)
+                                  (= (app-docs-topic app) 6)))
+  ;; Verify fuzzy matcher + overlay render
+  (check "fuzzy-score-subseq" (and (integerp (fuzzy-score "cdr" "cadrlet agy @steam-machine1"))
+                                   (null (fuzzy-score "zzz" "cadrlet agy"))))
+  (open-fuzzy-picker app)
+  (setf (app-fuzzy-query app) "swy")
+  (check "fuzzy-matches-switchyard"
+         (and (= (length (fuzzy-matches app)) 1)
+              (string= (agent-space-name (first (fuzzy-matches app))) "switchyard")))
+  (check "render-fuzzy-overlay" (progn (render-fuzzy-overlay app) t))
+  (setf (app-fuzzy-open app) nil)
+  ;; Verify stable selected-key survives sort-agents! when idle -> blocked
+  (let ((target (third (store-agents st)))) ; switchyard #201 (idle)
+    (select-agent app target)
+    (setf (agent-state target) "blocked" (agent-attention target) t)
+    (sort-agents! st)
+    (check "stable-focus-after-resort"
+           (eq (current-agent app) target))))
   ;; Overlays: jump-mode, interactor-open, restart-cond, f12-open
   (setf (app-room app) :desk (app-jump-mode app) t (app-interactor-open app) t)
   (check "render-overlays-1" (progn (render-desk app) (render-bottom-bar app) t))

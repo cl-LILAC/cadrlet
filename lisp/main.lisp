@@ -30,8 +30,8 @@
   (format t "  --demo             Launch with built-in offline demo data~%")
   (format t "  --version          Print version and exit~%")
   (format t "  --help             Show this help~%~%")
-  (format t "Keys: F1 Desk  F2 Term  F3 Transcript  F4 Listener  F5 Notebook  F6 Field~%")
-  (format t "      F8 Sizing  F9 Theme  F12 Escape  Alt+A Blocked  Alt+; Return  : Interactor  g Jump~%"))
+  (format t "Keys: F1 Desk  F2 Term  F3 Log  F4 Lisp  F5 Note  F6 HW  F7 Docs~%")
+  (format t "      F8 Sizing  F9 Theme  F12 Escape  Alt+A Blocked  Alt+; Return  : Interactor  ? Docs~%"))
 
 (defun parse-theme-arg (s)
   (cond

@@ -18,7 +18,11 @@
    (theme            :initarg :theme :initform :amber :accessor app-theme)
    (running          :initform t     :accessor app-running)
    (selected-idx     :initform 0     :accessor app-selected-idx)
+   (selected-key     :initform nil   :accessor app-selected-key)
    (jump-mode        :initform nil   :accessor app-jump-mode)
+   (fuzzy-open       :initform nil   :accessor app-fuzzy-open)
+   (fuzzy-query      :initform ""    :accessor app-fuzzy-query)
+   (fuzzy-sel        :initform 0     :accessor app-fuzzy-sel)
    (interactor-open  :initform nil   :accessor app-interactor-open)
    (interactor-buf   :initform ""    :accessor app-interactor-buf)
    (last-echo        :initform "(cadrlet:ready)" :accessor app-last-echo)
@@ -45,18 +49,47 @@
    (serial-dev       :initform nil   :accessor app-serial-dev)
    (serial-lines     :initform (list "USB-serial idle. Press [c] to connect /dev/ttyUSB0 (115200 8N1).") :accessor app-serial-lines)
    (serial-input     :initform ""    :accessor app-serial-input)
+   ;; F7 Docs (Document Examiner)
+   (docs-topic       :initform 0     :accessor app-docs-topic)
+   (docs-scroll      :initform 0     :accessor app-docs-scroll)
    (dirty            :initform t     :accessor app-dirty)))
 
 (defun sync-globals (app)
   (let* ((st (app-store app))
          (ags (store-agents st))
-         (idx (max 0 (min (max 0 (1- (length ags))) (app-selected-idx app)))))
+         (key (app-selected-key app))
+         (key-pos (when (and key ags)
+                    (position key ags :key #'agent-key :test #'equal)))
+         (idx (cond
+                (key-pos key-pos)
+                (ags (max 0 (min (1- (length ags)) (app-selected-idx app))))
+                (t 0)))
+         (cur (when ags (nth idx ags))))
     (setf (app-selected-idx app) idx
+          (app-selected-key app) (when cur (agent-key cur))
           *app* app
           *hosts* (store-hosts st)
           *agents* ags
           *inbox* (store-questions st)
-          *current* (when ags (nth idx ags)))))
+          *current* cur)))
+
+(defun select-agent (app agent)
+  (when agent
+    (let ((pos (position (agent-key agent) (store-agents (app-store app))
+                         :key #'agent-key :test #'equal)))
+      (setf (app-selected-key app) (agent-key agent)
+            (app-selected-idx app) (or pos 0)
+            (app-dirty app) t))))
+
+(defun select-agent-at (app idx)
+  (let* ((ags (store-agents (app-store app)))
+         (n (length ags)))
+    (when (> n 0)
+      (let* ((i (mod idx n))
+             (a (nth i ags)))
+        (setf (app-selected-idx app) i
+              (app-selected-key app) (agent-key a)
+              (app-dirty app) t)))))
 
 (defun current-agent (app)
   (sync-globals app)
@@ -90,7 +123,7 @@
   theme)
 
 (defun goto-room (r)
-  (when (and *app* (member r '(:desk :terminal :transcript :listener :notebook :field)))
+  (when (and *app* (member r '(:desk :terminal :transcript :listener :notebook :field :docs)))
     (switch-room *app* r))
   r)
 
@@ -116,8 +149,7 @@
   (when *app*
     (let ((a (or agent (current-agent *app*))))
       (when a
-        (let ((pos (position a (store-agents (app-store *app*)))))
-          (when pos (setf (app-selected-idx *app*) pos)))
+        (select-agent *app* a)
         (switch-room *app* :terminal)
         a))))
 
@@ -243,9 +275,8 @@
               (app-dirty app) t)
         (let* ((cur (current-agent app))
                (pos (position cur bl))
-               (next (nth (if pos (mod (1+ pos) (length bl)) 0) bl))
-               (all-idx (position next (store-agents (app-store app)))))
-          (when all-idx (setf (app-selected-idx app) all-idx))
+               (next (nth (if pos (mod (1+ pos) (length bl)) 0) bl)))
+          (select-agent app next)
           (setf (app-last-echo app) (format nil "(focus-agent #~D)" (agent-session-id next)))
           (switch-room app :desk :remember-return (not (eq (app-room app) :desk)))))))
 
@@ -294,10 +325,11 @@
 (defparameter *room-tabs*
   '((:desk       "F1" "DESK")
     (:terminal   "F2" "TERM")
-    (:transcript "F3" "TRANSCRIPT")
-    (:listener   "F4" "LISTENER")
-    (:notebook   "F5" "NOTEBOOK")
-    (:field      "F6" "FIELD")))
+    (:transcript "F3" "LOG")
+    (:listener   "F4" "LISP")
+    (:notebook   "F5" "NOTE")
+    (:field      "F6" "HW")
+    (:docs       "F7" "DOCS")))
 
 (defun render-top-bar (app)
   (let* ((g (app-grid app))
@@ -338,7 +370,7 @@
         (let ((bl (blocked-agents)))
           (multiple-value-bind (wstr wcol)
               (cond
-                ((and (app-prev-room app) (eq (app-room app) :desk))
+                ((and (app-prev-room app) (member (app-room app) '(:desk :docs)))
                  (values (format nil "↩ ~A [Alt+;]" (symbol-name (app-prev-room app))) cyan))
                 ((> (length bl) 0)
                  (let ((a (first bl)))
@@ -386,11 +418,11 @@
       ((eq (app-room app) :terminal)
        (grid-fill g y 0 cols bar-bg fg)
        (grid-put g y 1 "F2" cyan bar-bg +attr-bold+)
-       (grid-put g y 4 "PASSTHROUGH -> side2d   F1-F6 rooms   F8 sizing   F9 theme   F12 cockpit" dim bar-bg 0 (- cols 4)))
+       (grid-put g y 4 "PASSTHROUGH -> side2d   F1-F7 rooms   F8 sizing   F9 theme   F12 cockpit" dim bar-bg 0 (- cols 4)))
       (t
        (grid-fill g y 0 cols bar-bg fg)
        (grid-put g y 1 "λ>" cyan bar-bg +attr-bold+)
-       (let* ((hints ": interactor  g jump  a blocked  j/k nav  F9 theme  q quit")
+       (let* ((hints "/ fuzzy  : interactor  g jump  a blocked  ? docs  F9 theme  q quit")
               (echo (app-last-echo app))
               (ex (- cols (length echo) 1)))
          (grid-put g y 4 hints dim bar-bg 0 (max 10 (- ex 5)))
@@ -933,6 +965,349 @@
         (grid-put g iy rx "ser>" amber bg +attr-bold+)
         (grid-put g iy (+ rx 5) (app-serial-input app) fg-s bg 0 (- rw 6))))))
 
+;;; ============================================================================
+;;; Room F7: Document Examiner (Built-in Interactive Manual)
+;;; ============================================================================
+
+(defparameter *docs-topics*
+  (list
+   (cons "1. Quick Start & Mental Model"
+         (list
+          "cadrlet is a single persistent Common Lisp (SBCL) console cockpit talking"
+          "directly to side2d over side2.phone.v1 (WebSocket JSON via side2ctl ws-serve)."
+          ""
+          "TWO KEYBOARD MODES:"
+          "  1) Cockpit Navigation (F1 Desk, F3 Log, F6 HW, F7 Docs):"
+          "     Single-key ergonomics (j/k, Enter, g jump, : interactor, ? docs, q quit)."
+          "  2) Live Input Rooms (F2 Term, F4 Lisp, F5 Note):"
+          "     Normal keys go straight to the remote agent, Lisp REPL, or Markdown buffer."
+          "     Function keys F1-F9, F12, Alt+A, and Alt+; ALWAYS work everywhere!"
+          ""
+          "INTERRUPT-AND-RETURN WORKFLOW:"
+          "  When you are reading or writing in F3/F4/F5, the top Whisper Bar flags any"
+          "  blocked agent (e.g. '▲ 1 BLOCKED: claude@steam-machine1 [Alt+A]')."
+          "  1. Press Alt+A       -> jumps straight to the pending prompt in F1 Desk"
+          "  2. Press 1..9        -> sends atomic, stale-safe question.answer"
+          "  3. Press Alt+;       -> bounces right back to your previous room"
+          ""
+          "CAPSLOCK = LEFT CTRL:"
+          "  Inside cadrlet-term, CapsLock is mapped to Left Control (XKB ctrl:nocaps)"
+          "  for comfortable Ctrl+C / Ctrl+O / Ctrl+S on the Eee PC 900A keyboard."))
+   (cons "2. Global Keys & Shortcuts"
+         (list
+          "HARDWARE FUNCTION KEYS (work in every room, even inside F2 Terminal):"
+          "  F1         Desk (Fleet list, Attention Inbox, pending side2_ask_user prompts)"
+          "  F2         Terminal (live Ghostty runs stream from attached side2d session)"
+          "  F3         Log / Transcript (128-col reflowed transcript.tail reader)"
+          "  F4         Lisp Listener (live SBCL REPL + CLOS Object Inspector)"
+          "  F5         Notebook (offline-first Markdown scratchpad: ~/notes/cadrlet.md)"
+          "  F6         HW / Field (battery, backlight, RAM/zram, USB-serial console)"
+          "  F7         Docs (this built-in manual; press ? anywhere for context help)"
+          "  F8         Toggle terminal sizing: desktop-primary <-> follow-active"
+          "  F9         Cycle themes: Amber Phosphor -> Warm Paper -> Muted Slate"
+          "  F12        In F2: toggle Cockpit Escape overlay; elsewhere: toggle Interactor"
+          ""
+          "GLOBAL CHORDS & NAVIGATION:"
+          "  Alt+A      Jump to next agent needing attention (saves return room)"
+          "  Alt+;      Return to previous room (after Alt+A or ? Docs)"
+          "  Alt+P / /  Fuzzy search all spaces, tabs, agents, and hosts (works everywhere!)"
+          "  :          Open 1-line bottom Interactor (commands or Lisp forms)"
+          "  g          Light up 1-letter jump labels on visible agents"
+          "  ?          Jump straight to the F7 Docs chapter for the current room"
+          "  q          Quit cadrlet cleanly (restores terminal)"))
+   (cons "3. F1 Desk & Attention Inbox"
+         (list
+          "F1 DESK is the model-board overview of all connected side2d terminals."
+          "Agents are auto-sorted by urgency: pending prompts -> blocked -> working -> idle."
+          ""
+          "STATUS SYMBOLS:"
+          "  ▲ ASK      Blocked or waiting on a side2_ask_user question (amber)"
+          "  ● RUN      Actively working (green)"
+          "  ○ IDLE     Standing by / waiting for your next prompt (dim)"
+          "  ✓ EXIT     Process exited (dim)"
+          ""
+          "KEYS IN F1 DESK:"
+          "  j / k      Move selection down / up (or Up / Down arrows; auto-scrolls)"
+          "  g <key>    Jump directly to any visible agent by its highlighted tag"
+          "  1..9       Answer the selected agent's pending side2_ask_user option"
+          "  Enter      Attach to the selected agent in F2 Terminal"
+          "  v          Open the selected agent's reflowed transcript in F3 Log"
+          "  i          Inspect the selected agent CLOS object in F4 Lisp"
+          "  r          Refresh inbox.list from side2d"
+          "  a          Jump to next blocked agent"))
+   (cons "4. F2 Terminal & F8 Sizing"
+         (list
+          "F2 TERM attaches directly to the selected side2d session via terminal.attach."
+          "side2d runs Ghostty VT on the big host and streams styled text runs here —"
+          "every keystroke is encoded server-side via terminal.key (full Kitty protocol)."
+          ""
+          "TWO SIZING POLICIES (toggle anytime with F8):"
+          "  desktop-primary (default):"
+          "    Preserves your desktop window's exact PTY dimensions (e.g. 160x48)."
+          "    Use Shift+Left / Shift+Right to pan horizontally without disrupting"
+          "    your desktop layout. Ideal for quick peeks and approvals."
+          ""
+          "  follow-active:"
+          "    Resizes the remote PTY to match the Eee PC's exact grid (e.g. 128x35)"
+          "    so lines wrap cleanly edge-to-edge when working solo from the couch."
+          ""
+          "ESCAPING PASSTHROUGH:"
+          "  Every normal key (Ctrl+C, Ctrl+O, Esc, Tab, arrows) goes to the agent."
+          "  Press F1-F7 to switch rooms directly, or F12 to pop the escape overlay."))
+   (cons "5. F3 Transcript Reader (LOG)"
+         (list
+          "F3 LOG streams the agent's structured JSONL transcript via transcript.find"
+          "and transcript.tail, reflowing every paragraph cleanly to your screen width."
+          "Often far more readable on an 8.9\" panel than a wide desktop PTY!"
+          ""
+          "KEYS IN F3 LOG:"
+          "  j / k      Move between turns (USER / ASST / TOOL)"
+          "  Space      Expand [+] or collapse [-] a TOOL turn's details"
+          "  Enter      Same as Space on a TOOL turn"
+          "  r          Fetch new lines via transcript.tail (or retry transcript.find)"
+          "  F2         Switch straight to live attached terminal for this agent"
+          "  F1         Return to Desk"))
+   (cons "6. F4 Lisp Listener & Interactor"
+         (list
+          "F4 LISP is a real live SBCL Common Lisp REPL running inside the cockpit."
+          "Every connected host, agent, and prompt is a live CLOS object."
+          ""
+          "LIVE VARIABLES:"
+          "  *app*      The running cadrlet-app instance"
+          "  *hosts*    List of side2-host objects"
+          "  *agents*   List of side2-agent objects"
+          "  *inbox*    List of pending side2-question objects"
+          "  *current*  Currently selected side2-agent (shown in right Inspector)"
+          ""
+          "USEFUL FUNCTIONS:"
+          "  (blocked-agents)             List agents currently needing attention"
+          "  (format-table *agents*)      Pretty Unicode table of all agents"
+          "  (answer 0)                   Answer option 0 of current/first prompt"
+          "  (set-theme :amber|:paper|:slate)  Switch color theme immediately"
+          "  (brightness 60)              Set Eee PC backlight percentage"
+          "  (attach) / (reconnect)       Attach current agent / reconnect WS"
+          "  (goto-room :field)           Switch room programmatically"
+          ""
+          "KEYS: Enter eval  |  Tab toggle CLOS Inspector  |  Ctrl+C clear  |  Ctrl+D quit"
+          "BOTTOM INTERACTOR (:): accepts Lisp '(...)' OR shorthand like 'theme paper', 'sizing', 'quit'."))
+   (cons "7. F5 Notebook, F6 HW & Restarts"
+         (list
+          "F5 NOTE (Offline-First Scratchpad):"
+          "  Calm Markdown buffer backed by ~/notes/cadrlet.md."
+          "  Type freely, arrows navigate, Enter splits lines, Ctrl+S saves to disk."
+          "  If an agent blocks while you write, Alt+A jumps to answer and Alt+; returns."
+          ""
+          "F6 HW (Hardware Sensors & USB-Serial Field Console):"
+          "  Left pane: live load, CPU temp, BAT0 % & watts, backlight, RAM, zram, Wi-Fi."
+          "  [-]/[[] dim backlight 10%   |   [+]/[]] brighten backlight 10%"
+          "  Right pane: USB-serial console (/dev/ttyUSB0 @ 115200 8N1) for Sun Ultra 25"
+          "  OpenBoot or embedded boards. Press [c] to connect, [d] to disconnect."
+          ""
+          "INLINE LISP RESTART STRIP:"
+          "  If Wi-Fi drops or side2ctl ws-serve disconnects, the bottom bar turns red"
+          "  with recoverable restarts: [r] Retry now  [o] Work offline  [i] Inspect."))))
+
+(defun room-to-docs-topic (r)
+  (case r
+    (:desk       2)
+    (:terminal   3)
+    (:transcript 4)
+    (:listener   5)
+    (:notebook   6)
+    (:field      6)
+    (t           0)))
+
+(defun open-context-docs (app)
+  (let ((cur (app-room app)))
+    (unless (eq cur :docs)
+      (setf (app-docs-topic app) (room-to-docs-topic cur)
+            (app-docs-scroll app) 0
+            (app-last-echo app) (format nil "(docs ~S)" cur))
+      (switch-room app :docs :remember-return t))))
+
+(defun render-docs (app)
+  (let* ((g (app-grid app))
+         (cols (cell-grid-cols g))
+         (rows (cell-grid-rows g))
+         (th (app-theme app))
+         (bg (theme-color th :bg))
+         (sel-bg (theme-color th :sel))
+         (fg (theme-color th :fg))
+         (fg-s (theme-color th :fg-strong))
+         (dim (theme-color th :dim))
+         (rule (theme-color th :rule))
+         (cyan (theme-color th :cyan))
+         (amber (theme-color th :amber))
+         (split (max 30 (min 36 (floor (* cols 30) 100))))
+         (tidx (max 0 (min (1- (length *docs-topics*)) (app-docs-topic app))))
+         (topic (nth tidx *docs-topics*))
+         (title (car topic))
+         (lines (cdr topic)))
+    (setf (app-docs-topic app) tidx)
+    (grid-vline g split 1 (1- rows) rule bg)
+    ;; Left chapter index
+    (grid-put g 1 2 "CADRLET MANUAL (F7)" cyan bg +attr-bold+)
+    (grid-hline g 2 1 (1- split) rule bg)
+    (loop for item in *docs-topics* for i from 0
+          for y = (+ 4 (* i 2))
+          while (< y (- rows 3)) do
+            (let* ((is-sel (= i tidx))
+                   (rbg (if is-sel sel-bg bg)))
+              (grid-fill g y 1 (1- split) rbg fg)
+              (grid-put g y 2 (if is-sel "▸" " ") cyan rbg +attr-bold+)
+              (grid-put g y 4 (car item) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) (- split 5))))
+    (grid-put g (- rows 2) 2 "j/k or 1-7 · Esc/Alt+; back" dim bg 0 (- split 3))
+
+    ;; Right reading pane
+    (let* ((rx (+ split 2))
+           (rw (- cols rx 2))
+           (wrapped nil))
+      (grid-put g 1 rx title amber bg +attr-bold+ (- rw 18))
+      (grid-put g 1 (max rx (- cols 18)) "PgUp/PgDn scroll" dim bg)
+      (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
+      (dolist (ln lines)
+        (if (zerop (length ln))
+            (push (cons :blank "") wrapped)
+            (let ((is-hdr (and (> (length ln) 3)
+                               (char= (char ln (1- (length ln))) #\:)
+                               (every (lambda (ch) (or (not (alpha-char-p ch)) (upper-case-p ch))) ln))))
+              (dolist (wln (wrap-text ln rw))
+                (push (cons (if is-hdr :hdr :body) wln) wrapped)))))
+      (let* ((all (nreverse wrapped))
+             (avail (max 1 (- rows 5)))
+             (max-scr (max 0 (- (length all) avail)))
+             (scr (max 0 (min max-scr (app-docs-scroll app)))))
+        (setf (app-docs-scroll app) scr)
+        (loop for item in (nthcdr scr all)
+              for y from 3 below (- rows 2) do
+                (destructuring-bind (kind . text) item
+                  (cond
+                    ((eq kind :hdr)
+                     (grid-put g y rx text cyan bg +attr-bold+ rw))
+                    ((eq kind :body)
+                     (let ((col (if (and (>= (length text) 2) (string= text "  " :end1 2))
+                                    fg-s fg)))
+                       (grid-put g y rx text col bg 0 rw))))))))))
+
+;;; ============================================================================
+;;; Fuzzy / fzf-style Picker Overlay (/ or Alt+P)
+;;; ============================================================================
+
+(defun fuzzy-score (query haystack)
+  "Case-insensitive fzf-style subsequence match. Returns integer score or NIL."
+  (let ((qlen (length query))
+        (hlen (length haystack)))
+    (when (zerop qlen) (return-from fuzzy-score 1))
+    (when (> qlen hlen) (return-from fuzzy-score nil))
+    (let ((qi 0)
+          (score 0)
+          (consec 0)
+          (prev-match -2))
+      (dotimes (hi hlen)
+        (when (< qi qlen)
+          (let ((qc (char-downcase (char query qi)))
+                (hc (char-downcase (char haystack hi))))
+            (when (char= qc hc)
+              (incf score 10)
+              (if (= hi (1+ prev-match))
+                  (progn (incf consec) (incf score (* 8 consec)))
+                  (setf consec 0))
+              (when (or (zerop hi)
+                        (member (char haystack (1- hi)) '(#\Space #\- #\_ #\/ #\: #\@ #\#)))
+                (incf score 12))
+              (setf prev-match hi)
+              (incf qi)))))
+      (when (= qi qlen)
+        (- score (floor hlen 8))))))
+
+(defun agent-search-text (a)
+  (format nil "~A ~A ~A @~A #~D ~A"
+          (agent-space-name a) (agent-title a) (agent-harness a)
+          (agent-host a) (agent-session-id a) (agent-state a)))
+
+(defun fuzzy-matches (app)
+  (let* ((q (string-trim '(#\Space #\Tab) (app-fuzzy-query app)))
+         (ags (store-agents (app-store app))))
+    (if (zerop (length q))
+        ags
+        (let ((scored nil))
+          (dolist (a ags)
+            (let ((sc (fuzzy-score q (agent-search-text a))))
+              (when sc (push (cons sc a) scored))))
+          (mapcar #'cdr (stable-sort scored #'> :key #'car))))))
+
+(defun open-fuzzy-picker (app)
+  (setf (app-fuzzy-open app) t
+        (app-fuzzy-query app) ""
+        (app-fuzzy-sel app) 0
+        (app-f12-open app) nil
+        (app-jump-mode app) nil
+        (app-dirty app) t))
+
+(defun render-fuzzy-overlay (app)
+  (let* ((g (app-grid app))
+         (cols (cell-grid-cols g))
+         (rows (cell-grid-rows g))
+         (th (app-theme app))
+         (bg2 (theme-color th :bg2))
+         (bar-bg (theme-color th :bar))
+         (sel-bg (theme-color th :sel))
+         (fg (theme-color th :fg))
+         (fg-s (theme-color th :fg-strong))
+         (dim (theme-color th :dim))
+         (rule (theme-color th :rule))
+         (cyan (theme-color th :cyan))
+         (amber (theme-color th :amber))
+         (st (app-store app))
+         (matches (fuzzy-matches app))
+         (n (length matches))
+         (w (max 44 (min 84 (- cols 8))))
+         (h (max 10 (min 22 (- rows 6))))
+         (x0 (floor (- cols w) 2))
+         (y0 (floor (- rows h) 2)))
+    (setf (app-fuzzy-sel app) (if (> n 0) (max 0 (min (1- n) (app-fuzzy-sel app))) 0))
+    (grid-fill-rect g y0 x0 h w bg2 fg)
+    (grid-fill g y0 x0 w bar-bg fg-s)
+    (grid-put g y0 (+ x0 2) "FUZZY PICKER" cyan bar-bg +attr-bold+)
+    (let ((cnt (format nil "~D / ~D" n (length (store-agents st)))))
+      (grid-put g y0 (- (+ x0 w) (length cnt) 2) cnt dim bar-bg))
+    (let ((qy (+ y0 1)))
+      (grid-fill g qy x0 w bg2 fg-s)
+      (grid-put g qy (+ x0 2) "/" amber bg2 +attr-bold+)
+      (grid-put g qy (+ x0 4) (app-fuzzy-query app) fg-s bg2 0 (- w 6))
+      (setf (cell-grid-cursor-x g) (min (+ x0 w -2) (+ x0 4 (length (app-fuzzy-query app))))
+            (cell-grid-cursor-y g) qy
+            (cell-grid-cursor-visible g) t))
+    (grid-hline g (+ y0 2) x0 w rule bg2)
+    (let* ((list-y (+ y0 3))
+           (list-h (max 1 (- h 5)))
+           (start (max 0 (- (app-fuzzy-sel app) (max 0 (1- list-h))))))
+      (if (zerop n)
+          (grid-put g list-y (+ x0 2) "No matching spaces, tabs, or agents." dim bg2 0 (- w 4))
+          (loop for a in (nthcdr start matches) for i from 0 below list-h
+                for ry = (+ list-y i)
+                for abs-i = (+ start i)
+                for is-sel = (= abs-i (app-fuzzy-sel app))
+                for rbg = (if is-sel sel-bg bg2) do
+                  (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
+                    (grid-fill g ry x0 w rbg fg)
+                    (grid-put g ry (+ x0 2) glyph scol rbg +attr-bold+)
+                    (grid-put g ry (+ x0 4) (agent-harness a) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) 8)
+                    (let* ((sp (if (> (length (agent-space-name a)) 0) (agent-space-name a) "-"))
+                           (tt (if (> (length (agent-title a)) 0) (agent-title a) ""))
+                           (lbl (if (and (> (length tt) 0) (not (string= tt sp)))
+                                    (format nil "~A · ~A" sp tt)
+                                    sp))
+                           (meta (format nil "@~A #~D ~A" (agent-host a) (agent-session-id a) badge)))
+                      (grid-put g ry (+ x0 13) lbl (if is-sel cyan fg-s) rbg (if is-sel +attr-bold+ 0)
+                                (max 8 (- w 16 (length meta))))
+                      (grid-put g ry (max (+ x0 14) (- (+ x0 w) (length meta) 2)) meta
+                                (if (string= badge "ASK") scol dim) rbg sattr))))))
+    (let ((fy (+ y0 h -1)))
+      (grid-fill g fy x0 w bar-bg dim)
+      (grid-put g fy (+ x0 2) "[Enter] attach F2   [Tab] select F1   [Ctrl+T] log F3   [Esc] close"
+                dim bar-bg 0 (- w 4)))))
+
 (defun render-app (app)
   (sync-globals app)
   (let* ((g (app-grid app))
@@ -945,8 +1320,11 @@
       (:transcript (render-transcript app))
       (:listener   (render-listener app))
       (:notebook   (render-notebook app))
-      (:field      (render-field app)))
+      (:field      (render-field app))
+      (:docs       (render-docs app)))
     (render-bottom-bar app)
+    (when (app-fuzzy-open app)
+      (render-fuzzy-overlay app))
     (let ((ansi (grid-diff-ansi g)))
       (when (> (length ansi) 0)
         (fd-write-string 1 ansi)))
@@ -1028,6 +1406,7 @@
     ((eq key :f4) (switch-room app :listener) (return-from handle-key))
     ((eq key :f5) (switch-room app :notebook) (return-from handle-key))
     ((eq key :f6) (switch-room app :field) (return-from handle-key))
+    ((eq key :f7) (switch-room app :docs :remember-return (not (eq (app-room app) :docs))) (return-from handle-key))
     ((eq key :f8) (toggle-sizing app) (return-from handle-key))
     ((eq key :f9) (cycle-theme app) (return-from handle-key))
     ((eq key :f12)
@@ -1037,8 +1416,54 @@
      (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (member (second key) '(#\a #\A)))
      (jump-next-blocked app) (return-from handle-key))
+    ((and (consp key) (eq (first key) :alt) (member (second key) '(#\p #\P)))
+     (open-fuzzy-picker app) (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (char= (second key) #\;))
      (return-from-interrupt app) (return-from handle-key)))
+
+  ;; 1b. Fuzzy picker overlay capture
+  (when (app-fuzzy-open app)
+    (let* ((matches (fuzzy-matches app))
+           (n (length matches)))
+      (cond
+        ((eq key :esc)
+         (setf (app-fuzzy-open app) nil (app-dirty app) t))
+        ((or (eq key :down) (equal key '(:ctrl #\n)) (equal key '(:ctrl #\j)))
+         (when (> n 0)
+           (setf (app-fuzzy-sel app) (mod (1+ (app-fuzzy-sel app)) n) (app-dirty app) t)))
+        ((or (eq key :up) (equal key '(:ctrl #\p)) (equal key '(:ctrl #\k)))
+         (when (> n 0)
+           (setf (app-fuzzy-sel app) (mod (+ (app-fuzzy-sel app) n -1) n) (app-dirty app) t)))
+        ((eq key :enter)
+         (setf (app-fuzzy-open app) nil)
+         (when (> n 0)
+           (let ((chosen (nth (min (1- n) (app-fuzzy-sel app)) matches)))
+             (select-agent app chosen)
+             (setf (app-last-echo app) (format nil "(attach #~D)" (agent-session-id chosen)))
+             (switch-room app :terminal))))
+        ((eq key :tab)
+         (setf (app-fuzzy-open app) nil)
+         (when (> n 0)
+           (let ((chosen (nth (min (1- n) (app-fuzzy-sel app)) matches)))
+             (select-agent app chosen)
+             (switch-room app :desk))))
+        ((equal key '(:ctrl #\t))
+         (setf (app-fuzzy-open app) nil)
+         (when (> n 0)
+           (let ((chosen (nth (min (1- n) (app-fuzzy-sel app)) matches)))
+             (select-agent app chosen)
+             (switch-room app :transcript))))
+        ((eq key :backspace)
+         (let ((q (app-fuzzy-query app)))
+           (when (> (length q) 0)
+             (setf (app-fuzzy-query app) (subseq q 0 (1- (length q)))
+                   (app-fuzzy-sel app) 0 (app-dirty app) t))))
+        ((equal key '(:ctrl #\u))
+         (setf (app-fuzzy-query app) "" (app-fuzzy-sel app) 0 (app-dirty app) t))
+        ((characterp key)
+         (setf (app-fuzzy-query app) (concatenate 'string (app-fuzzy-query app) (string key))
+               (app-fuzzy-sel app) 0 (app-dirty app) t))))
+    (return-from handle-key))
 
   ;; 2. Bottom Interactor capture
   (when (app-interactor-open app)
@@ -1074,7 +1499,9 @@
   (when (eq (app-room app) :terminal)
     (cond
       ((app-f12-open app)
-       (when (eq key :esc) (setf (app-f12-open app) nil (app-dirty app) t)))
+       (cond
+         ((eq key :esc) (setf (app-f12-open app) nil (app-dirty app) t))
+         ((or (eql key #\/) (eql key #\p)) (open-fuzzy-picker app))))
       ((equal key '(:shift :right))
        (setf (app-pan-x app) (min 80 (+ (app-pan-x app) 12)) (app-dirty app) t))
       ((equal key '(:shift :left))
@@ -1093,9 +1520,9 @@
              (start (max 0 (- (app-selected-idx app) (max 0 (1- slots)))))
              (target (when pos (+ start pos))))
         (when (and target (< target (length (store-agents (app-store app)))))
-          (setf (app-selected-idx app) target
-                (app-last-echo app) (format nil "(select-agent #~D)"
-                                            (agent-session-id (nth target (store-agents (app-store app)))))))))
+          (select-agent-at app target)
+          (setf (app-last-echo app) (format nil "(select-agent #~D)"
+                                          (agent-session-id (nth target (store-agents (app-store app)))))))))
     (return-from handle-key))
 
   ;; 6. F4 Listener typing
@@ -1170,19 +1597,39 @@
                (app-note-dirty app) t (app-dirty app) t))))
     (return-from handle-key))
 
-  ;; 8. Cockpit Navigation Mode (F1 Desk, F3 Transcript, F6 Field)
+  ;; 8. Cockpit Navigation Mode (F1 Desk, F3 Transcript, F6 Field, F7 Docs)
   (cond
+    ((eql key #\/) (open-fuzzy-picker app))
     ((eql key #\:) (setf (app-interactor-open app) t (app-dirty app) t))
+    ((eql key #\?) (open-context-docs app))
     ((eql key #\g) (setf (app-jump-mode app) t (app-dirty app) t))
     ((eql key #\a) (jump-next-blocked app))
     ((eql key #\q) (setf (app-running app) nil))
+    ((eq (app-room app) :docs)
+     (let ((n (length *docs-topics*)))
+       (cond
+         ((or (eql key #\j) (eq key :down))
+          (setf (app-docs-topic app) (mod (1+ (app-docs-topic app)) n)
+                (app-docs-scroll app) 0 (app-dirty app) t))
+         ((or (eql key #\k) (eq key :up))
+          (setf (app-docs-topic app) (mod (+ (app-docs-topic app) n -1) n)
+                (app-docs-scroll app) 0 (app-dirty app) t))
+         ((or (eq key :pgdn) (eql key #\Space))
+          (incf (app-docs-scroll app) 8) (setf (app-dirty app) t))
+         ((eq key :pgup)
+          (setf (app-docs-scroll app) (max 0 (- (app-docs-scroll app) 8)) (app-dirty app) t))
+         ((eq key :esc)
+          (if (app-prev-room app) (return-from-interrupt app) (switch-room app :desk)))
+         ((and (characterp key) (char<= #\1 key #\7))
+          (setf (app-docs-topic app) (- (char-code key) (char-code #\1))
+                (app-docs-scroll app) 0 (app-dirty app) t)))))
     ((eq (app-room app) :desk)
      (let ((n (length (store-agents (app-store app)))))
        (cond
          ((or (eql key #\j) (eq key :down))
-          (when (> n 0) (setf (app-selected-idx app) (mod (1+ (app-selected-idx app)) n) (app-dirty app) t)))
+          (when (> n 0) (select-agent-at app (1+ (app-selected-idx app)))))
          ((or (eql key #\k) (eq key :up))
-          (when (> n 0) (setf (app-selected-idx app) (mod (+ (app-selected-idx app) n -1) n) (app-dirty app) t)))
+          (when (> n 0) (select-agent-at app (+ (app-selected-idx app) n -1))))
          ((eq key :enter) (switch-room app :terminal))
          ((eql key #\v)   (switch-room app :transcript))
          ((eql key #\i)   (setf (app-inspector-open app) t) (switch-room app :listener))
