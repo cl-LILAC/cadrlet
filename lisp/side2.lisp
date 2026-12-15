@@ -49,6 +49,12 @@
    (cursor-vis   :initarg :cursor-vis   :initform t  :accessor agent-cursor-vis)
    (active-screen :initarg :active-screen :initform 0 :accessor agent-active-screen)
    (screen-rows  :initarg :screen-rows  :initform nil :accessor agent-screen-rows)
+   ;; Primary-screen terminal scrollback cache (backed by side2.phone.v1 terminal.scrollback)
+   (sb-total     :initarg :sb-total     :initform 0   :accessor agent-sb-total)
+   (sb-start     :initarg :sb-start     :initform 0   :accessor agent-sb-start)
+   (sb-rows      :initarg :sb-rows      :initform nil :accessor agent-sb-rows)
+   (sb-offset    :initarg :sb-offset    :initform 0   :accessor agent-sb-offset)
+   (sb-pending   :initarg :sb-pending   :initform nil :accessor agent-sb-pending)
    ;; Transcript tail state
    (tx-path      :initarg :tx-path      :initform nil :accessor agent-tx-path)
    (tx-offset    :initarg :tx-offset    :initform 0   :accessor agent-tx-offset)
@@ -253,6 +259,9 @@
           (setf (agent-generation a) (jget msg "generation")))
         (when (integerp (jget msg "active_screen"))
           (setf (agent-active-screen a) (jget msg "active_screen")))
+        ;; When sitting at live tail, invalidate cached scrollback so next scroll fetches fresh history
+        (when (and (= (agent-sb-offset a) 0) (not (agent-sb-pending a)))
+          (setf (agent-sb-rows a) nil))
         (when (hash-table-p cur)
           (setf (agent-cursor-x a) (or (jget cur "x") 0)
                 (agent-cursor-y a) (or (jget cur "y") 0)
@@ -272,7 +281,8 @@
                               (list (jhash "t" txt))))))))))))))
 
 (declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach)
-         (ftype (function (t t t &optional t) t) send-side2-req))
+         (ftype (function (t t t &optional t) t) send-side2-req)
+         (ftype (function (t t t &optional t t) t) send-terminal-scrollback))
 
 (defun strip-xml-tag (s tag)
   (let* ((open-t (format nil "<~A>" tag))
@@ -575,6 +585,8 @@
          (when req-id (remhash req-id (store-pending-reqs store)))
          (cond
            ((not ok)
+            (when (and (string= req-name "terminal.scrollback") (consp ctx) (typep (first ctx) 'side2-agent))
+              (setf (agent-sb-pending (first ctx)) nil))
             (let ((err (jget msg "error")))
               (setf (store-last-note store)
                     (format nil "~A error: ~A"
@@ -676,7 +688,37 @@
            ((string= req-name "terminal.clear_flags")
             (when (typep ctx 'side2-agent)
               (setf (agent-attention ctx) nil (agent-unread ctx) nil
-                    (store-last-note store) (format nil "cleared bell on #~D" (agent-session-id ctx)))))))))))
+                    (store-last-note store) (format nil "cleared bell on #~D" (agent-session-id ctx)))))
+           ((string= req-name "terminal.scrollback")
+            (when (and (consp ctx) (typep (first ctx) 'side2-agent) (hash-table-p res))
+              (let* ((a (first ctx))
+                     (want-tail (second ctx))
+                     (chunk (or (third ctx) 240))
+                     (total (or (jget res "total") 0))
+                     (start-row (or (jget res "start_row") 0))
+                     (lines (jget res "lines"))
+                     (nlines (if (vectorp lines) (length lines) 0))
+                     (vec (make-array nlines :initial-element nil)))
+                (when (vectorp lines)
+                  (loop for i below nlines
+                        for line = (aref lines i)
+                        for runs = (and (hash-table-p line) (jget line "runs"))
+                        for txt = (and (hash-table-p line) (jget line "text")) do
+                          (setf (aref vec i)
+                                (if (and (vectorp runs) (> (length runs) 0))
+                                    (coerce runs 'list)
+                                    (when (and (stringp txt) (> (length txt) 0))
+                                      (list (jhash "t" txt)))))))
+                (setf (agent-sb-total a) total
+                      (agent-sb-start a) start-row
+                      (agent-sb-rows a) vec
+                      (agent-sb-pending a) nil)
+                (when (> (agent-sb-offset a) total)
+                  (setf (agent-sb-offset a) total))
+                ;; First probe used start_row=0; if history exceeds one chunk, fetch the tail chunk right away
+                (when (and want-tail (> total (+ start-row nlines)))
+                  (let ((tail-start (max 0 (- total chunk))))
+                    (send-terminal-scrollback store a tail-start chunk nil))))))))))))
 
 ;;; ============================================================================
 ;;; Request Emitters
@@ -719,7 +761,10 @@
     (setf (store-attached-key store) (agent-key agent)
           (store-sizing-policy store) policy
           (agent-unread agent) nil
-          (agent-attention agent) nil)
+          (agent-attention agent) nil
+          (agent-sb-offset agent) 0
+          (agent-sb-rows agent) nil
+          (agent-sb-pending agent) nil)
     (let ((fields (list "session_id" (agent-session-id agent)
                         "sizing_policy" policy)))
       (when (string= policy "follow-active")
@@ -734,6 +779,19 @@
       (when (store-is-fleet store)
         (setf fields (append fields (list "host" (agent-host agent)))))
       (send-side2-req store "terminal.detach" fields))))
+
+(defun send-terminal-scrollback (store agent start-row &optional (max-rows 240) want-tail)
+  "Request a chunk of Ghostty terminal scrollback rows via side2.phone.v1 terminal.scrollback."
+  (when agent
+    (let* ((sr (max 0 start-row))
+           (mr (max 1 (min 512 max-rows)))
+           (fields (list "session_id" (agent-session-id agent)
+                         "start_row" sr
+                         "max_rows" mr)))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (setf (agent-sb-pending agent) t)
+      (send-side2-req store "terminal.scrollback" fields (list agent want-tail mr)))))
 
 (defun send-terminal-input (store agent text)
   (when (and agent (> (length text) 0))

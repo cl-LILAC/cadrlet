@@ -593,6 +593,59 @@
       (handle-key app #\e)
       (check "exited-hidden-again-after-e" (not (member dead (visible-desk-agents app)))))))
 
+;; 6c. F2 TERM primary-screen scrollback viewer (agy/claude/codex/bash)
+(let* ((st (make-instance 'side2-store))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 100 20))))
+  (setf *app* app)
+  (seed-demo-store st)
+  (let* ((a (first (store-agents st)))
+         (srows (make-array 15 :initial-element nil)))
+    (dotimes (i 15)
+      (setf (aref srows i) (list (jhash "t" (format nil "LIVE-~2,'0D" i)))))
+    (setf (agent-active-screen a) 0
+          (agent-rows a) 15
+          (agent-screen-rows a) srows
+          (app-selected-key app) (agent-key a)
+          (app-room app) :terminal)
+    ;; Shift+Up enters scrollback even when follow-active / live-len <= view-rows
+    (handle-key app '(:shift :up))
+    (check "shift-up-enters-scrollback" (= (agent-sb-offset a) 5))
+    ;; Simulate terminal.scrollback response (total=40, start_row=0, 40 lines)
+    (let* ((req-id 777)
+           (lines (make-array 40)))
+      (dotimes (i 40)
+        (setf (aref lines i) (jhash "y" i "text" (format nil "HIST-~2,'0D" i))))
+      (setf (gethash req-id (store-pending-reqs st)) (list a t 240))
+      (handle-side2-message
+       st
+       (jhash "type" "response" "id" req-id "ok" t "request" "terminal.scrollback"
+              "result" (jhash "session_id" (agent-session-id a)
+                              "total" 40 "start_row" 0 "lines" lines))))
+    (check "sb-response-total" (= (agent-sb-total a) 40))
+    (check "sb-response-rows" (= (length (agent-sb-rows a)) 40))
+    (check "sb-response-clears-pending" (not (agent-sb-pending a)))
+    ;; Render combined viewport and verify scrollback line appears
+    (render-terminal app)
+    (let* ((g (app-grid app))
+           (row2 (with-output-to-string (out)
+                   (dotimes (x 10)
+                     (write-char (aref (cell-grid-chars g) (+ (* 2 (cell-grid-cols g)) x)) out)))))
+      (check "sb-render-shows-history" (search "HIST-" row2)))
+    ;; PgUp / Shift+Down / Home / Esc navigation
+    (handle-key app :pgup)
+    (check "pgup-scrolls-deeper" (> (agent-sb-offset a) 5))
+    (handle-key app '(:shift :down))
+    (check "shift-down-scrolls-back" (< (agent-sb-offset a) 18))
+    (handle-key app :home)
+    (check "home-jumps-to-top" (= (agent-sb-offset a) 40))
+    (handle-key app :esc)
+    (check "esc-exits-scrollback-to-live" (= (agent-sb-offset a) 0))
+    ;; Typing while scrolled back snaps to live tail
+    (handle-key app '(:shift :up))
+    (check "reenter-scrollback" (= (agent-sb-offset a) 5))
+    (handle-key app #\a)
+    (check "typing-snaps-to-live" (= (agent-sb-offset a) 0))))
+
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)
 (let* ((tok-path (merge-pathnames ".config/side2/phone_token"
@@ -604,6 +657,8 @@
           (progn
             (ws-connect ws :timeout-ms 2500)
             (let ((got-welcome nil)
+                  (got-sb nil)
+                  (sb-total -1)
                   (st (make-instance 'side2-store :ws ws)))
               (loop repeat 20 until got-welcome do
                 (poll-fds (list (ws-client-fd ws)) 100)
@@ -612,10 +667,25 @@
                     (when (string= (jget m "type" "") "welcome")
                       (handle-side2-message st m)
                       (setf got-welcome t)))))
+              ;; Also live-verify terminal.scrollback RPC on first live agent
+              (let ((live-a (find-if #'agent-alive (store-agents st))))
+                (when (and got-welcome live-a)
+                  (send-terminal-scrollback st live-a 0 20 nil)
+                  (loop repeat 20 until got-sb do
+                    (poll-fds (list (ws-client-fd ws)) 100)
+                    (dolist (raw (ws-poll-messages ws))
+                      (let ((m (json-parse raw)))
+                        (handle-side2-message st m)
+                        (when (and (string= (jget m "type" "") "response")
+                                   (string= (jget m "request" "") "terminal.scrollback")
+                                   (truthy-json (jget m "ok")))
+                          (setf got-sb t
+                                sb-total (agent-sb-total live-a))))))))
               (ws-close ws)
               (check "live-ws-welcome" got-welcome)
-              (format t "LIVE side2ctl ws-serve verified: host=~A agents=~D prompts=~D~%"
-                      (store-server-host st) (length (store-agents st)) (length (store-questions st)))))
+              (check "live-ws-terminal-scrollback" got-sb)
+              (format t "LIVE side2ctl ws-serve verified: host=~A agents=~D prompts=~D scrollback-total=~D~%"
+                      (store-server-host st) (length (store-agents st)) (length (store-questions st)) sb-total)))
         (error (e)
           (format t "LIVE ws-serve check skipped (~A)~%" e))))))
 

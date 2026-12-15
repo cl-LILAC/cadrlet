@@ -1369,47 +1369,108 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
         (grid-put g 3 2 "No terminal selected. Press F1 Desk to choose an agent." dim bg)
         (let* ((follow (string= (store-sizing-policy st) "follow-active"))
                (alt-scr (= (agent-active-screen a) 1))
+               (sb-off (agent-sb-offset a))
+               (sb-tot (agent-sb-total a))
+               (sb-start (agent-sb-start a))
+               (sb-rows (agent-sb-rows a))
+               (sb-len (if sb-rows (length sb-rows) 0))
+               (scrolling (> sb-off 0))
                (left (format nil "~A @ ~A :: ~A"
                              (agent-harness a) (agent-host a)
                              (agent-header-label a)))
-               (right (if follow
-                          (format nil "PTY ~Dx~D~A · follow-active [F8]"
-                                  cols view-rows (if alt-scr " · ALT PgUp/Dn=wheel" ""))
-                          (format nil "VIEW ~Dx~D of ~Dx~D~A · pan:~D,~D · desktop-primary [F8]"
-                                  cols view-rows (agent-cols a) (agent-rows a)
-                                  (if alt-scr " · ALT wheel" "")
-                                  (app-pan-x app) (app-pan-y app)))))
+               (right (cond
+                        (scrolling
+                         (if (agent-sb-pending a)
+                             (format nil "SCROLL -~D (loading...) · End/Esc=live" sb-off)
+                             (format nil "SCROLL -~D/~D · PgUp/Dn · Shift+↑/↓ · End/Esc=live"
+                                     sb-off sb-tot)))
+                        (follow
+                         (format nil "PTY ~Dx~D~A · follow-active [F8]"
+                                 cols view-rows (if alt-scr " · ALT wheel" " · PgUp/Shift+↑=scroll")))
+                        (t
+                         (format nil "VIEW ~Dx~D of ~Dx~D~A · pan:~D,~D · desktop-primary [F8]"
+                                 cols view-rows (agent-cols a) (agent-rows a)
+                                 (if alt-scr " · ALT wheel" "")
+                                 (app-pan-x app) (app-pan-y app))))))
           (grid-put g 1 1 left fg-s bg2 +attr-bold+ (max 10 (- cols (length right) 4)))
-          (grid-put g 1 (max 1 (- cols (length right) 1)) right cyan bg2 +attr-bold+)
-          ;; Paint runs from Ghostty terminal snapshot/diff
+          (grid-put g 1 (max 1 (- cols (length right) 1)) right
+                    (if scrolling amber cyan) bg2 +attr-bold+)
+          ;; Paint runs from Ghostty terminal snapshot/diff (plus scrollback when sb-off > 0)
           (let ((srows (agent-screen-rows a))
                 (pan (if follow 0 (app-pan-x app))))
             (if (null srows)
                 (grid-put g 3 2 "Attaching to side2d terminal stream..." dim bg)
-                (let* ((max-py (if follow 0 (max 0 (- (length srows) view-rows))))
-                       (py (max 0 (min max-py (app-pan-y app))))
-                       (scroll-y (max 0 (- (length srows) view-rows py))))
+                (let* ((live-len (length srows))
+                       (max-py (if follow 0 (max 0 (- live-len view-rows))))
+                       (py (max 0 (min max-py (app-pan-y app)))))
                   (setf (app-pan-y app) py)
-                  (loop for vy below view-rows
-                        for sy = (+ scroll-y vy)
-                        for gy = (+ 2 vy)
-                        when (< sy (length srows)) do
-                          (let ((runs (aref srows sy))
-                                (col-pos 0))
-                            (dolist (run runs)
-                              (let* ((txt (or (jget run "t") ""))
-                                     (rfg (parse-side2-color (jget run "fg") fg))
-                                     (rbg (parse-side2-color (jget run "bg") bg))
-                                     (ra (or (jget run "a") 0))
-                                     (ru (or (jget run "u") 0))
-                                     (attr (logior (logand ra 31) (if (> ru 0) +attr-underline+ 0))))
-                                (loop for ch across txt do
-                                  (let ((dx (- col-pos pan)))
-                                    (when (and (>= dx 0) (< dx cols))
-                                      (grid-put g gy dx (string ch) rfg rbg attr 1)))
-                                  (incf col-pos))))))))
-            ;; Position cursor when visible and not obscured by F12 overlay
-            (when (and (agent-cursor-vis a) (not (app-f12-open app)) (not (app-interactor-open app)))
+                  (if (and scrolling (> sb-tot 0))
+                      ;; Combined [scrollback 0..sb-tot-1] + [live 0..live-len-1] viewport
+                      (let* ((virt-len (+ sb-tot live-len))
+                             (top (max 0 (- virt-len view-rows py sb-off))))
+                        (loop for vy below view-rows
+                              for virt = (+ top vy)
+                              for gy = (+ 2 vy)
+                              while (< virt virt-len) do
+                                (cond
+                                  ((< virt sb-tot)
+                                   (let ((idx (- virt sb-start)))
+                                     (if (and sb-rows (>= idx 0) (< idx sb-len))
+                                         (let ((runs (aref sb-rows idx))
+                                               (col-pos 0))
+                                           (dolist (run runs)
+                                             (let* ((txt (or (jget run "t") ""))
+                                                    (rfg (parse-side2-color (jget run "fg") fg))
+                                                    (rbg (parse-side2-color (jget run "bg") bg))
+                                                    (ra (or (jget run "a") 0))
+                                                    (ru (or (jget run "u") 0))
+                                                    (attr (logior (logand ra 31) (if (> ru 0) +attr-underline+ 0))))
+                                               (loop for ch across txt do
+                                                 (let ((dx (- col-pos pan)))
+                                                   (when (and (>= dx 0) (< dx cols))
+                                                     (grid-put g gy dx (string ch) rfg rbg attr 1)))
+                                                 (incf col-pos)))))
+                                         (when (= vy 0)
+                                           (grid-put g gy 2 "… loading scrollback …" dim bg 0 (- cols 4))))))
+                                  (t
+                                   (let* ((sy (- virt sb-tot))
+                                          (runs (and (< sy live-len) (aref srows sy)))
+                                          (col-pos 0))
+                                     (dolist (run runs)
+                                       (let* ((txt (or (jget run "t") ""))
+                                              (rfg (parse-side2-color (jget run "fg") fg))
+                                              (rbg (parse-side2-color (jget run "bg") bg))
+                                              (ra (or (jget run "a") 0))
+                                              (ru (or (jget run "u") 0))
+                                              (attr (logior (logand ra 31) (if (> ru 0) +attr-underline+ 0))))
+                                         (loop for ch across txt do
+                                           (let ((dx (- col-pos pan)))
+                                             (when (and (>= dx 0) (< dx cols))
+                                               (grid-put g gy dx (string ch) rfg rbg attr 1)))
+                                           (incf col-pos)))))))))
+                      ;; Standard live screen render
+                      (let ((scroll-y (max 0 (- live-len view-rows py))))
+                        (loop for vy below view-rows
+                              for sy = (+ scroll-y vy)
+                              for gy = (+ 2 vy)
+                              when (< sy live-len) do
+                                (let ((runs (aref srows sy))
+                                      (col-pos 0))
+                                  (dolist (run runs)
+                                    (let* ((txt (or (jget run "t") ""))
+                                           (rfg (parse-side2-color (jget run "fg") fg))
+                                           (rbg (parse-side2-color (jget run "bg") bg))
+                                           (ra (or (jget run "a") 0))
+                                           (ru (or (jget run "u") 0))
+                                           (attr (logior (logand ra 31) (if (> ru 0) +attr-underline+ 0))))
+                                      (loop for ch across txt do
+                                        (let ((dx (- col-pos pan)))
+                                          (when (and (>= dx 0) (< dx cols))
+                                            (grid-put g gy dx (string ch) rfg rbg attr 1)))
+                                        (incf col-pos))))))))))
+            ;; Position cursor when visible, at live tail, and not obscured by F12 overlay
+            (when (and (not scrolling) (agent-cursor-vis a)
+                       (not (app-f12-open app)) (not (app-interactor-open app)))
               (let* ((max-py (if (or follow (null srows)) 0 (max 0 (- (length srows) view-rows))))
                      (py (max 0 (min max-py (app-pan-y app))))
                      (scroll-y (if srows (max 0 (- (length srows) view-rows py)) 0))
@@ -1961,11 +2022,16 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           "    Resizes the remote PTY to match the Eee PC's exact grid (e.g. 128x35)"
           "    so lines wrap cleanly edge-to-edge when working solo from the couch."
           ""
-          "SCROLLING AGY / ALTERNATE-SCREEN TUIS WITHOUT A MOUSE:"
-          "  When the remote app is in alternate screen (active_screen=1, e.g. agy),"
-          "  PgUp / PgDn synthesize SGR mouse-wheel events (ESC[<64 / ESC[<65) so"
-          "  agy scrolls its own buffer cleanly. Use Shift+PgUp/PgDn for raw PageUp/Dn."
-          "  For reading full agent replies smoothly at 128 cols, press F3 Log."
+          "SCROLLING AGY / CLAUDE / CODEX / SHELLS WITHOUT A MOUSE:"
+          "  In primary-screen sessions (agy, claude, codex, bash), PgUp / PgDn and"
+          "  Shift+PgUp / Shift+PgDn scroll a page through side2d's terminal scrollback,"
+          "  and Shift+Up / Shift+Down scroll 5 lines at a time. While scrolled back:"
+          "    Home       Jump to top of scrollback"
+          "    End / Esc  Return cleanly to live tail (without sending Esc to agy)"
+          "    Any key    Snap back to live tail and type normally"
+          "  In alternate-screen TUIs (active_screen=1, e.g. vim/htop), PgUp/PgDn and"
+          "  Shift+Up/Down synthesize SGR mouse-wheel events (ESC[<64 / ESC[<65)."
+          "  For reflowed 128-col reading of agent turns, press F3 Log."
           ""
           "ESCAPING PASSTHROUGH:"
           "  Every normal key (Ctrl+C, Ctrl+O, Esc, Tab, arrows) goes to the agent."
@@ -2899,6 +2965,65 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
              (seq (build-sgr-wheel-sequence direction cx cy ticks)))
         (send-terminal-input st a seq)))))
 
+(defun ensure-terminal-scrollback (app a)
+  "Fetch a chunk of side2d scrollback for A if the visible scrollback window is not cached."
+  (when (and a (not (agent-sb-pending a)) (> (agent-sb-offset a) 0))
+    (let* ((st (app-store app))
+           (view-rows (max 1 (- (cell-grid-rows (app-grid app)) 3)))
+           (chunk 240)
+           (sb-rows (agent-sb-rows a)))
+      (cond
+        ((null sb-rows)
+         ;; First fetch: start_row=0 with want-tail=t (single RPC if total <= chunk, auto-tails if larger)
+         (send-terminal-scrollback st a 0 chunk t))
+        (t
+         (let* ((sb-tot (agent-sb-total a))
+                (sb-start (agent-sb-start a))
+                (sb-end (+ sb-start (length sb-rows)))
+                (live-len (if (agent-screen-rows a) (length (agent-screen-rows a)) (agent-rows a)))
+                (follow (string= (store-sizing-policy st) "follow-active"))
+                (py (if follow 0 (app-pan-y app)))
+                (need-top (max 0 (- (+ sb-tot live-len) view-rows py (agent-sb-offset a))))
+                (need-bot (min sb-tot (+ need-top view-rows))))
+           (when (and (> sb-tot 0) (< need-top sb-tot)
+                      (or (< need-top sb-start) (> need-bot sb-end)))
+             (let ((fetch-start (max 0 (min (max 0 (- sb-tot chunk))
+                                            (- need-top (floor chunk 2))))))
+               (send-terminal-scrollback st a fetch-start chunk nil)))))))))
+
+(defun terminal-scroll-view (app delta &key to-top to-tail)
+  "Scroll F2 TERM by DELTA lines (+ = older/up, - = newer/down), or jump to top/tail.
+Uses SGR mouse wheel on alternate-screen TUIs (active_screen=1) and side2d terminal.scrollback
+on primary-screen sessions (agy, claude, codex, bash)."
+  (let ((a (current-agent app)))
+    (when a
+      (cond
+        ((= (agent-active-screen a) 1)
+         (unless to-tail
+           (let ((dir (if (or to-top (> delta 0)) :up :down))
+                 (ticks (cond (to-top 12)
+                              ((>= (abs delta) 12) 5)
+                              (t 2))))
+             (send-sgr-wheel app dir ticks))))
+        (to-tail
+         (setf (agent-sb-offset a) 0
+               (app-dirty app) t))
+        (to-top
+         (let ((target (if (agent-sb-rows a) (agent-sb-total a) 999999)))
+           (setf (agent-sb-offset a) (max 0 target)
+                 (app-dirty app) t)
+           (when (and (> (agent-sb-offset a) 0) (not (agent-sb-pending a)))
+             (send-terminal-scrollback (app-store app) a 0 240 nil))))
+        (t
+         (let* ((cur (agent-sb-offset a))
+                (raw (+ cur delta))
+                (max-off (if (agent-sb-rows a) (agent-sb-total a) most-positive-fixnum))
+                (next (max 0 (min max-off raw))))
+           (setf (agent-sb-offset a) next
+                 (app-dirty app) t)
+           (when (> next 0)
+             (ensure-terminal-scrollback app a))))))))
+
 (defun forward-key-to-side2 (app key)
   (let ((st (app-store app))
         (a (current-agent app)))
@@ -2917,16 +3042,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
         ((eq key :right)     (send-terminal-key st a "Right"))
         ((eq key :home)      (send-terminal-key st a "Home"))
         ((eq key :end)       (send-terminal-key st a "End"))
-        ((eq key :pgup)
-         (if (= (agent-active-screen a) 1)
-             (send-sgr-wheel app :up 5)
-             (send-terminal-key st a "PageUp")))
-        ((eq key :pgdn)
-         (if (= (agent-active-screen a) 1)
-             (send-sgr-wheel app :down 5)
-             (send-terminal-key st a "PageDown")))
-        ((equal key '(:shift :pgup)) (send-terminal-key st a "PageUp"))
-        ((equal key '(:shift :pgdn)) (send-terminal-key st a "PageDown"))
+        ((eq key :pgup)      (send-terminal-key st a "PageUp"))
+        ((eq key :pgdn)      (send-terminal-key st a "PageDown"))
         ((and (consp key) (eq (first key) :ctrl))
          (send-terminal-key st a (string (second key)) "ctrl"))
         ((and (consp key) (eq (first key) :alt))
@@ -3062,20 +3179,48 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 
   ;; 4. F2 Terminal passthrough mode
   (when (eq (app-room app) :terminal)
-    (cond
-      ((app-f12-open app)
-       (cond
-         ((eq key :esc) (setf (app-f12-open app) nil (app-dirty app) t))
-         ((or (eql key #\/) (eql key #\p)) (open-fuzzy-picker app))))
-      ((equal key '(:shift :right))
-       (setf (app-pan-x app) (min 80 (+ (app-pan-x app) 12)) (app-dirty app) t))
-      ((equal key '(:shift :left))
-       (setf (app-pan-x app) (max 0 (- (app-pan-x app) 12)) (app-dirty app) t))
-      ((equal key '(:shift :up))
-       (setf (app-pan-y app) (+ (app-pan-y app) 5) (app-dirty app) t))
-      ((equal key '(:shift :down))
-       (setf (app-pan-y app) (max 0 (- (app-pan-y app) 5)) (app-dirty app) t))
-      (t (forward-key-to-side2 app key)))
+    (let* ((st (app-store app))
+           (a (current-agent app))
+           (view-rows (max 1 (- (cell-grid-rows (app-grid app)) 3)))
+           (page-step (max 4 (- view-rows 4)))
+           (follow (string= (store-sizing-policy st) "follow-active"))
+           (srows (and a (agent-screen-rows a)))
+           (max-py (if (or follow (null srows)) 0 (max 0 (- (length srows) view-rows))))
+           (scrolled (and a (> (agent-sb-offset a) 0))))
+      (cond
+        ((app-f12-open app)
+         (cond
+           ((eq key :esc) (setf (app-f12-open app) nil (app-dirty app) t))
+           ((or (eql key #\/) (eql key #\p)) (open-fuzzy-picker app))))
+        ((equal key '(:shift :right))
+         (setf (app-pan-x app) (min 80 (+ (app-pan-x app) 12)) (app-dirty app) t))
+        ((equal key '(:shift :left))
+         (setf (app-pan-x app) (max 0 (- (app-pan-x app) 12)) (app-dirty app) t))
+        ((or (eq key :pgup) (equal key '(:shift :pgup)))
+         (terminal-scroll-view app page-step))
+        ((or (eq key :pgdn) (equal key '(:shift :pgdn)))
+         (terminal-scroll-view app (- page-step)))
+        ((equal key '(:shift :up))
+         (if (< (app-pan-y app) max-py)
+             (setf (app-pan-y app) (min max-py (+ (app-pan-y app) 5)) (app-dirty app) t)
+             (terminal-scroll-view app 5)))
+        ((equal key '(:shift :down))
+         (cond
+           (scrolled
+            (terminal-scroll-view app -5))
+           ((> (app-pan-y app) 0)
+            (setf (app-pan-y app) (max 0 (- (app-pan-y app) 5)) (app-dirty app) t))
+           ((and a (= (agent-active-screen a) 1))
+            (terminal-scroll-view app -5))))
+        ((and scrolled (eq key :home))
+         (terminal-scroll-view app 0 :to-top t))
+        ((and scrolled (or (eq key :end) (eq key :esc)))
+         (terminal-scroll-view app 0 :to-tail t))
+        (t
+         ;; Typing or sending a normal key returns cleanly to live tail first
+         (when scrolled
+           (setf (agent-sb-offset a) 0 (app-dirty app) t))
+         (forward-key-to-side2 app key))))
     (return-from handle-key))
 
   ;; Jump-label mode (relative to current scroll window — supports Tree & Flat Desk)
