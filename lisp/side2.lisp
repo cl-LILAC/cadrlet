@@ -45,6 +45,7 @@
    (cursor-x     :initarg :cursor-x     :initform 0  :accessor agent-cursor-x)
    (cursor-y     :initarg :cursor-y     :initform 0  :accessor agent-cursor-y)
    (cursor-vis   :initarg :cursor-vis   :initform t  :accessor agent-cursor-vis)
+   (active-screen :initarg :active-screen :initform 0 :accessor agent-active-screen)
    (screen-rows  :initarg :screen-rows  :initform nil :accessor agent-screen-rows)
    ;; Transcript tail state
    (tx-path      :initarg :tx-path      :initform nil :accessor agent-tx-path)
@@ -191,6 +192,8 @@
                 (agent-screen-rows a) (make-array (max 1 rows) :initial-element nil)))
         (when (jget msg "generation")
           (setf (agent-generation a) (jget msg "generation")))
+        (when (integerp (jget msg "active_screen"))
+          (setf (agent-active-screen a) (jget msg "active_screen")))
         (when (hash-table-p cur)
           (setf (agent-cursor-x a) (or (jget cur "x") 0)
                 (agent-cursor-y a) (or (jget cur "y") 0)

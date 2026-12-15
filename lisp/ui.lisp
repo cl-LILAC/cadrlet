@@ -14,6 +14,7 @@
 (defclass cadrlet-app ()
   ((store            :initarg :store :accessor app-store)
    (sy               :initarg :sy    :initform (make-instance 'sy-store) :accessor app-sy)
+   (gx               :initarg :gx    :initform (make-instance 'gx-client) :accessor app-gx)
    (grid             :initarg :grid  :accessor app-grid)
    (room             :initform :desk :accessor app-room)
    (prev-room        :initform nil   :accessor app-prev-room)
@@ -31,15 +32,25 @@
    (restart-cond     :initform nil   :accessor app-restart-cond)
    (f12-open         :initform nil   :accessor app-f12-open)
    (pan-x            :initform 0     :accessor app-pan-x)
+   (pan-y            :initform 0     :accessor app-pan-y)
    (tx-scroll        :initform 0     :accessor app-tx-scroll)
    (tx-selected      :initform 0     :accessor app-tx-selected)
    (tx-follow        :initform t     :accessor app-tx-follow)
    ;; F4 Listener state
    (repl-input       :initform ""    :accessor app-repl-input)
    (repl-log         :initform nil   :accessor app-repl-log)
+   (repl-scroll      :initform 0     :accessor app-repl-scroll)
    (inspector-open   :initform t     :accessor app-inspector-open)
-   ;; F5 Notebook state
+   ;; F5 Notebook state (direct Switchyard Notes + offline local fallback)
    (note-path        :initform nil   :accessor app-note-path)
+   (note-source      :initform :local :accessor app-note-source)
+   (note-id          :initform nil   :accessor app-note-id)
+   (note-rev         :initform nil   :accessor app-note-rev)
+   (note-title       :initform "cadrlet.md (local)" :accessor app-note-title)
+   (note-sidebar     :initform t     :accessor app-note-sidebar)
+   (note-focus       :initform :editor :accessor app-note-focus)
+   (note-list-idx    :initform 0     :accessor app-note-list-idx)
+   (note-status      :initform nil   :accessor app-note-status)
    (note-lines       :initform (list "# cadrlet field notes" "" "") :accessor app-note-lines)
    (note-row         :initform 2     :accessor app-note-row)
    (note-col         :initform 0     :accessor app-note-col)
@@ -51,6 +62,7 @@
    (serial-fd        :initform -1    :accessor app-serial-fd)
    (serial-dev       :initform nil   :accessor app-serial-dev)
    (serial-lines     :initform (list "USB-serial idle. Press [c] to connect /dev/ttyUSB0 (115200 8N1).") :accessor app-serial-lines)
+   (serial-scroll    :initform 0     :accessor app-serial-scroll)
    (serial-input     :initform ""    :accessor app-serial-input)
    ;; F7 Docs (Document Examiner)
    (docs-topic       :initform 0     :accessor app-docs-topic)
@@ -81,7 +93,8 @@
           *agents* ags
           *inbox* (store-questions st)
           *current* cur
-          *sy* (app-sy app))))
+          *sy* (app-sy app)
+          *gx* (app-gx app))))
 
 (defun select-agent (app agent)
   (when agent
@@ -109,7 +122,7 @@
 ;;; Interactive Lisp API (for F4 Listener & bottom Interactor)
 ;;; ============================================================================
 
-(declaim (ftype (function (t) t) attempt-connect toggle-sizing)
+(declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook)
          (ftype (function (t t &key (:remember-return t)) t) switch-room))
 
 (defun blocked-agents ()
@@ -157,6 +170,90 @@
 (defun sy-hosts () (when *app* (sy-store-hosts (app-sy *app*))))
 (defun sy-workloads () (when *app* (sy-store-workloads (app-sy *app*))))
 (defun sy-locks () (when *app* (sy-store-locks (app-sy *app*))))
+
+(defun split-lines-lf (text)
+  (let ((lines nil)
+        (start 0)
+        (len (length (or text ""))))
+    (if (zerop len)
+        (list "")
+        (progn
+          (loop for i below len do
+            (when (char= (char text i) #\Newline)
+              (push (string-right-trim '(#\Return) (subseq text start i)) lines)
+              (setf start (1+ i))))
+          (when (<= start len)
+            (push (string-right-trim '(#\Return) (subseq text start len)) lines))
+          (nreverse lines)))))
+
+(defun join-lines-lf (lines)
+  (with-output-to-string (out)
+    (loop for ln in lines for i from 0 do
+      (when (> i 0) (write-char #\Newline out))
+      (write-string ln out))
+    (write-char #\Newline out)))
+
+(defun sy-notes ()
+  "Refresh and return the list of Switchyard plain-Markdown notes directly from Switchyard."
+  (when *app*
+    (multiple-value-bind (notes err) (sy-notes-refresh-store (app-sy *app*))
+      (setf (app-dirty *app*) t)
+      (if err (list :error err) notes))))
+
+(defun open-sy-note-into-app (app id)
+  (multiple-value-bind (note err) (sy-note-fetch (app-sy app) id)
+    (if err
+        (progn
+          (setf (app-note-status app) (format nil "ERR: ~A" err)
+                (app-last-echo app) (format nil "; note error: ~A" err)
+                (app-dirty app) t)
+          (values nil err))
+        (let ((lines (split-lines-lf (or (sy-note-content note) ""))))
+          (setf (app-note-source app) :switchyard
+                (app-note-id app) (sy-note-id note)
+                (app-note-rev app) (sy-note-revision note)
+                (app-note-title app) (sy-note-title note)
+                (app-note-lines app) (or lines (list ""))
+                (app-note-row app) 0
+                (app-note-col app) 0
+                (app-note-dirty app) nil
+                (app-note-focus app) :editor
+                (app-note-status app) (format nil "loaded rev:~A" (sy-note-revision note))
+                (app-last-echo app) (format nil "(sy-note-open ~S)" (sy-note-id note))
+                (app-dirty app) t)
+          (values note nil)))))
+
+(defun sy-note-open (id)
+  "Open a Switchyard note by ID directly into F5 NOTE."
+  (when *app*
+    (multiple-value-bind (note err) (open-sy-note-into-app *app* id)
+      (if err
+          (list :error err)
+          (progn
+            (switch-room *app* :notebook)
+            note)))))
+
+(defun sy-note-save ()
+  "Save the current F5 NOTE buffer directly to Switchyard (or local disk if editing local scratchpad)."
+  (when *app*
+    (save-notebook *app*)))
+
+(defun sy-note-new (title &optional content)
+  "Create a new note directly in Switchyard and open it in F5 NOTE."
+  (when *app*
+    (let* ((body (or content (format nil "# ~A~%~%" title))))
+      (multiple-value-bind (note err)
+          (sy-note-create-remote (app-sy *app*) :title title :content body)
+        (if err
+            (progn
+              (setf (app-note-status *app*) (format nil "CREATE ERR: ~A" err)
+                    (app-dirty *app*) t)
+              (list :error err))
+            (progn
+              (open-sy-note-into-app *app* (sy-note-id note))
+              (setf (app-note-row *app*) (max 0 (1- (length (app-note-lines *app*)))))
+              (switch-room *app* :notebook)
+              note))))))
 
 (defun sy-table (&optional (kind :hosts))
   (when *app*
@@ -255,25 +352,56 @@
 
 (defun load-notebook (app)
   (let ((path (or (app-note-path app) (default-note-path))))
-    (setf (app-note-path app) path)
-    (when (probe-file path)
-      (ignore-errors
-        (with-open-file (in path :direction :input :external-format :utf-8)
-          (let ((lines (loop for ln = (read-line in nil nil) while ln collect ln)))
-            (when lines
-              (setf (app-note-lines app) lines
-                    (app-note-row app) (min (1- (length lines)) (app-note-row app))
-                    (app-note-col app) 0
-                    (app-note-dirty app) nil))))))))
+    (setf (app-note-path app) path
+          (app-note-source app) :local
+          (app-note-id app) nil
+          (app-note-rev app) nil
+          (app-note-title app) "cadrlet.md (local)"
+          (app-note-status app) "local")
+    (if (probe-file path)
+        (ignore-errors
+          (with-open-file (in path :direction :input :external-format :utf-8)
+            (let ((lines (loop for ln = (read-line in nil nil) while ln collect ln)))
+              (when lines
+                (setf (app-note-lines app) lines
+                      (app-note-row app) (min (1- (length lines)) (app-note-row app))
+                      (app-note-col app) 0
+                      (app-note-dirty app) nil)))))
+        (setf (app-note-lines app) (list "# cadrlet field notes" "" "")
+              (app-note-row app) 2
+              (app-note-col app) 0
+              (app-note-dirty app) nil))))
 
 (defun save-notebook (app)
-  (let ((path (or (app-note-path app) (default-note-path))))
-    (ensure-directories-exist path)
-    (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
-      (dolist (ln (app-note-lines app))
-        (write-line ln out)))
-    (setf (app-note-dirty app) nil
-          (app-last-echo app) (format nil "(save-notebook ~S)" (namestring path)))))
+  (if (and (eq (app-note-source app) :switchyard) (app-note-id app))
+      (let ((content (join-lines-lf (app-note-lines app))))
+        (multiple-value-bind (note err)
+            (sy-note-update-remote (app-sy app) (app-note-id app) content
+                                   :expected-revision (app-note-rev app))
+          (if err
+              (progn
+                (setf (app-note-status app) (format nil "SAVE ERR: ~A" err)
+                      (app-last-echo app) (format nil "; save failed: ~A" err)
+                      (app-dirty app) t)
+                (list :error err))
+              (progn
+                (setf (app-note-rev app) (sy-note-revision note)
+                      (app-note-title app) (sy-note-title note)
+                      (app-note-dirty app) nil
+                      (app-note-status app) (format nil "saved -> Switchyard rev:~A" (sy-note-revision note))
+                      (app-last-echo app) (format nil "(sy-note-save ~S)" (sy-note-id note))
+                      (app-dirty app) t)
+                note))))
+      (let ((path (or (app-note-path app) (default-note-path))))
+        (ensure-directories-exist path)
+        (with-open-file (out path :direction :output :if-exists :supersede :external-format :utf-8)
+          (dolist (ln (app-note-lines app))
+            (write-line ln out)))
+        (setf (app-note-dirty app) nil
+              (app-note-status app) "saved locally"
+              (app-last-echo app) (format nil "(save-notebook ~S)" (namestring path))
+              (app-dirty app) t)
+        path)))
 
 ;;; ============================================================================
 ;;; Room Switching, Connection & Helpers
@@ -310,7 +438,8 @@
     (case target
       (:terminal
        (when a
-         (setf (app-pan-x app) 0)
+         (setf (app-pan-x app) 0
+               (app-pan-y app) 0)
          (send-terminal-attach st a (cell-grid-cols g) (max 10 (- (cell-grid-rows g) 3)))))
       (:transcript
        (setf (app-tx-follow app) t)
@@ -318,6 +447,13 @@
          (if (agent-tx-path a)
              (send-transcript-tail st a)
              (send-transcript-find st a))))
+      (:notebook
+       (let ((sy (app-sy app)))
+         (when (and (sy-configured-p sy) (null (sy-store-notes sy)))
+           (multiple-value-bind (notes err) (sy-notes-refresh-store sy)
+             (declare (ignore notes))
+             (setf (app-note-status app)
+                   (if err (format nil "Switchyard: ~A" err) "Switchyard notes synced"))))))
       (:field
        (setf (app-hw app) (read-hw-snapshot)))
       (:yard
@@ -684,13 +820,17 @@
     (if (null a)
         (grid-put g 3 2 "No terminal selected. Press F1 Desk to choose an agent." dim bg)
         (let* ((follow (string= (store-sizing-policy st) "follow-active"))
+               (alt-scr (= (agent-active-screen a) 1))
                (left (format nil "~A @ ~A :: ~A"
                              (agent-harness a) (agent-host a)
                              (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a))))
                (right (if follow
-                          (format nil "PTY ~Dx~D · follow-active [F8]" cols view-rows)
-                          (format nil "VIEW ~Dx~D of ~Dx~D · pan:~D · desktop-primary [F8]"
-                                  cols view-rows (agent-cols a) (agent-rows a) (app-pan-x app)))))
+                          (format nil "PTY ~Dx~D~A · follow-active [F8]"
+                                  cols view-rows (if alt-scr " · ALT PgUp/Dn=wheel" ""))
+                          (format nil "VIEW ~Dx~D of ~Dx~D~A · pan:~D,~D · desktop-primary [F8]"
+                                  cols view-rows (agent-cols a) (agent-rows a)
+                                  (if alt-scr " · ALT wheel" "")
+                                  (app-pan-x app) (app-pan-y app)))))
           (grid-put g 1 1 left fg-s bg2 +attr-bold+ (max 10 (- cols (length right) 4)))
           (grid-put g 1 (max 1 (- cols (length right) 1)) right cyan bg2 +attr-bold+)
           ;; Paint runs from Ghostty terminal snapshot/diff
@@ -698,7 +838,10 @@
                 (pan (if follow 0 (app-pan-x app))))
             (if (null srows)
                 (grid-put g 3 2 "Attaching to side2d terminal stream..." dim bg)
-                (let ((scroll-y (max 0 (- (length srows) view-rows))))
+                (let* ((max-py (if follow 0 (max 0 (- (length srows) view-rows))))
+                       (py (max 0 (min max-py (app-pan-y app))))
+                       (scroll-y (max 0 (- (length srows) view-rows py))))
+                  (setf (app-pan-y app) py)
                   (loop for vy below view-rows
                         for sy = (+ scroll-y vy)
                         for gy = (+ 2 vy)
@@ -719,7 +862,9 @@
                                   (incf col-pos))))))))
             ;; Position cursor when visible and not obscured by F12 overlay
             (when (and (agent-cursor-vis a) (not (app-f12-open app)) (not (app-interactor-open app)))
-              (let* ((scroll-y (if srows (max 0 (- (length srows) view-rows)) 0))
+              (let* ((max-py (if (or follow (null srows)) 0 (max 0 (- (length srows) view-rows))))
+                     (py (max 0 (min max-py (app-pan-y app))))
+                     (scroll-y (if srows (max 0 (- (length srows) view-rows py)) 0))
                      (cy (+ 2 (- (agent-cursor-y a) scroll-y)))
                      (cx (- (agent-cursor-x a) pan)))
                 (when (and (>= cy 2) (< cy (1- rows)) (>= cx 0) (< cx cols))
@@ -874,9 +1019,10 @@
           (setf (app-last-echo app) (format nil "=> ~A" (subseq out 0 (min 40 (length out))))))
       (error (e)
         (push (cons :err (format nil "ERROR: ~A" e)) (app-repl-log app))))
-    (when (> (length (app-repl-log app)) 60)
-      (setf (app-repl-log app) (subseq (app-repl-log app) 0 60)))
-    (setf (app-dirty app) t)))
+    (when (> (length (app-repl-log app)) 120)
+      (setf (app-repl-log app) (subseq (app-repl-log app) 0 120)))
+    (setf (app-repl-scroll app) 0
+          (app-dirty app) t)))
 
 (defun render-listener (app)
   (let* ((g (app-grid app))
@@ -894,12 +1040,7 @@
          (red (theme-color th :red))
          (insp (and (app-inspector-open app) (>= cols 90)))
          (main-w (if insp (- cols 38) cols)))
-    (grid-put g 1 2
-              (format nil "CADRLET LISTENER · ~A ~A (~A)"
-                      (lisp-implementation-type) (lisp-implementation-version) (machine-type))
-              cyan bg +attr-bold+ (- main-w 4))
-    (grid-hline g 2 0 main-w rule bg)
-    ;; Expand log into display lines from bottom up
+    ;; Expand log into display lines from newest (index 0) to oldest
     (let ((disp nil))
       (dolist (entry (reverse (app-repl-log app)))
         (destructuring-bind (kind . txt) entry
@@ -908,8 +1049,17 @@
             (loop for ln in (wrap-text txt (- main-w 6)) for li from 0 do
               (push (list (if (and (eq kind :in) (zerop li)) "λ> " pfx) col ln (eq kind :in)) disp)))))
       (let* ((avail (max 1 (- rows 6)))
-             (lines (reverse (subseq disp 0 (min avail (length disp)))))
+             (max-scr (max 0 (- (length disp) avail)))
+             (scr (max 0 (min max-scr (app-repl-scroll app))))
+             (lines (reverse (subseq disp scr (min (+ scr avail) (length disp)))))
              (y 3))
+        (setf (app-repl-scroll app) scr)
+        (grid-put g 1 2
+                  (format nil "CADRLET LISTENER · ~A ~A~A"
+                          (lisp-implementation-type) (lisp-implementation-version)
+                          (if (> scr 0) (format nil "  [+~D PgUp/Dn]" scr) "  [PgUp/Dn scroll]"))
+                  cyan bg +attr-bold+ (- main-w 4))
+        (grid-hline g 2 0 main-w rule bg)
         (dolist (item lines)
           (destructuring-bind (pfx col ln is-in) item
             (grid-put g y 2 pfx (if is-in cyan dim) bg (if is-in +attr-bold+ 0))
@@ -933,6 +1083,8 @@
         (grid-put g 1 (+ ix 2) "INSPECT *CURRENT*  [Tab]" dim bg2 +attr-bold+ (- iw 3))
         (grid-hline g 2 (1+ ix) (1- iw) rule bg2)
         (let* ((a (current-agent app))
+               (gx (app-gx app))
+               (gx-lbl (if (gx-configured-p gx) (gx-client-label gx) "unconfigured"))
                (slots
                  (if a
                      (list (cons "CLASS" "SIDE2-AGENT")
@@ -942,10 +1094,11 @@
                            (cons "SPACE" (agent-space-name a))
                            (cons "STATE" (string-upcase (agent-state a)))
                            (cons "PTY" (format nil "~Dx~D" (agent-cols a) (agent-rows a)))
-                           (cons "SIZING" (store-sizing-policy (app-store app)))
+                           (cons "GENERIX" gx-lbl)
                            (cons "TX-TURNS" (format nil "~D" (length (agent-tx-turns a))))
                            (cons "HEAP-MB" (format nil "~,1F MiB" (/ (sb-kernel:dynamic-usage) 1048576.0))))
                      (list (cons "CLASS" "CADRLET-APP")
+                           (cons "GENERIX" gx-lbl)
                            (cons "THEME" (symbol-name (app-theme app)))
                            (cons "HEAP-MB" (format nil "~,1F MiB" (/ (sb-kernel:dynamic-usage) 1048576.0)))))))
           (loop for (k . v) in slots for i from 0
@@ -955,8 +1108,11 @@
                   (grid-put g sy (+ ix 15) v fg bg2 0 (- iw 16))))))))
 
 ;;; ============================================================================
-;;; Room F5: Offline-First Notebook / Scratchpad
+;;; Room F5: Direct Switchyard Notes + Offline Local Scratchpad
 ;;; ============================================================================
+
+(defun notebook-entries-count (app)
+  (1+ (length (sy-store-notes (app-sy app)))))
 
 (defun render-notebook (app)
   (let* ((g (app-grid app))
@@ -964,29 +1120,84 @@
          (rows (cell-grid-rows g))
          (th (app-theme app))
          (bg (theme-color th :bg))
+         (bg2 (theme-color th :bg2))
+         (sel-bg (theme-color th :sel))
+         (fg (theme-color th :fg))
          (fg-s (theme-color th :fg-strong))
          (dim (theme-color th :dim))
          (rule (theme-color th :rule))
          (cyan (theme-color th :cyan))
-         (amber (theme-color th :amber)))
-    (grid-put g 1 2
-              (format nil "NOTEBOOK · ~A~A"
-                      (namestring (or (app-note-path app) #P"~/notes/cadrlet.md"))
-                      (if (app-note-dirty app) " [modified]" ""))
-              (if (app-note-dirty app) amber cyan) bg +attr-bold+ (- cols 30))
-    (grid-put g 1 (max 28 (- cols 28)) "Ctrl+S save  Alt+A blocked" dim bg)
-    (grid-hline g 2 0 cols rule bg)
-    (let* ((lines (app-note-lines app))
-           (avail (- rows 4))
-           (start (max 0 (- (app-note-row app) (max 0 (- avail 4))))))
-      (loop for i below avail
-            for li = (+ start i)
-            while (< li (length lines)) do
-              (grid-put g (+ 3 i) 3 (nth li lines) fg-s bg 0 (- cols 6)))
-      (unless (app-interactor-open app)
-        (setf (cell-grid-cursor-x g) (min (- cols 3) (+ 3 (app-note-col app)))
-              (cell-grid-cursor-y g) (+ 3 (- (app-note-row app) start))
-              (cell-grid-cursor-visible g) t)))))
+         (amber (theme-color th :amber))
+         (green (theme-color th :green))
+         (sy (app-sy app))
+         (notes (sy-store-notes sy))
+         (show-side (and (app-note-sidebar app) (>= cols 76)))
+         (split (if show-side (max 26 (min 34 (floor (* cols 28) 100))) 0))
+         (focus-list (and show-side (eq (app-note-focus app) :list))))
+    ;; Left Switchyard Notes sidebar
+    (when show-side
+      (grid-vline g split 1 (1- rows) rule bg)
+      (grid-put g 1 2
+                (format nil "SWITCHYARD NOTES (~D)" (length notes))
+                (if focus-list cyan dim) bg +attr-bold+ (- split 3))
+      (grid-hline g 2 1 (1- split) rule bg)
+      (let* ((total (1+ (length notes)))
+             (avail (max 1 (- rows 5)))
+             (lidx (max 0 (min (1- total) (app-note-list-idx app))))
+             (start (max 0 (- lidx (max 0 (1- avail))))))
+        (setf (app-note-list-idx app) lidx)
+        (loop for i below avail
+              for abs-i = (+ start i)
+              for y = (+ 3 i)
+              while (< abs-i total) do
+                (let* ((is-sel (= abs-i lidx))
+                       (is-open (if (zerop abs-i)
+                                    (eq (app-note-source app) :local)
+                                    (and (eq (app-note-source app) :switchyard)
+                                         (string= (or (app-note-id app) "")
+                                                  (sy-note-id (nth (1- abs-i) notes))))))
+                       (rbg (if is-sel (if focus-list sel-bg bg2) bg))
+                       (lbl (if (zerop abs-i)
+                                "[local] cadrlet.md"
+                                (sy-note-title (nth (1- abs-i) notes)))))
+                  (grid-fill g y 1 (1- split) rbg fg)
+                  (grid-put g y 2 (if is-open "●" (if is-sel "▸" " "))
+                            (if is-open green (if is-sel cyan dim)) rbg +attr-bold+)
+                  (grid-put g y 4 lbl
+                            (if is-sel (if focus-list cyan fg-s) (if is-open fg-s fg))
+                            rbg (if (or is-sel is-open) +attr-bold+ 0) (- split 5)))))
+      (grid-put g (- rows 2) 2
+                (if focus-list "Enter open  n new  r sync  Tab edit" "Tab list  Ctrl+B hide")
+                dim bg 0 (- split 3)))
+
+    ;; Right (or full-width) Markdown Editor pane
+    (let* ((ex (if show-side (+ split 2) 2))
+           (ew (- cols ex 1))
+           (src-tag (if (eq (app-note-source app) :switchyard)
+                        (format nil "SY:~A" (app-note-id app))
+                        "LOCAL"))
+           (hdr (format nil "~A · ~A~A~@[ · ~A~]"
+                        src-tag
+                        (or (app-note-title app) "untitled")
+                        (if (app-note-dirty app) " [mod]" "")
+                        (app-note-status app)))
+           (hints "Ctrl+S save  Ctrl+R reload  Tab list  PgUp/Dn"))
+      (grid-put g 1 ex hdr (if (app-note-dirty app) amber cyan) bg +attr-bold+
+                (max 10 (- ew (length hints) 2)))
+      (when (> ew (+ (length hints) 14))
+        (grid-put g 1 (- (+ ex ew) (length hints)) hints dim bg))
+      (grid-hline g 2 (if show-side (1+ split) 0) (if show-side (- cols split 1) cols) rule bg)
+      (let* ((lines (app-note-lines app))
+             (avail (max 1 (- rows 4)))
+             (start (max 0 (- (app-note-row app) (max 0 (- avail 4))))))
+        (loop for i below avail
+              for li = (+ start i)
+              while (< li (length lines)) do
+                (grid-put g (+ 3 i) ex (nth li lines) fg-s bg 0 ew))
+        (when (and (not focus-list) (not (app-interactor-open app)) (not (app-fuzzy-open app)))
+          (setf (cell-grid-cursor-x g) (min (- cols 2) (+ ex (app-note-col app)))
+                (cell-grid-cursor-y g) (+ 3 (- (app-note-row app) start))
+                (cell-grid-cursor-visible g) t))))))
 
 ;;; ============================================================================
 ;;; Room F6: Hardware Sensors & USB-Serial Field Console
@@ -1068,9 +1279,15 @@
                             (or (find-serial-device) "no /dev/ttyUSB* detected")))
                 amber bg +attr-bold+ rw)
       (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
-      (let* ((avail (- rows 6))
-             (slines (last (app-serial-lines app) avail))
+      (let* ((avail (max 1 (- rows 6)))
+             (all (app-serial-lines app))
+             (total (length all))
+             (max-scr (max 0 (- total avail)))
+             (scr (max 0 (min max-scr (app-serial-scroll app))))
+             (start (max 0 (- total avail scr)))
+             (slines (subseq all start (min total (+ start avail))))
              (y 3))
+        (setf (app-serial-scroll app) scr)
         (dolist (ln slines)
           (grid-put g y rx ln fg bg 0 rw)
           (incf y)))
@@ -1129,6 +1346,7 @@
           "  :          Open 1-line bottom Interactor (commands or Lisp forms)"
           "  g          Light up 1-letter jump labels on visible agents"
           "  ?          Jump straight to the F7 Docs chapter for the current room"
+          "  PgUp/PgDn  Scroll smoothly in EVERY room (F1/F3/F4/F5/F6/F7/F10 + F2 wheel)"
           "  q          Quit cadrlet cleanly (restores terminal)"))
    (cons "3. F1 Desk & Attention Inbox"
          (list
@@ -1159,16 +1377,22 @@
           "TWO SIZING POLICIES (toggle anytime with F8):"
           "  desktop-primary (default):"
           "    Preserves your desktop window's exact PTY dimensions (e.g. 160x48)."
-          "    Use Shift+Left / Shift+Right to pan horizontally without disrupting"
-          "    your desktop layout. Ideal for quick peeks and approvals."
+          "    Use Shift+Left/Right to pan horizontally and Shift+Up/Down to pan"
+          "    vertically without disrupting your desktop layout."
           ""
           "  follow-active:"
           "    Resizes the remote PTY to match the Eee PC's exact grid (e.g. 128x35)"
           "    so lines wrap cleanly edge-to-edge when working solo from the couch."
           ""
+          "SCROLLING AGY / ALTERNATE-SCREEN TUIS WITHOUT A MOUSE:"
+          "  When the remote app is in alternate screen (active_screen=1, e.g. agy),"
+          "  PgUp / PgDn synthesize SGR mouse-wheel events (ESC[<64 / ESC[<65) so"
+          "  agy scrolls its own buffer cleanly. Use Shift+PgUp/PgDn for raw PageUp/Dn."
+          "  For reading full agent replies smoothly at 128 cols, press F3 Log."
+          ""
           "ESCAPING PASSTHROUGH:"
           "  Every normal key (Ctrl+C, Ctrl+O, Esc, Tab, arrows) goes to the agent."
-          "  Press F1-F7 to switch rooms directly, or F12 to pop the escape overlay."))
+          "  Press F1-F10 to switch rooms directly, or F12 to pop the escape overlay."))
    (cons "5. F3 Transcript Reader (LOG)"
          (list
           "F3 LOG is your clean reading view of an agent's conversation (claude/codex/agy)."
@@ -1204,22 +1428,37 @@
           "  (brightness 60)              Set Eee PC backlight percentage"
           "  (attach) / (reconnect)       Attach current agent / reconnect WS"
           "  (sy-refresh) / (sy-table)    Refresh & inspect Switchyard fleet (*sy*)"
+          "  (sy-notes) / (sy-note-open id) / (sy-note-new \"Title\")  Direct Switchyard Notes"
+          "  (gx-status) / (gx-windows)   Query remote Generix desktop (*gx*)"
+          "  (gx-eval '(+ 40 2))          Lisp-to-Lisp eval inside live Generix SBCL"
+          "  (gx-bus) / (gx-merge)        Inspect Generix Agent Bus & Merge Master"
+          "  (gx-notify \"Done\" \"body\")   Send a live toast to the Generix desktop"
           "  (goto-room :yard)            Switch room programmatically"
           ""
-          "KEYS: Enter eval  |  Tab toggle CLOS Inspector  |  Ctrl+C clear  |  Ctrl+D quit"
+          "KEYS: Enter eval | PgUp/PgDn scroll log | Tab toggle Inspector | Ctrl+C clear"
           "BOTTOM INTERACTOR (:): accepts Lisp '(...)' OR shorthand like 'theme paper', 'sizing', 'quit'."))
-   (cons "7. F5 Notebook, F6 HW & Restarts"
+   (cons "7. F5 Switchyard Notes, F6 HW & F10 Yard"
          (list
-          "F5 NOTE (Offline-First Scratchpad):"
-          "  Calm Markdown buffer backed by ~/notes/cadrlet.md."
-          "  Type freely, arrows navigate, Enter splits lines, Ctrl+S saves to disk."
-          "  If an agent blocks while you write, Alt+A jumps to answer and Alt+; returns."
+          "F5 NOTE (Direct Switchyard Notes + Offline Local Scratchpad):"
+          "  Talks directly to Switchyard /api/notes (backed by SilverBullet — zero"
+          "  Generix hop!) with content-hash CAS conflict protection, plus local"
+          "  ~/notes/cadrlet.md fallback when offline."
+          "  Tab        Switch focus between Switchyard Notes sidebar and Markdown editor"
+          "  Ctrl+B     Hide / show the Notes sidebar"
+          "  Ctrl+S     Save directly to Switchyard (or local disk for [local])"
+          "  Ctrl+R     Reload current note from Switchyard / disk"
+          "  PgUp/PgDn  Scroll page-by-page in the Notes sidebar or editor"
+          "  In sidebar: j/k move, Enter open, n create new Switchyard note, r sync"
           ""
           "F6 HW (Hardware Sensors & USB-Serial Field Console):"
           "  Left pane: live load, CPU temp, BAT0 % & watts, backlight, RAM, zram, Wi-Fi."
           "  [-]/[[] dim backlight 10%   |   [+]/[]] brighten backlight 10%"
           "  Right pane: USB-serial console (/dev/ttyUSB0 @ 115200 8N1) for Sun Ultra 25"
           "  OpenBoot or embedded boards. Press [c] to connect, [d] to disconnect."
+          ""
+          "F10 YARD (Switchyard Fleet Model Board):"
+          "  Live hosts (CPU/RAM/GPU VRAM), workloads, and SQLite device locks."
+          "  Tab switch pane | f running/all | h host filter | PgUp/PgDn page | r sync"
           ""
           "INLINE LISP RESTART STRIP:"
           "  If Wi-Fi drops or side2ctl ws-serve disconnects, the bottom bar turns red"
@@ -1635,6 +1874,24 @@
     (when (and a (eq (app-room app) :terminal))
       (send-terminal-attach st a (cell-grid-cols g) (max 10 (- (cell-grid-rows g) 3)) next))))
 
+(defun build-sgr-wheel-sequence (direction col row &optional (ticks 5))
+  "Build TICKS xterm SGR-1006 mouse wheel sequences (button 64=up, 65=down)."
+  (let ((btn (if (eq direction :up) 64 65))
+        (cx (max 1 col))
+        (cy (max 1 row)))
+    (with-output-to-string (out)
+      (loop repeat (max 1 ticks) do
+        (format out "~C[<~D;~D;~DM" #\Escape btn cx cy)))))
+
+(defun send-sgr-wheel (app direction &optional (ticks 5))
+  (let ((st (app-store app))
+        (a (current-agent app)))
+    (when a
+      (let* ((cx (max 1 (floor (max 2 (agent-cols a)) 2)))
+             (cy (max 1 (floor (max 2 (agent-rows a)) 2)))
+             (seq (build-sgr-wheel-sequence direction cx cy ticks)))
+        (send-terminal-input st a seq)))))
+
 (defun forward-key-to-side2 (app key)
   (let ((st (app-store app))
         (a (current-agent app)))
@@ -1653,8 +1910,16 @@
         ((eq key :right)     (send-terminal-key st a "Right"))
         ((eq key :home)      (send-terminal-key st a "Home"))
         ((eq key :end)       (send-terminal-key st a "End"))
-        ((eq key :pgup)      (send-terminal-key st a "PageUp"))
-        ((eq key :pgdn)      (send-terminal-key st a "PageDown"))
+        ((eq key :pgup)
+         (if (= (agent-active-screen a) 1)
+             (send-sgr-wheel app :up 5)
+             (send-terminal-key st a "PageUp")))
+        ((eq key :pgdn)
+         (if (= (agent-active-screen a) 1)
+             (send-sgr-wheel app :down 5)
+             (send-terminal-key st a "PageDown")))
+        ((equal key '(:shift :pgup)) (send-terminal-key st a "PageUp"))
+        ((equal key '(:shift :pgdn)) (send-terminal-key st a "PageDown"))
         ((and (consp key) (eq (first key) :ctrl))
          (send-terminal-key st a (string (second key)) "ctrl"))
         ((and (consp key) (eq (first key) :alt))
@@ -1698,6 +1963,12 @@
         ((or (eq key :up) (equal key '(:ctrl #\p)) (equal key '(:ctrl #\k)))
          (when (> n 0)
            (setf (app-fuzzy-sel app) (mod (+ (app-fuzzy-sel app) n -1) n) (app-dirty app) t)))
+        ((eq key :pgdn)
+         (when (> n 0)
+           (setf (app-fuzzy-sel app) (min (1- n) (+ (app-fuzzy-sel app) 8)) (app-dirty app) t)))
+        ((eq key :pgup)
+         (when (> n 0)
+           (setf (app-fuzzy-sel app) (max 0 (- (app-fuzzy-sel app) 8)) (app-dirty app) t)))
         ((eq key :enter)
          (setf (app-fuzzy-open app) nil)
          (when (> n 0)
@@ -1770,6 +2041,10 @@
        (setf (app-pan-x app) (min 80 (+ (app-pan-x app) 12)) (app-dirty app) t))
       ((equal key '(:shift :left))
        (setf (app-pan-x app) (max 0 (- (app-pan-x app) 12)) (app-dirty app) t))
+      ((equal key '(:shift :up))
+       (setf (app-pan-y app) (+ (app-pan-y app) 5) (app-dirty app) t))
+      ((equal key '(:shift :down))
+       (setf (app-pan-y app) (max 0 (- (app-pan-y app) 5)) (app-dirty app) t))
       (t (forward-key-to-side2 app key)))
     (return-from handle-key))
 
@@ -1789,76 +2064,163 @@
                                           (agent-session-id (nth target (store-agents (app-store app)))))))))
     (return-from handle-key))
 
-  ;; 6. F4 Listener typing
+  ;; 6. F4 Listener typing & PgUp/PgDn output scroll
   (when (eq (app-room app) :listener)
-    (cond
-      ((eq key :tab)
-       (setf (app-inspector-open app) (not (app-inspector-open app)) (app-dirty app) t))
-      ((eq key :enter)
-       (let ((s (app-repl-input app)))
-         (setf (app-repl-input app) "")
-         (eval-lisp-string app s)))
-      ((eq key :backspace)
-       (let ((s (app-repl-input app)))
-         (when (> (length s) 0)
-           (setf (app-repl-input app) (subseq s 0 (1- (length s))) (app-dirty app) t))))
-      ((equal key '(:ctrl #\c))
-       (setf (app-repl-input app) "" (app-dirty app) t))
-      ((equal key '(:ctrl #\d))
-       (setf (app-running app) nil))
-      ((characterp key)
-       (setf (app-repl-input app)
-             (concatenate 'string (app-repl-input app) (string key))
-             (app-dirty app) t)))
+    (let ((page (max 4 (- (cell-grid-rows (app-grid app)) 8))))
+      (cond
+        ((eq key :tab)
+         (setf (app-inspector-open app) (not (app-inspector-open app)) (app-dirty app) t))
+        ((eq key :pgup)
+         (incf (app-repl-scroll app) page) (setf (app-dirty app) t))
+        ((eq key :pgdn)
+         (setf (app-repl-scroll app) (max 0 (- (app-repl-scroll app) page)) (app-dirty app) t))
+        ((eq key :end)
+         (setf (app-repl-scroll app) 0 (app-dirty app) t))
+        ((eq key :enter)
+         (let ((s (app-repl-input app)))
+           (setf (app-repl-input app) "" (app-repl-scroll app) 0)
+           (eval-lisp-string app s)))
+        ((eq key :backspace)
+         (let ((s (app-repl-input app)))
+           (when (> (length s) 0)
+             (setf (app-repl-input app) (subseq s 0 (1- (length s)))
+                   (app-repl-scroll app) 0 (app-dirty app) t))))
+        ((equal key '(:ctrl #\c))
+         (setf (app-repl-input app) "" (app-repl-scroll app) 0 (app-dirty app) t))
+        ((equal key '(:ctrl #\d))
+         (setf (app-running app) nil))
+        ((characterp key)
+         (setf (app-repl-input app)
+               (concatenate 'string (app-repl-input app) (string key))
+               (app-repl-scroll app) 0
+               (app-dirty app) t))))
     (return-from handle-key))
 
-  ;; 7. F5 Notebook editing
+  ;; 7. F5 Notebook (Direct Switchyard Notes sidebar + Markdown editor)
   (when (eq (app-room app) :notebook)
-    (let* ((lines (app-note-lines app))
-           (r (app-note-row app))
-           (c (app-note-col app))
-           (cur (nth r lines)))
+    (let ((page (max 4 (- (cell-grid-rows (app-grid app)) 6))))
       (cond
-        ((equal key '(:ctrl #\s)) (save-notebook app) (setf (app-dirty app) t))
-        ((eq key :up)
-         (when (> r 0)
-           (setf (app-note-row app) (1- r)
-                 (app-note-col app) (min c (length (nth (1- r) lines)))
-                 (app-dirty app) t)))
-        ((eq key :down)
-         (when (< (1+ r) (length lines))
-           (setf (app-note-row app) (1+ r)
-                 (app-note-col app) (min c (length (nth (1+ r) lines)))
-                 (app-dirty app) t)))
-        ((eq key :left)  (when (> c 0) (setf (app-note-col app) (1- c) (app-dirty app) t)))
-        ((eq key :right) (when (< c (length cur)) (setf (app-note-col app) (1+ c) (app-dirty app) t)))
-        ((eq key :enter)
-         (let ((head (subseq cur 0 c))
-               (tail (subseq cur c)))
-           (setf (nth r lines) head
-                 (app-note-lines app) (append (subseq lines 0 (1+ r)) (list tail) (nthcdr (1+ r) lines))
-                 (app-note-row app) (1+ r)
-                 (app-note-col app) 0
-                 (app-note-dirty app) t
-                 (app-dirty app) t)))
-        ((eq key :backspace)
-         (cond
-           ((> c 0)
-            (setf (nth r lines) (concatenate 'string (subseq cur 0 (1- c)) (subseq cur c))
-                  (app-note-col app) (1- c)
-                  (app-note-dirty app) t (app-dirty app) t))
-           ((> r 0)
-            (let* ((prev (nth (1- r) lines))
-                   (new-c (length prev)))
-              (setf (nth (1- r) lines) (concatenate 'string prev cur)
-                    (app-note-lines app) (append (subseq lines 0 r) (nthcdr (1+ r) lines))
-                    (app-note-row app) (1- r)
-                    (app-note-col app) new-c
-                    (app-note-dirty app) t (app-dirty app) t)))))
-        ((characterp key)
-         (setf (nth r lines) (concatenate 'string (subseq cur 0 c) (string key) (subseq cur c))
-               (app-note-col app) (1+ c)
-               (app-note-dirty app) t (app-dirty app) t))))
+        ((equal key '(:ctrl #\b))
+         (setf (app-note-sidebar app) (not (app-note-sidebar app))
+               (app-note-focus app) :editor
+               (app-dirty app) t)
+         (return-from handle-key))
+        ((eq key :tab)
+         (if (app-note-sidebar app)
+             (setf (app-note-focus app)
+                   (if (eq (app-note-focus app) :list) :editor :list))
+             (setf (app-note-sidebar app) t
+                   (app-note-focus app) :list))
+         (setf (app-dirty app) t)
+         (return-from handle-key))
+        ((equal key '(:ctrl #\s))
+         (save-notebook app)
+         (setf (app-dirty app) t)
+         (return-from handle-key))
+        ((equal key '(:ctrl #\r))
+         (if (and (eq (app-note-source app) :switchyard) (app-note-id app))
+             (open-sy-note-into-app app (app-note-id app))
+             (load-notebook app))
+         (setf (app-dirty app) t)
+         (return-from handle-key)))
+
+      ;; Sidebar list focus
+      (when (and (app-note-sidebar app) (eq (app-note-focus app) :list))
+        (let* ((notes (sy-store-notes (app-sy app)))
+               (total (1+ (length notes))))
+          (cond
+            ((eq key :esc)
+             (setf (app-note-focus app) :editor (app-dirty app) t))
+            ((or (eql key #\j) (eq key :down))
+             (setf (app-note-list-idx app) (mod (1+ (app-note-list-idx app)) total)
+                   (app-dirty app) t))
+            ((or (eql key #\k) (eq key :up))
+             (setf (app-note-list-idx app) (mod (+ (app-note-list-idx app) total -1) total)
+                   (app-dirty app) t))
+            ((eq key :pgdn)
+             (setf (app-note-list-idx app) (min (1- total) (+ (app-note-list-idx app) page))
+                   (app-dirty app) t))
+            ((eq key :pgup)
+             (setf (app-note-list-idx app) (max 0 (- (app-note-list-idx app) page))
+                   (app-dirty app) t))
+            ((eql key #\r)
+             (multiple-value-bind (res err) (sy-notes-refresh-store (app-sy app))
+               (declare (ignore res))
+               (setf (app-note-status app)
+                     (if err (format nil "ERR: ~A" err) "synced")
+                     (app-dirty app) t)))
+            ((eql key #\n)
+             (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
+               (declare (ignore sec))
+               (let ((title (format nil "Field Note ~4,'0D-~2,'0D-~2,'0D ~2,'0D:~2,'0D" yr mon day hr min)))
+                 (sy-note-new title))))
+            ((eq key :enter)
+             (let ((idx (app-note-list-idx app)))
+               (if (zerop idx)
+                   (progn
+                     (load-notebook app)
+                     (setf (app-note-focus app) :editor (app-dirty app) t))
+                   (let ((chosen (nth (1- idx) notes)))
+                     (when chosen (open-sy-note-into-app app (sy-note-id chosen)))))))))
+        (return-from handle-key))
+
+      ;; Editor focus
+      (let* ((lines (app-note-lines app))
+             (r (app-note-row app))
+             (c (app-note-col app))
+             (cur (nth r lines)))
+        (cond
+          ((eq key :up)
+           (when (> r 0)
+             (setf (app-note-row app) (1- r)
+                   (app-note-col app) (min c (length (nth (1- r) lines)))
+                   (app-dirty app) t)))
+          ((eq key :down)
+           (when (< (1+ r) (length lines))
+             (setf (app-note-row app) (1+ r)
+                   (app-note-col app) (min c (length (nth (1+ r) lines)))
+                   (app-dirty app) t)))
+          ((eq key :pgup)
+           (let ((nr (max 0 (- r page))))
+             (setf (app-note-row app) nr
+                   (app-note-col app) (min c (length (nth nr lines)))
+                   (app-dirty app) t)))
+          ((eq key :pgdn)
+           (let ((nr (min (1- (length lines)) (+ r page))))
+             (setf (app-note-row app) nr
+                   (app-note-col app) (min c (length (nth nr lines)))
+                   (app-dirty app) t)))
+          ((eq key :home)  (setf (app-note-col app) 0 (app-dirty app) t))
+          ((eq key :end)   (setf (app-note-col app) (length cur) (app-dirty app) t))
+          ((eq key :left)  (when (> c 0) (setf (app-note-col app) (1- c) (app-dirty app) t)))
+          ((eq key :right) (when (< c (length cur)) (setf (app-note-col app) (1+ c) (app-dirty app) t)))
+          ((eq key :enter)
+           (let ((head (subseq cur 0 c))
+                 (tail (subseq cur c)))
+             (setf (nth r lines) head
+                   (app-note-lines app) (append (subseq lines 0 (1+ r)) (list tail) (nthcdr (1+ r) lines))
+                   (app-note-row app) (1+ r)
+                   (app-note-col app) 0
+                   (app-note-dirty app) t
+                   (app-dirty app) t)))
+          ((eq key :backspace)
+           (cond
+             ((> c 0)
+              (setf (nth r lines) (concatenate 'string (subseq cur 0 (1- c)) (subseq cur c))
+                    (app-note-col app) (1- c)
+                    (app-note-dirty app) t (app-dirty app) t))
+             ((> r 0)
+              (let* ((prev (nth (1- r) lines))
+                     (new-c (length prev)))
+                (setf (nth (1- r) lines) (concatenate 'string prev cur)
+                      (app-note-lines app) (append (subseq lines 0 r) (nthcdr (1+ r) lines))
+                      (app-note-row app) (1- r)
+                      (app-note-col app) new-c
+                      (app-note-dirty app) t (app-dirty app) t)))))
+          ((characterp key)
+           (setf (nth r lines) (concatenate 'string (subseq cur 0 c) (string key) (subseq cur c))
+                 (app-note-col app) (1+ c)
+                 (app-note-dirty app) t (app-dirty app) t)))))
     (return-from handle-key))
 
   ;; 8. Cockpit Navigation Mode (F1 Desk, F3 Transcript, F6 Field, F7 Docs)
@@ -1895,6 +2257,10 @@
           (when (> n 0) (select-agent-at app (1+ (app-selected-idx app)))))
          ((or (eql key #\k) (eq key :up))
           (when (> n 0) (select-agent-at app (+ (app-selected-idx app) n -1))))
+         ((eq key :pgdn)
+          (when (> n 0) (select-agent-at app (min (1- n) (+ (app-selected-idx app) 5)))))
+         ((eq key :pgup)
+          (when (> n 0) (select-agent-at app (max 0 (- (app-selected-idx app) 5)))))
          ((eq key :enter) (switch-room app :terminal))
          ((eql key #\v)   (switch-room app :transcript))
          ((eql key #\i)   (setf (app-inspector-open app) t) (switch-room app :listener))
@@ -1965,34 +2331,54 @@
             (let ((n (length (sy-store-hosts (app-sy app)))))
               (when (> n 0) (setf (app-sy-host-idx app) (mod (+ (app-sy-host-idx app) n -1) n) (app-dirty app) t)))
             (let ((n (length (filtered-sy-workloads app))))
-              (when (> n 0) (setf (app-sy-wl-idx app) (mod (+ (app-sy-wl-idx app) n -1) n) (app-dirty app) t)))))))
+              (when (> n 0) (setf (app-sy-wl-idx app) (mod (+ (app-sy-wl-idx app) n -1) n) (app-dirty app) t)))))
+       ((eq key :pgdn)
+        (let ((page (max 4 (- (cell-grid-rows (app-grid app)) 10))))
+          (if (eq (app-sy-pane app) :hosts)
+              (let ((n (length (sy-store-hosts (app-sy app)))))
+                (when (> n 0) (setf (app-sy-host-idx app) (min (1- n) (+ (app-sy-host-idx app) page)) (app-dirty app) t)))
+              (let ((n (length (filtered-sy-workloads app))))
+                (when (> n 0) (setf (app-sy-wl-idx app) (min (1- n) (+ (app-sy-wl-idx app) page)) (app-dirty app) t))))))
+       ((eq key :pgup)
+        (let ((page (max 4 (- (cell-grid-rows (app-grid app)) 10))))
+          (if (eq (app-sy-pane app) :hosts)
+              (let ((n (length (sy-store-hosts (app-sy app)))))
+                (when (> n 0) (setf (app-sy-host-idx app) (max 0 (- (app-sy-host-idx app) page)) (app-dirty app) t)))
+              (let ((n (length (filtered-sy-workloads app))))
+                (when (> n 0) (setf (app-sy-wl-idx app) (max 0 (- (app-sy-wl-idx app) page)) (app-dirty app) t))))))))
     ((eq (app-room app) :field)
-     (cond
-       ((or (eql key #\-) (eql key #\[))
-        (let ((cur (or (hw-snapshot-backlight-pct (app-hw app)) 50)))
-          (brightness (- cur 10))))
-       ((or (eql key #\+) (eql key #\=) (eql key #\]))
-        (let ((cur (or (hw-snapshot-backlight-pct (app-hw app)) 50)))
-          (brightness (+ cur 10))))
-       ((eql key #\c)
-        (let ((dev (find-serial-device)))
-          (when (and dev (< (app-serial-fd app) 0))
-            (let ((fd (%cadrlet-open-serial dev 115200)))
-              (if (>= fd 0)
-                  (progn
-                    (setf (app-serial-fd app) fd (app-serial-dev app) dev
-                          (app-dirty app) t)
-                    (setf (app-serial-lines app)
-                          (append (app-serial-lines app)
-                                  (list (format nil "--- Connected ~A @ 115200 8N1 ---" dev)))))
-                  (setf (app-last-echo app) (format nil "; open ~A failed" dev)
-                        (app-dirty app) t))))))
-       ((eql key #\d)
-        (when (>= (app-serial-fd app) 0)
-          (%cadrlet-close-fd (app-serial-fd app))
-          (setf (app-serial-fd app) -1 (app-dirty app) t)
-          (setf (app-serial-lines app)
-                (append (app-serial-lines app) (list "--- Disconnected ---")))))))))
+     (let ((page (max 4 (- (cell-grid-rows (app-grid app)) 8))))
+       (cond
+         ((eq key :pgup)
+          (incf (app-serial-scroll app) page) (setf (app-dirty app) t))
+         ((eq key :pgdn)
+          (setf (app-serial-scroll app) (max 0 (- (app-serial-scroll app) page)) (app-dirty app) t))
+         ((or (eql key #\-) (eql key #\[))
+          (let ((cur (or (hw-snapshot-backlight-pct (app-hw app)) 50)))
+            (brightness (- cur 10))))
+         ((or (eql key #\+) (eql key #\=) (eql key #\]))
+          (let ((cur (or (hw-snapshot-backlight-pct (app-hw app)) 50)))
+            (brightness (+ cur 10))))
+         ((eql key #\c)
+          (let ((dev (find-serial-device)))
+            (when (and dev (< (app-serial-fd app) 0))
+              (let ((fd (%cadrlet-open-serial dev 115200)))
+                (if (>= fd 0)
+                    (progn
+                      (setf (app-serial-fd app) fd (app-serial-dev app) dev
+                            (app-serial-scroll app) 0
+                            (app-dirty app) t)
+                      (setf (app-serial-lines app)
+                            (append (app-serial-lines app)
+                                    (list (format nil "--- Connected ~A @ 115200 8N1 ---" dev)))))
+                    (setf (app-last-echo app) (format nil "; open ~A failed" dev)
+                          (app-dirty app) t))))))
+         ((eql key #\d)
+          (when (>= (app-serial-fd app) 0)
+            (%cadrlet-close-fd (app-serial-fd app))
+            (setf (app-serial-fd app) -1 (app-dirty app) t)
+            (setf (app-serial-lines app)
+                  (append (app-serial-lines app) (list "--- Disconnected ---"))))))))))
 
 (defun run-event-loop (app)
   (ensure-tty-shim)

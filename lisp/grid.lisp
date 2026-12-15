@@ -299,10 +299,12 @@
          (#\~
           (let ((code (or (ignore-errors
                             (parse-integer params-str :junk-allowed t))
-                          0)))
+                          0))
+                (shift (search ";2" params-str)))
             (case code
               (1 :home) (2 :insert) (3 :delete) (4 :end)
-              (5 :pgup) (6 :pgdn)
+              (5 (if shift '(:shift :pgup) :pgup))
+              (6 (if shift '(:shift :pgdn) :pgdn))
               (11 :f1) (12 :f2) (13 :f3) (14 :f4)
               (15 :f5) (17 :f6) (18 :f7) (19 :f8)
               (20 :f9) (21 :f10) (23 :f11) (24 :f12)

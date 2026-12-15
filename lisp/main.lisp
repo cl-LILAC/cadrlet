@@ -33,8 +33,8 @@
   (format t "  --demo             Launch with built-in offline demo data~%")
   (format t "  --version          Print version and exit~%")
   (format t "  --help             Show this help~%~%")
-  (format t "Keys: F1 Desk  F2 Term  F3 Log  F4 Lisp  F5 Note  F6 HW  F7 Docs~%")
-  (format t "      F8 Sizing  F9 Theme  F12 Escape  Alt+A Blocked  Alt+; Return  : Interactor  ? Docs~%"))
+  (format t "Keys: F1 Desk  F2 Term  F3 Log  F4 Lisp  F5 Note  F6 HW  F7 Docs  F10 Yard~%")
+  (format t "      F8 Sizing  F9 Theme  F12 Escape  Alt+A Blocked  Alt+; Return  PgUp/PgDn Scroll~%"))
 
 (defun parse-theme-arg (s)
   (cond
@@ -51,6 +51,8 @@
          (sy-token nil)
          (sy-token-file nil)
          (sy-ca nil)
+         (gx-cmd nil)
+         (gx-label nil)
          (theme nil)
          (demo nil))
     ;; Parse CLI args
@@ -91,6 +93,8 @@
         (unless sy-token      (setf sy-token (getf cfg :switchyard-token)))
         (unless sy-token-file (setf sy-token-file (getf cfg :switchyard-token-file)))
         (unless sy-ca         (setf sy-ca (getf cfg :switchyard-ca)))
+        (unless gx-cmd        (setf gx-cmd (getf cfg :generix-cmd)))
+        (unless gx-label      (setf gx-label (getf cfg :generix-label)))
         (unless theme         (setf theme (getf cfg :theme)))))
     ;; Default token file if not provided
     (unless (or token token-file)
@@ -106,13 +110,17 @@
     (multiple-value-bind (rows cols) (tty-size 1)
       (let* ((store (make-instance 'side2-store))
              (sy (make-instance 'sy-store :url sy-url :token sy-token :ca-cert sy-ca))
+             (gx (make-instance 'gx-client
+                                :command gx-cmd
+                                :label (or gx-label (if gx-cmd "generix" "unconfigured"))))
              (app (make-instance 'cadrlet-app
                                  :store store
                                  :sy sy
+                                 :gx gx
                                  :grid (make-grid cols rows)
                                  :theme (or theme :amber))))
         (setf (app-repl-log app)
-              (list (cons :out "Try: (blocked-agents)  (format-table *agents*)  (set-theme :paper)  (brightness 70)")))
+              (list (cons :out "Try: (blocked-agents)  (sy-table)  (sy-notes)  (gx-status)  (gx-eval '(+ 40 2))")))
         (cond
           (demo
            (seed-demo-store store))

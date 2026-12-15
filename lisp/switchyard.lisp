@@ -1,3 +1,6 @@
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (require :sb-posix))
+
 (in-package #:cadrlet)
 
 ;;; ============================================================================
@@ -51,6 +54,21 @@
             (sy-lock-device l) (string-upcase (sy-lock-state l))
             (when (> (length (sy-lock-owner l)) 0) (sy-lock-owner l)))))
 
+(defclass sy-note ()
+  ((id         :initarg :id         :initform "" :accessor sy-note-id)
+   (filename   :initarg :filename   :initform "" :accessor sy-note-filename)
+   (title      :initarg :title      :initform "" :accessor sy-note-title)
+   (snippet    :initarg :snippet    :initform "" :accessor sy-note-snippet)
+   (size-bytes :initarg :size-bytes :initform 0  :accessor sy-note-size-bytes)
+   (updated-at :initarg :updated-at :initform "" :accessor sy-note-updated-at)
+   (revision   :initarg :revision   :initform "" :accessor sy-note-revision)
+   (content    :initarg :content    :initform nil :accessor sy-note-content)))
+
+(defmethod print-object ((n sy-note) stream)
+  (print-unreadable-object (n stream :type t)
+    (format stream "~A (~S rev:~A)"
+            (sy-note-id n) (sy-note-title n) (sy-note-revision n))))
+
 (defclass sy-store ()
   ((url        :initarg :url        :initform nil :accessor sy-store-url)
    (token      :initarg :token      :initform nil :accessor sy-store-token)
@@ -58,11 +76,21 @@
    (hosts      :initarg :hosts      :initform nil :accessor sy-store-hosts)
    (workloads  :initarg :workloads  :initform nil :accessor sy-store-workloads)
    (locks      :initarg :locks      :initform nil :accessor sy-store-locks)
+   (notes      :initarg :notes      :initform nil :accessor sy-store-notes)
+   (notes-dir  :initarg :notes-dir  :initform nil :accessor sy-store-notes-dir)
    (last-sync  :initarg :last-sync  :initform nil :accessor sy-store-last-sync)
    (last-error :initarg :last-error :initform nil :accessor sy-store-last-error)))
 
 (defun sy-configured-p (sy)
   (and sy (stringp (sy-store-url sy)) (> (length (sy-store-url sy)) 0)))
+
+(defun sy-parse-error-body (stdout-str stderr-str exit-code)
+  (let* ((parsed (ignore-errors (json-parse stdout-str)))
+         (jerr (and (hash-table-p parsed) (jget parsed "error"))))
+    (cond
+      ((and (stringp jerr) (> (length jerr) 0)) jerr)
+      ((> (length stderr-str) 0) stderr-str)
+      (t (format nil "HTTP error (curl exit ~D)" exit-code)))))
 
 (defun sy-http-get (sy path)
   "Fetch JSON from Switchyard HTTPS endpoint via curl --config - (token never on argv)."
@@ -102,9 +130,63 @@
             (values (json-parse stdout-str) nil)
           (error (e)
             (values nil (format nil "JSON parse error: ~A" e))))
-        (values nil (if (> (length stderr-str) 0)
-                        stderr-str
-                        (format nil "HTTP error (curl exit ~D)" exit-code))))))
+        (values nil (sy-parse-error-body stdout-str stderr-str exit-code)))))
+
+(defun sy-http-post (sy path payload-obj)
+  "POST JSON to Switchyard HTTPS endpoint. Config (with bearer token) uses a 0600 temp file; JSON body streams over stdin."
+  (unless (sy-configured-p sy)
+    (return-from sy-http-post (values nil "Switchyard URL not configured")))
+  (let* ((base (string-right-trim "/" (sy-store-url sy)))
+         (full-url (concatenate 'string base path))
+         (body-str (json-stringify (or payload-obj (make-hash-table :test #'equal))))
+         (cfg-path (format nil "/tmp/cadrlet-sy-~D-~D.cfg" (sb-posix:getpid) (get-internal-real-time)))
+         (stdout-str "")
+         (stderr-str "")
+         (exit-code -1))
+    (unwind-protect
+         (progn
+           (handler-case
+               (let ((fd (sb-posix:open cfg-path
+                                        (logior sb-posix:o-wronly sb-posix:o-creat sb-posix:o-excl)
+                                        #o600)))
+                 (unwind-protect
+                      (let ((stream (sb-sys:make-fd-stream fd :output t :external-format :utf-8)))
+                        (format stream "silent~%show-error~%fail-with-body~%connect-timeout = 3~%max-time = 8~%")
+                        (when (and (sy-store-ca-cert sy) (probe-file (sy-store-ca-cert sy)))
+                          (format stream "cacert = \"~A\"~%" (namestring (sy-store-ca-cert sy))))
+                        (when (and (sy-store-token sy) (> (length (sy-store-token sy)) 0))
+                          (format stream "header = \"Authorization: Bearer ~A\"~%" (sy-store-token sy)))
+                        (format stream "header = \"Content-Type: application/json\"~%")
+                        (format stream "request = \"POST\"~%")
+                        (format stream "data-binary = \"@-\"~%")
+                        (format stream "url = \"~A\"~%" full-url)
+                        (finish-output stream))
+                   (sb-posix:close fd)))
+             (error (e)
+               (return-from sy-http-post (values nil (format nil "curl cfg error: ~A" e)))))
+           (handler-case
+               (with-input-from-string (in body-str)
+                 (let ((out-s (make-string-output-stream))
+                       (err-s (make-string-output-stream)))
+                   (let ((proc (sb-ext:run-program "curl" (list "--config" cfg-path)
+                                                   :search t
+                                                   :input in
+                                                   :output out-s
+                                                   :error err-s
+                                                   :wait t)))
+                     (setf exit-code (sb-ext:process-exit-code proc)
+                           stdout-str (get-output-stream-string out-s)
+                           stderr-str (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                   (get-output-stream-string err-s))))))
+             (error (e)
+               (return-from sy-http-post (values nil (format nil "curl exec error: ~A" e)))))
+           (if (zerop exit-code)
+               (handler-case
+                   (values (json-parse stdout-str) nil)
+                 (error (e)
+                   (values nil (format nil "JSON parse error: ~A" e))))
+               (values nil (sy-parse-error-body stdout-str stderr-str exit-code))))
+      (ignore-errors (when (probe-file cfg-path) (delete-file cfg-path))))))
 
 (defun bytes-to-gb (b)
   (when (numberp b) (/ (float b) 1073741824.0)))
@@ -178,8 +260,85 @@
 
 (declaim (ftype (function () string) current-hhmm))
 
+(defun parse-sy-note (obj)
+  (when (hash-table-p obj)
+    (make-instance 'sy-note
+                   :id (or (jget obj "id") "")
+                   :filename (or (jget obj "filename") "")
+                   :title (or (jget obj "title") (jget obj "id") "")
+                   :snippet (or (jget obj "snippet") "")
+                   :size-bytes (or (jget obj "size_bytes") 0)
+                   :updated-at (or (jget obj "updated_at") "")
+                   :revision (or (jget obj "revision") "")
+                   :content (jget obj "content"))))
+
+(defun parse-sy-notes! (sy obj)
+  (when (hash-table-p obj)
+    (when (jget obj "notes_dir")
+      (setf (sy-store-notes-dir sy) (jget obj "notes_dir")))
+    (let ((vec (jget obj "notes")))
+      (when (vectorp vec)
+        (setf (sy-store-notes sy)
+              (loop for item across vec
+                    for note = (parse-sy-note item)
+                    when note collect note))))))
+
+(defun sy-notes-refresh-store (sy)
+  "Fetch plain-Markdown notes index directly from Switchyard GET /api/notes."
+  (multiple-value-bind (obj err) (sy-http-get sy "/api/notes")
+    (if err
+        (values nil err)
+        (progn
+          (parse-sy-notes! sy obj)
+          (values (sy-store-notes sy) nil)))))
+
+(defun sy-note-fetch (sy id)
+  "Fetch a single Switchyard note (with full content and CAS revision) directly via GET /api/notes/{id}."
+  (multiple-value-bind (obj err) (sy-http-get sy (format nil "/api/notes/~A" id))
+    (if err
+        (values nil err)
+        (values (parse-sy-note obj) nil))))
+
+(defun sy-note-update-remote (sy id content &key expected-revision)
+  "Save a note directly to Switchyard POST /api/notes/{id} (using content-hash CAS when expected-revision is given)."
+  (let ((payload (make-hash-table :test #'equal)))
+    (setf (gethash "content" payload) content)
+    (when (and expected-revision (> (length expected-revision) 0))
+      (setf (gethash "expected_revision" payload) expected-revision))
+    (multiple-value-bind (obj err) (sy-http-post sy (format nil "/api/notes/~A" id) payload)
+      (if err
+          (values nil err)
+          (let ((note (parse-sy-note obj)))
+            (sy-notes-refresh-store sy)
+            (values note nil))))))
+
+(defun sy-note-create-remote (sy &key title slug (content ""))
+  "Create a new note directly in Switchyard POST /api/notes."
+  (let ((payload (make-hash-table :test #'equal)))
+    (when (and title (> (length title) 0)) (setf (gethash "title" payload) title))
+    (when (and slug (> (length slug) 0))   (setf (gethash "slug" payload) slug))
+    (setf (gethash "content" payload) (or content ""))
+    (multiple-value-bind (obj err) (sy-http-post sy "/api/notes" payload)
+      (if err
+          (values nil err)
+          (let ((note (parse-sy-note obj)))
+            (sy-notes-refresh-store sy)
+            (values note nil))))))
+
+(defun sy-note-delete-remote (sy id &key expected-revision)
+  "Delete a note directly in Switchyard POST /api/notes/{id}/delete."
+  (let ((payload (make-hash-table :test #'equal)))
+    (when (and expected-revision (> (length expected-revision) 0))
+      (setf (gethash "expected_revision" payload) expected-revision))
+    (multiple-value-bind (obj err) (sy-http-post sy (format nil "/api/notes/~A/delete" id) payload)
+      (if err
+          (values nil err)
+          (progn
+            (sy-notes-refresh-store sy)
+            (values obj nil))))))
+
 (defun sy-refresh-store (sy)
-  "Refresh cached Switchyard fleet + locks into SY. Returns T on success, NIL on error."
+  "Refresh cached Switchyard fleet + locks + notes index into SY. Returns T on success, NIL on error."
   (unless (sy-configured-p sy)
     (setf (sy-store-last-error sy) "Not configured (set :switchyard-url in ~/.config/cadrlet/config.lisp)")
     (return-from sy-refresh-store nil))
@@ -191,6 +350,7 @@
   (multiple-value-bind (locks err) (sy-http-get sy "/api/locks")
     (when (and locks (null err))
       (parse-sy-locks! sy locks)))
+  (sy-notes-refresh-store sy)
   (setf (sy-store-last-error sy) nil
         (sy-store-last-sync sy) (current-hhmm))
   t)

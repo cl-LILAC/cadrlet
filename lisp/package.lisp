@@ -9,6 +9,7 @@
    #:*inbox*
    #:*current*
    #:*sy*
+   #:*gx*
    ;; Interactive Lisp API (usable directly from F4 Listener & bottom Interactor)
    #:blocked-agents
    #:inbox
@@ -22,12 +23,25 @@
    #:format-table
    #:new-agent
    #:reconnect
-   ;; Switchyard API
+   ;; Switchyard API (fleet + direct Switchyard Notes)
    #:sy-refresh
    #:sy-hosts
    #:sy-workloads
    #:sy-locks
    #:sy-table
+   #:sy-notes
+   #:sy-note-open
+   #:sy-note-save
+   #:sy-note-new
+   ;; Remote Generix Lisp-to-Lisp API
+   #:gx-call
+   #:gx-eval
+   #:gx-status
+   #:gx-windows
+   #:gx-bus
+   #:gx-merge
+   #:gx-notify
+   #:gx-tools
    ;; Conditions & Restarts
    #:side2-error
    #:side2-disconnected

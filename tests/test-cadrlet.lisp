@@ -6,6 +6,7 @@
              "lisp/hardware.lisp"
              "lisp/side2.lisp"
              "lisp/switchyard.lisp"
+             "lisp/generix.lisp"
              "lisp/ui.lisp"
              "lisp/main.lisp"))
   (load f))
@@ -201,8 +202,82 @@
     (check "sy-parse-hosts" (= (length (sy-store-hosts sy)) 1))
     (check "sy-parse-workloads" (= (length (sy-store-workloads sy)) 1))
     (check "sy-parse-locks" (= (length (sy-store-locks sy)) 2))
+    (parse-sy-notes!
+     sy
+     (json-parse
+      "{\"notes_dir\":\"/tmp/notes\",\"notes\":[{\"id\":\"alpha\",\"filename\":\"alpha.md\",\"title\":\"Alpha Note\",\"snippet\":\"hello\",\"size_bytes\":12,\"revision\":\"abc123\"}]}"))
+    (check "sy-parse-notes" (and (= (length (sy-store-notes sy)) 1)
+                                 (string= (sy-note-id (first (sy-store-notes sy))) "alpha")))
+    (check "lines-roundtrip" (equal (split-lines-lf (format nil "a~%b~%c")) '("a" "b" "c")))
+    (setf (app-room app) :notebook (app-note-focus app) :list)
+    (check "render-notebook-sidebar" (progn (render-notebook app) t))
+    (handle-key app :pgdn)
+    (check "notebook-list-pgdn" (= (app-note-list-idx app) 1))
+    (handle-key app :tab)
+    (check "notebook-tab-to-editor" (eq (app-note-focus app) :editor))
+    (setf (app-note-lines app) (loop for i below 40 collect (format nil "line ~D" i))
+          (app-note-row app) 0)
+    (handle-key app :pgdn)
+    (check "notebook-editor-pgdn" (> (app-note-row app) 0))
+    (handle-key app :pgup)
+    (check "notebook-editor-pgup" (= (app-note-row app) 0))
+    ;; Global PgUp/PgDn in F4 Listener
+    (setf (app-room app) :listener
+          (app-repl-log app) (loop for i below 40 collect (cons :out (format nil "val ~D" i)))
+          (app-repl-scroll app) 0)
+    (handle-key app :pgup)
+    (check "listener-pgup" (> (app-repl-scroll app) 0))
+    (check "render-listener-scrolled" (progn (render-listener app) t))
+    (handle-key app :pgdn)
+    (check "listener-pgdn" (= (app-repl-scroll app) 0))
+    ;; Global PgUp/PgDn in F10 Yard
     (setf (app-room app) :yard)
-    (check "render-yard-populated" (progn (render-yard app) t)))
+    (check "render-yard-populated" (progn (render-yard app) t))
+    (handle-key app :pgdn)
+    (handle-key app :pgup)
+    ;; Shift+PgUp/PgDn decode + SGR mouse wheel + active_screen
+    (check "decode-shift-pgup" (equal (decode-key-bytes #(27 91 53 59 50 126)) '((:shift :pgup))))
+    (check "decode-shift-pgdn" (equal (decode-key-bytes #(27 91 54 59 50 126)) '((:shift :pgdn))))
+    (let ((seq-up (build-sgr-wheel-sequence :up 40 12 2))
+          (seq-dn (build-sgr-wheel-sequence :down 40 12 2)))
+      (check "sgr-wheel-up" (string= seq-up (format nil "~C[<64;40;12M~C[<64;40;12M" #\Escape #\Escape)))
+      (check "sgr-wheel-dn" (string= seq-dn (format nil "~C[<65;40;12M~C[<65;40;12M" #\Escape #\Escape))))
+    (let ((a0 (first (store-agents st))))
+      (apply-terminal-frame!
+       st
+       (json-parse (format nil "{\"host\":~S,\"session_id\":~D,\"cols\":100,\"rows\":40,\"active_screen\":1,\"lines\":[]}"
+                           (agent-host a0) (agent-session-id a0)))
+       t)
+      (check "active-screen-parsed" (= (agent-active-screen a0) 1)))
+    ;; Generix JSON-RPC framing & parser
+    (let ((line (gx-build-rpc-line 7 "tools/call" (jhash "name" "sys_status"))))
+      (check "gx-rpc-line" (and (search "\"jsonrpc\":\"2.0\"" line) (search "\"id\":7" line))))
+    (multiple-value-bind (res err)
+        (gx-parse-rpc-response "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"isError\":false,\"structuredContent\":{\"ok\":true,\"value\":\"42\"}}}")
+      (check "gx-parse-ok" (and (null err) (hash-table-p res) (string= (jget res "value") "42"))))
+    (multiple-value-bind (res err)
+        (gx-parse-rpc-response "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"isError\":true,\"structuredContent\":{\"error\":\"boom\"}}}")
+      (check "gx-parse-tool-err" (and (null res) (string= err "boom"))))
+    (multiple-value-bind (res err)
+        (gx-parse-rpc-response "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"offline\"}}")
+      (check "gx-parse-rpc-err" (and (null res) (string= err "offline"))))
+    ;; Optional live local Generix Lisp-to-Lisp smoke check
+    (when (and (probe-file "/run/user/1000/generix/generix-mcp.sock")
+               (probe-file "/home/swatson/Repos/lilac/generix/scripts/generix-mcp"))
+      (let* ((*gx* (make-instance 'gx-client
+                                  :command '("/home/swatson/Repos/lilac/generix/scripts/generix-mcp"
+                                             "--socket" "/run/user/1000/generix/generix-mcp.sock")
+                                  :label "local"))
+             (st-str (gx-status)))
+        (if (search "Generix (local)" st-str)
+            (let ((ev (gx-eval '(+ 40 2))))
+              (check "live-gx-status" t)
+              (if (search "generix-eval-lock" ev)
+                  (format t "LIVE Generix status ok (eval skipped: idle compositor eval-lock)~%")
+                  (progn
+                    (check "live-gx-eval-42" (string= ev "42"))
+                    (format t "LIVE Generix Lisp-to-Lisp verified: ~A (eval => ~A)~%" st-str ev))))
+            (format t "LIVE Generix check skipped (~A)~%" st-str)))))
   ;; Overlays: jump-mode, interactor-open, restart-cond, f12-open
   (setf (app-room app) :desk (app-jump-mode app) t (app-interactor-open app) t)
   (check "render-overlays-1" (progn (render-desk app) (render-bottom-bar app) t))
