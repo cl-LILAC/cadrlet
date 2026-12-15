@@ -22,6 +22,10 @@
    (running          :initform t     :accessor app-running)
    (selected-idx     :initform 0     :accessor app-selected-idx)
    (selected-key     :initform nil   :accessor app-selected-key)
+   (desk-view        :initform :tree :accessor app-desk-view)
+   (desk-collapsed   :initform (make-hash-table :test #'equal) :accessor app-desk-collapsed)
+   (desk-cursor-key  :initform nil   :accessor app-desk-cursor-key)
+   (desk-scroll      :initform 0     :accessor app-desk-scroll)
    (jump-mode        :initform nil   :accessor app-jump-mode)
    (fuzzy-open       :initform nil   :accessor app-fuzzy-open)
    (fuzzy-query      :initform ""    :accessor app-fuzzy-query)
@@ -110,12 +114,29 @@
           *sy* (app-sy app)
           *gx* (app-gx app))))
 
+(defun desk-host-key (host-id) (list :host host-id))
+(defun desk-space-key (host-id sp-id) (list :space host-id (or sp-id :none)))
+(defun desk-tab-key (host-id sp-id tab-id) (list :tab host-id (or sp-id :none) (or tab-id :none)))
+(defun desk-agent-key (agent) (list :agent (agent-host agent) (agent-session-id agent)))
+
+(defun uncollapse-agent-ancestors! (app agent)
+  (when agent
+    (let ((ht (app-desk-collapsed app))
+          (h (agent-host agent))
+          (sp (agent-space-id agent))
+          (tb (agent-tab-id agent)))
+      (remhash (desk-host-key h) ht)
+      (remhash (desk-space-key h sp) ht)
+      (remhash (desk-tab-key h sp tb) ht))))
+
 (defun select-agent (app agent)
   (when agent
     (let ((pos (position (agent-key agent) (store-agents (app-store app))
                          :key #'agent-key :test #'equal)))
+      (uncollapse-agent-ancestors! app agent)
       (setf (app-selected-key app) (agent-key agent)
             (app-selected-idx app) (or pos 0)
+            (app-desk-cursor-key app) (desk-agent-key agent)
             (app-dirty app) t))))
 
 (defun select-agent-at (app idx)
@@ -124,8 +145,10 @@
     (when (> n 0)
       (let* ((i (mod idx n))
              (a (nth i ags)))
+        (uncollapse-agent-ancestors! app a)
         (setf (app-selected-idx app) i
               (app-selected-key app) (agent-key a)
+              (app-desk-cursor-key app) (desk-agent-key a)
               (app-dirty app) t)))))
 
 (defun current-agent (app)
@@ -727,6 +750,222 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
     (t
      (values "○" "IDLE" (theme-color th :dim) 0))))
 
+(defstruct desk-node
+  (kind :agent :type keyword)     ; :host | :space | :tab | :agent
+  (key nil)
+  (parent-key nil)
+  (depth 0 :type fixnum)
+  (label "" :type string)
+  (agent nil)
+  (agents nil)
+  (host-obj nil)
+  (collapsed nil))
+
+(defun desk-agent-leaf-label (a)
+  "Compact label for an agent leaf inside a Tab node (pane_name when renamed, else #sid or title)."
+  (cond
+    ((> (length (agent-pane-name a)) 0)
+     (format nil "~A #~D" (agent-pane-name a) (agent-session-id a)))
+    ((and (> (length (agent-title a)) 0)
+          (not (string= (agent-title a) (agent-tab-title a)))
+          (not (string-equal (agent-title a) (agent-harness a))))
+     (format nil "~A #~D" (agent-title a) (agent-session-id a)))
+    (t (format nil "#~D" (agent-session-id a)))))
+
+(defun desk-group-badge (store agents th)
+  "Roll up highest-urgency status across descendant AGENTS for Host/Space/Tab tree nodes."
+  (let ((n-bl 0) (n-att 0) (n-run 0))
+    (dolist (a agents)
+      (cond
+        ((or (agent-question store a) (string= (agent-state a) "blocked")) (incf n-bl))
+        ((agent-attention a) (incf n-att))
+        ((string= (agent-state a) "working") (incf n-run))))
+    (cond
+      ((> n-bl 0)  (values (format nil "▲~D" n-bl) (theme-color th :amber) +attr-bold+))
+      ((> n-att 0) (values (format nil "◆~D" n-att) (theme-color th :cyan) +attr-bold+))
+      ((> n-run 0) (values (format nil "~A~D" (braille-spinner-char (if *app* (app-anim-tick *app*) 0)) n-run)
+                           (theme-color th :green) +attr-bold+))
+      (t           (values (format nil "~D" (length agents)) (theme-color th :dim) 0)))))
+
+(defun build-desk-tree (app)
+  "Build visible Host -> Space -> Tab -> Agent/Shell tree nodes respecting collapsed state."
+  (let* ((st (app-store app))
+         (ags (store-agents st))
+         (collapsed (app-desk-collapsed app))
+         (host-order nil)
+         (host-map (make-hash-table :test #'equal))
+         (nodes nil))
+    ;; Seed known hosts in stable declared order
+    (dolist (h (store-hosts st))
+      (setf (gethash (host-id h) host-map) h)
+      (pushnew (host-id h) host-order :test #'string=))
+    ;; Include any host present only on an agent
+    (dolist (a ags)
+      (pushnew (agent-host a) host-order :test #'string=))
+    (setf host-order (nreverse host-order))
+
+    (dolist (hid host-order)
+      (let* ((h-ags (remove-if-not (lambda (a) (string= (agent-host a) hid)) ags))
+             (h-key (desk-host-key hid))
+             (h-col (not (null (gethash h-key collapsed)))))
+        (push (make-desk-node :kind :host :key h-key :parent-key nil :depth 0
+                              :label hid :agents h-ags :host-obj (gethash hid host-map)
+                              :collapsed h-col)
+              nodes)
+        (unless h-col
+          ;; Group by space-id (preserving numeric order, unassigned last)
+          (let ((sp-ids nil))
+            (dolist (a h-ags)
+              (pushnew (or (agent-space-id a) :none) sp-ids :test #'equal))
+            (setf sp-ids
+                  (sort sp-ids
+                        (lambda (x y)
+                          (cond ((eq x :none) nil)
+                                ((eq y :none) t)
+                                ((and (numberp x) (numberp y)) (< x y))
+                                (t (string< (princ-to-string x) (princ-to-string y)))))))
+            (dolist (spid sp-ids)
+              (let* ((sp-ags (remove-if-not (lambda (a) (equal (or (agent-space-id a) :none) spid)) h-ags))
+                     (sp-key (desk-space-key hid spid))
+                     (sp-col (not (null (gethash sp-key collapsed))))
+                     (sp-lbl (let ((sn (and sp-ags (agent-space-name (first sp-ags)))))
+                               (cond ((and (stringp sn) (> (length sn) 0)) sn)
+                                     ((numberp spid) (format nil "space-~D" spid))
+                                     (t "(unassigned)")))))
+                (push (make-desk-node :kind :space :key sp-key :parent-key h-key :depth 1
+                                      :label sp-lbl :agents sp-ags :collapsed sp-col)
+                      nodes)
+                (unless sp-col
+                  ;; Group by tab-id inside space
+                  (let ((tb-ids nil))
+                    (dolist (a sp-ags)
+                      (pushnew (or (agent-tab-id a) :none) tb-ids :test #'equal))
+                    (setf tb-ids
+                          (sort tb-ids
+                                (lambda (x y)
+                                  (cond ((eq x :none) nil)
+                                        ((eq y :none) t)
+                                        ((and (numberp x) (numberp y)) (< x y))
+                                        (t (string< (princ-to-string x) (princ-to-string y)))))))
+                    (dolist (tbid tb-ids)
+                      (let* ((tb-ags (sort (remove-if-not (lambda (a) (equal (or (agent-tab-id a) :none) tbid)) sp-ags)
+                                           #'< :key #'agent-session-id))
+                             (tb-key (desk-tab-key hid spid tbid))
+                             (tb-col (not (null (gethash tb-key collapsed))))
+                             (tb-lbl (let ((tt (loop for a in tb-ags
+                                                     when (> (length (agent-tab-title a)) 0)
+                                                       return (agent-tab-title a))))
+                                       (cond ((and tt (> (length tt) 0)) tt)
+                                             ((numberp tbid) (format nil "tab-~D" tbid))
+                                             (t "(standalone)")))))
+                        (push (make-desk-node :kind :tab :key tb-key :parent-key sp-key :depth 2
+                                              :label tb-lbl :agents tb-ags :collapsed tb-col)
+                              nodes)
+                        (unless tb-col
+                          (dolist (a tb-ags)
+                            (push (make-desk-node :kind :agent :key (desk-agent-key a)
+                                                  :parent-key tb-key :depth 3
+                                                  :label (desk-agent-leaf-label a)
+                                                  :agent a :agents (list a))
+                                  nodes)))))))))))))
+    (coerce (nreverse nodes) 'vector)))
+
+(defun desk-cursor-index (app nodes)
+  "Resolve current cursor index into NODES vector, syncing to selected agent if needed."
+  (let ((n (length nodes)))
+    (when (zerop n) (return-from desk-cursor-index 0))
+    (let* ((ck (app-desk-cursor-key app))
+           (pos (and ck (position ck nodes :key #'desk-node-key :test #'equal))))
+      (unless pos
+        (let ((sel (current-agent app)))
+          (when sel
+            (setf pos (position (desk-agent-key sel) nodes :key #'desk-node-key :test #'equal)))))
+      (let ((idx (or pos 0)))
+        (setf (app-desk-cursor-key app) (desk-node-key (aref nodes idx)))
+        idx))))
+
+(defun desk-set-cursor-node! (app node)
+  (when node
+    (setf (app-desk-cursor-key app) (desk-node-key node)
+          (app-dirty app) t)
+    (when (and (eq (desk-node-kind node) :agent) (desk-node-agent node))
+      (let* ((a (desk-node-agent node))
+             (pos (position (agent-key a) (store-agents (app-store app))
+                            :key #'agent-key :test #'equal)))
+        (setf (app-selected-key app) (agent-key a)
+              (app-selected-idx app) (or pos 0))))))
+
+(defun desk-move-tree-cursor (app delta)
+  (let* ((nodes (build-desk-tree app))
+         (n (length nodes)))
+    (when (> n 0)
+      (let* ((cur (desk-cursor-index app nodes))
+             (next (cond
+                     ((= delta 1) (mod (1+ cur) n))
+                     ((= delta -1) (mod (+ cur n -1) n))
+                     (t (max 0 (min (1- n) (+ cur delta)))))))
+        (desk-set-cursor-node! app (aref nodes next))))))
+
+(defun desk-toggle-all-collapse (app)
+  "Toggle between collapsing all tabs and expanding the full tree."
+  (let ((ht (app-desk-collapsed app)))
+    (if (> (hash-table-count ht) 0)
+        (progn
+          (clrhash ht)
+          (setf (app-last-echo app) "(desk-expand-all)" (app-dirty app) t))
+        (progn
+          (dolist (a (store-agents (app-store app)))
+            (setf (gethash (desk-tab-key (agent-host a) (agent-space-id a) (agent-tab-id a)) ht) t))
+          (setf (app-last-echo app) "(desk-collapse-tabs)" (app-dirty app) t)))))
+
+(defun render-desk-group-pane (app node rx rw)
+  (let* ((g (app-grid app))
+         (rows (cell-grid-rows g))
+         (th (app-theme app))
+         (bg (theme-color th :bg))
+         (fg-s (theme-color th :fg-strong))
+         (dim (theme-color th :dim))
+         (rule (theme-color th :rule))
+         (amber (theme-color th :amber))
+         (cyan (theme-color th :cyan))
+         (st (app-store app))
+         (ags (desk-node-agents node))
+         (n-bl (count-if (lambda (a) (or (agent-question st a) (string= (agent-state a) "blocked"))) ags))
+         (n-run (count-if (lambda (a) (string= (agent-state a) "working")) ags))
+         (n-att (count-if #'agent-attention ags))
+         (kind-lbl (symbol-name (desk-node-kind node)))
+         (hdr (format nil "~A · ~A (~D)" kind-lbl (desk-node-label node) (length ags))))
+    (grid-put g 1 rx hdr (if (> n-bl 0) amber cyan) bg +attr-bold+ rw)
+    (grid-hline g 2 (1- rx) (1+ rw) rule bg)
+    (grid-put g 4 rx
+              (format nil "Sessions: ~D   Blocked: ~D   Running: ~D   Bell: ~D   State: ~A"
+                      (length ags) n-bl n-run n-att
+                      (if (desk-node-collapsed node) "COLLAPSED" "EXPANDED"))
+              dim bg 0 rw)
+    (grid-hline g 6 (1- rx) (1+ rw) rule bg)
+    (if (null ags)
+        (grid-put g 8 rx "No terminals inside this group." dim bg 0 rw)
+        (let ((ry 8))
+          (dolist (a ags)
+            (when (< ry (- rows 3))
+              (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
+                (let* ((loc (format nil "~A / ~A"
+                                    (if (> (length (agent-space-name a)) 0) (agent-space-name a) "-")
+                                    (if (> (length (agent-tab-title a)) 0) (agent-tab-title a) "-")))
+                       (meta (format nil "#~D ~Dx~D ~A" (agent-session-id a) (agent-cols a) (agent-rows a) badge)))
+                  (grid-put g ry rx glyph scol bg +attr-bold+)
+                  (grid-put g ry (+ rx 2) (agent-harness a) fg-s bg +attr-bold+ 8)
+                  (grid-put g ry (+ rx 11) (agent-display-name a) cyan bg 0 (max 8 (- rw (length meta) 14)))
+                  (grid-put g ry (max (+ rx 12) (- (+ rx rw) (length meta))) meta
+                            (if (or (string= badge "ASK") (string= badge "RUN")) scol dim) bg sattr)
+                  (when (and (< (1+ ry) (- rows 3)) (eq (desk-node-kind node) :host))
+                    (grid-put g (1+ ry) (+ rx 2) loc dim bg 0 (- rw 3))
+                    (incf ry))))
+              (incf ry)))))
+    (grid-put g (- rows 2) rx
+              "[Enter/Space] expand/collapse   [h/l] tree   [c] collapse tabs   [Tab] flat view"
+              dim bg 0 rw)))
+
 (defun render-desk (app)
   (let* ((g (app-grid app))
          (cols (cell-grid-cols g))
@@ -747,136 +986,211 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (st (app-store app))
          (ags (store-agents st))
          (sel (current-agent app))
-         (split (max 34 (min 50 (floor (* cols 42) 100))))
-         (hosts-h (min 6 (+ 2 (max 1 (length (store-hosts st))))))
-         (hosts-y (- rows 1 hosts-h)))
+         (tree-mode (eq (app-desk-view app) :tree))
+         (split (max 38 (min 54 (floor (* cols 43) 100))))
+         (focused-node nil))
     ;; Vertical divider
     (grid-vline g split 1 (1- rows) rule bg)
-    ;; Left header
-    (grid-put g 1 2 "ATTENTION & FLEET" dim bg +attr-bold+)
-    (let ((cnt (format nil "~D hosts · ~D agents" (length (store-hosts st)) (length ags))))
-      (grid-put g 1 (max 20 (- split (length cnt) 1)) cnt dim bg))
-    (grid-hline g 2 1 (1- split) rule bg)
 
-    ;; Agent list (scrolled to keep selected-idx visible)
-    (let* ((y 3)
-           (max-y (1- hosts-y))
-           (slots (max 1 (floor (1+ (- max-y y)) 3)))
-           (start (max 0 (- (app-selected-idx app) (max 0 (1- slots))))))
-      (if (null ags)
-          (grid-put g 4 2 "No active side2 terminals yet." dim bg)
-          (loop for a in (nthcdr start ags) for i from 0
-                while (<= (+ y 1) max-y) do
-                  (let* ((is-sel (eq a sel))
-                         (rbg (if is-sel sel-bg bg))
-                         (sp (agent-display-name a))
-                         (show-sp-meta (and (> (length (agent-pane-name a)) 0)
-                                            (> (length (agent-space-name a)) 0)
-                                            (not (string= (agent-pane-name a) (agent-space-name a))))))
-                    (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
-                      (grid-fill g y 1 (1- split) rbg fg)
-                      (grid-fill g (1+ y) 1 (1- split) rbg dim)
-                      (let ((cx 2))
-                        (when (and (app-jump-mode app) (< i (length *jump-chars*)))
-                          (grid-put g y cx (format nil " ~C " (char *jump-chars* i)) tag-fg tag-bg +attr-bold+)
-                          (incf cx 4))
-                        (grid-put g y cx glyph scol rbg +attr-bold+)
-                        (grid-put g y (+ cx 2) (agent-harness a) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) 9)
-                        (grid-put g y (+ cx 11) sp (if is-sel cyan fg-s) rbg +attr-bold+ (max 6 (- split cx 18)))
-                        (grid-put g y (max 2 (- split (length badge) 2)) badge scol rbg sattr))
-                      (grid-put g (1+ y) 4 (if show-sp-meta
-                                               (format nil "~A · @~A #~D ~Dx~D"
-                                                       (agent-space-name a) (agent-host a)
-                                                       (agent-session-id a) (agent-cols a) (agent-rows a))
-                                               (format nil "@~A  #~D  ~Dx~D"
-                                                       (agent-host a) (agent-session-id a)
-                                                       (agent-cols a) (agent-rows a)))
-                                dim rbg 0 (- split 5))))
-                  (incf y 3))))
+    ;; Left pane: Tree view (Host -> Space -> Tab -> Agent/Shell) or Flat urgency list
+    (if tree-mode
+        (let* ((nodes (build-desk-tree app))
+               (total (length nodes))
+               (avail (max 1 (- rows 4)))
+               (cidx (desk-cursor-index app nodes))
+               (scr (app-desk-scroll app)))
+          (when (< cidx scr) (setf scr cidx))
+          (when (>= cidx (+ scr avail)) (setf scr (- cidx avail -1)))
+          (setf scr (max 0 (min (max 0 (- total avail)) scr))
+                (app-desk-scroll app) scr)
+          (when (> total 0)
+            (setf focused-node (aref nodes cidx)))
+          (grid-put g 1 2 "FLEET TREE  [Tab flat]" dim bg +attr-bold+ (- split 16))
+          (let ((cnt (format nil "~Dh · ~Da" (length (store-hosts st)) (length ags))))
+            (grid-put g 1 (max 20 (- split (length cnt) 1)) cnt dim bg))
+          (grid-hline g 2 1 (1- split) rule bg)
+          (if (zerop total)
+              (grid-put g 4 2 "No active side2 terminals yet." dim bg)
+              (let ((jump-idx 0))
+                (loop for vy below avail
+                      for ni = (+ scr vy)
+                      for y = (+ 3 vy)
+                      while (< ni total) do
+                        (let* ((nd (aref nodes ni))
+                               (is-cur (= ni cidx))
+                               (rbg (if is-cur sel-bg bg))
+                               (indent (+ 2 (* 2 (desk-node-depth nd)))))
+                          (grid-fill g y 1 (1- split) rbg fg)
+                          (case (desk-node-kind nd)
+                            (:host
+                             (let* ((h (desk-node-host-obj nd))
+                                    (online (or (null h) (string-equal (host-status h) "online")))
+                                    (caret (if (desk-node-collapsed nd) "▸" "▾")))
+                               (multiple-value-bind (badge bcol battr) (desk-group-badge st (desk-node-agents nd) th)
+                                 (grid-put g y 2 caret (if is-cur cyan dim) rbg +attr-bold+)
+                                 (grid-put g y 4 "●" (if online green (theme-color th :red)) rbg)
+                                 (grid-put g y 6 (desk-node-label nd)
+                                           (if is-cur cyan fg-s) rbg +attr-bold+
+                                           (max 6 (- split 8 (length badge))))
+                                 (grid-put g y (max 10 (- split (length badge) 1)) badge bcol rbg battr))))
+                            (:space
+                             (let ((caret (if (desk-node-collapsed nd) "▸" "▾")))
+                               (multiple-value-bind (badge bcol battr) (desk-group-badge st (desk-node-agents nd) th)
+                                 (grid-put g y indent caret (if is-cur cyan dim) rbg +attr-bold+)
+                                 (grid-put g y (+ indent 2) (desk-node-label nd)
+                                           (if is-cur cyan fg) rbg +attr-bold+
+                                           (max 6 (- split indent 4 (length badge))))
+                                 (grid-put g y (max 12 (- split (length badge) 1)) badge bcol rbg battr))))
+                            (:tab
+                             (let ((caret (if (desk-node-collapsed nd) "▸" "▾")))
+                               (multiple-value-bind (badge bcol battr) (desk-group-badge st (desk-node-agents nd) th)
+                                 (grid-put g y indent caret (if is-cur cyan dim) rbg)
+                                 (grid-put g y (+ indent 2) (desk-node-label nd)
+                                           (if is-cur fg-s dim) rbg (if is-cur +attr-bold+ 0)
+                                           (max 6 (- split indent 4 (length badge))))
+                                 (grid-put g y (max 14 (- split (length badge) 1)) badge bcol rbg battr))))
+                            (:agent
+                             (let ((a (desk-node-agent nd))
+                                   (cx indent))
+                               (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
+                                 (when (and (app-jump-mode app) (< jump-idx (length *jump-chars*)))
+                                   (grid-put g y cx (format nil "~C" (char *jump-chars* jump-idx))
+                                             tag-fg tag-bg +attr-bold+)
+                                   (incf cx 2))
+                                 (incf jump-idx)
+                                 (grid-put g y cx glyph scol rbg +attr-bold+)
+                                 (grid-put g y (+ cx 2) (agent-harness a)
+                                           (if is-cur fg-s fg) rbg (if is-cur +attr-bold+ 0) 7)
+                                 (grid-put g y (+ cx 10) (desk-node-label nd)
+                                           (if is-cur cyan fg-s) rbg (if is-cur +attr-bold+ 0)
+                                           (max 4 (- split cx 12 (length badge))))
+                                 (grid-put g y (max 14 (- split (length badge) 1)) badge scol rbg sattr))))))))))
+        ;; Flat urgency list mode (Tab toggles back to Tree)
+        (let* ((hosts-h (min 6 (+ 2 (max 1 (length (store-hosts st))))))
+               (hosts-y (- rows 1 hosts-h)))
+          (grid-put g 1 2 "ATTENTION & FLEET [Tab tree]" dim bg +attr-bold+ (- split 12))
+          (let ((cnt (format nil "~Dh·~Da" (length (store-hosts st)) (length ags))))
+            (grid-put g 1 (max 20 (- split (length cnt) 1)) cnt dim bg))
+          (grid-hline g 2 1 (1- split) rule bg)
+          (let* ((y 3)
+                 (max-y (1- hosts-y))
+                 (slots (max 1 (floor (1+ (- max-y y)) 3)))
+                 (start (max 0 (- (app-selected-idx app) (max 0 (1- slots))))))
+            (if (null ags)
+                (grid-put g 4 2 "No active side2 terminals yet." dim bg)
+                (loop for a in (nthcdr start ags) for i from 0
+                      while (<= (+ y 1) max-y) do
+                        (let* ((is-sel (eq a sel))
+                               (rbg (if is-sel sel-bg bg))
+                               (sp (agent-display-name a))
+                               (show-sp-meta (and (> (length (agent-pane-name a)) 0)
+                                                  (> (length (agent-space-name a)) 0)
+                                                  (not (string= (agent-pane-name a) (agent-space-name a))))))
+                          (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
+                            (grid-fill g y 1 (1- split) rbg fg)
+                            (grid-fill g (1+ y) 1 (1- split) rbg dim)
+                            (let ((cx 2))
+                              (when (and (app-jump-mode app) (< i (length *jump-chars*)))
+                                (grid-put g y cx (format nil " ~C " (char *jump-chars* i)) tag-fg tag-bg +attr-bold+)
+                                (incf cx 4))
+                              (grid-put g y cx glyph scol rbg +attr-bold+)
+                              (grid-put g y (+ cx 2) (agent-harness a) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) 9)
+                              (grid-put g y (+ cx 11) sp (if is-sel cyan fg-s) rbg +attr-bold+ (max 6 (- split cx 18)))
+                              (grid-put g y (max 2 (- split (length badge) 2)) badge scol rbg sattr))
+                            (grid-put g (1+ y) 4 (if show-sp-meta
+                                                     (format nil "~A · @~A #~D ~Dx~D"
+                                                             (agent-space-name a) (agent-host a)
+                                                             (agent-session-id a) (agent-cols a) (agent-rows a))
+                                                     (format nil "@~A  #~D  ~Dx~D"
+                                                             (agent-host a) (agent-session-id a)
+                                                             (agent-cols a) (agent-rows a)))
+                                      dim rbg 0 (- split 5))))
+                        (incf y 3))))
+          (grid-hline g hosts-y 1 (1- split) rule bg)
+          (grid-put g (1+ hosts-y) 2 "HOSTS (side2.phone.v1)" dim bg +attr-bold+)
+          (loop for h in (store-hosts st) for i from 0
+                for hy = (+ hosts-y 2 i)
+                while (< hy (1- rows)) do
+                  (let ((online (string-equal (host-status h) "online")))
+                    (grid-put g hy 2 "●" (if online green (theme-color th :red)) bg)
+                    (grid-put g hy 4 (host-id h) fg bg 0 (- split 16))
+                    (grid-put g hy (max 16 (- split 10)) (host-status h) dim bg 0 9)))))
 
-    ;; Hosts footer on left
-    (grid-hline g hosts-y 1 (1- split) rule bg)
-    (grid-put g (1+ hosts-y) 2 "HOSTS (side2.phone.v1)" dim bg +attr-bold+)
-    (loop for h in (store-hosts st) for i from 0
-          for hy = (+ hosts-y 2 i)
-          while (< hy (1- rows)) do
-            (let ((online (string-equal (host-status h) "online")))
-              (grid-put g hy 2 "●" (if online green (theme-color th :red)) bg)
-              (grid-put g hy 4 (host-id h) fg bg 0 (- split 16))
-              (grid-put g hy (max 16 (- split 10)) (host-status h) dim bg 0 9)))
-
-    ;; Right pane: Selected prompt or live preview
+    ;; Right pane: Group overview (when a Host/Space/Tab node is focused) or Selected Agent detail
     (let* ((rx (+ split 2))
            (rw (- cols rx 1)))
-      (if (null sel)
-          (progn
-            (grid-put g 1 rx "CADRLET DESK" cyan bg +attr-bold+)
-            (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
-            (grid-put g 4 rx "Connect to a side2ctl ws-serve daemon with:" dim bg)
-            (grid-put g 6 rx "  cadrlet --url ws://HOST:8782/v1 --token-file ~/.config/side2/phone_token" fg-s bg 0 rw))
-          (let* ((q (agent-question st sel))
-                 (hdr (format nil "~A~A @ ~A :: ~A"
-                              (if q "PENDING PROMPT · " "SELECTED · ")
-                              (agent-harness sel) (agent-host sel)
-                              (agent-header-label sel))))
-            (grid-put g 1 rx hdr (if q amber cyan) bg +attr-bold+ rw)
-            (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
-            (let ((ry 4))
-              (when q
-                (let ((qlines (wrap-text (question-text q) (- rw 4))))
-                  (grid-fill-rect g ry rx (+ 2 (min 5 (length qlines))) rw bg2 fg-s)
-                  (grid-put g ry (+ rx 2)
-                            (format nil "side2_ask_user (prompt #~D · epoch ~D)"
-                                    (question-prompt-id q) (question-prompt-epoch q))
-                            amber bg2 +attr-bold+ (- rw 3))
-                  (incf ry)
-                  (loop for ln in qlines for li below 5 do
-                    (grid-put g ry (+ rx 2) ln fg-s bg2 0 (- rw 3))
-                    (incf ry))
-                  (incf ry 2)
-                  (loop for opt in (question-options q) for oi from 0
-                        while (< ry (- rows 8)) do
-                          (let ((obg (if (zerop oi) sel-bg bg)))
-                            (grid-fill g ry rx rw obg fg)
-                            (grid-put g ry (+ rx 1) (format nil "[~D]" (1+ oi))
-                                      (if (zerop oi) cyan amber) obg +attr-bold+)
-                            (grid-put g ry (+ rx 5) opt (if (zerop oi) fg-s fg) obg 0 (- rw 6)))
-                          (incf ry 2))))
-              (unless q
-                (grid-put g ry rx
-                          (format nil "Status: ~A · PTY ~Dx~D · ~A"
-                                  (string-upcase (agent-state sel))
-                                  (agent-cols sel) (agent-rows sel)
-                                  (if (> (length (agent-detail sel)) 0) (agent-detail sel) "no pending prompt"))
-                          dim bg 0 rw)
-                (incf ry 2))
+      (cond
+        ((and tree-mode focused-node (not (eq (desk-node-kind focused-node) :agent)))
+         (render-desk-group-pane app focused-node rx rw))
+        ((null sel)
+         (grid-put g 1 rx "CADRLET DESK" cyan bg +attr-bold+)
+         (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
+         (grid-put g 4 rx "Connect to a side2ctl ws-serve daemon with:" dim bg)
+         (grid-put g 6 rx "  cadrlet --url ws://HOST:8782/v1 --token-file ~/.config/side2/phone_token" fg-s bg 0 rw))
+        (t
+         (let* ((q (agent-question st sel))
+                (hdr (format nil "~A~A @ ~A :: ~A"
+                             (if q "PENDING PROMPT · " "SELECTED · ")
+                             (agent-harness sel) (agent-host sel)
+                             (agent-header-label sel))))
+           (grid-put g 1 rx hdr (if q amber cyan) bg +attr-bold+ rw)
+           (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
+           (let ((ry 4))
+             (when q
+               (let ((qlines (wrap-text (question-text q) (- rw 4))))
+                 (grid-fill-rect g ry rx (+ 2 (min 5 (length qlines))) rw bg2 fg-s)
+                 (grid-put g ry (+ rx 2)
+                           (format nil "side2_ask_user (prompt #~D · epoch ~D)"
+                                   (question-prompt-id q) (question-prompt-epoch q))
+                           amber bg2 +attr-bold+ (- rw 3))
+                 (incf ry)
+                 (loop for ln in qlines for li below 5 do
+                   (grid-put g ry (+ rx 2) ln fg-s bg2 0 (- rw 3))
+                   (incf ry))
+                 (incf ry 2)
+                 (loop for opt in (question-options q) for oi from 0
+                       while (< ry (- rows 8)) do
+                         (let ((obg (if (zerop oi) sel-bg bg)))
+                           (grid-fill g ry rx rw obg fg)
+                           (grid-put g ry (+ rx 1) (format nil "[~D]" (1+ oi))
+                                     (if (zerop oi) cyan amber) obg +attr-bold+)
+                           (grid-put g ry (+ rx 5) opt (if (zerop oi) fg-s fg) obg 0 (- rw 6)))
+                         (incf ry 2))))
+             (unless q
+               (grid-put g ry rx
+                         (format nil "Status: ~A · PTY ~Dx~D · ~A"
+                                 (string-upcase (agent-state sel))
+                                 (agent-cols sel) (agent-rows sel)
+                                 (if (> (length (agent-detail sel)) 0) (agent-detail sel) "no pending prompt"))
+                         dim bg 0 rw)
+               (incf ry 2))
 
-              ;; Recent transcript preview
-              (when (< ry (- rows 4))
-                (grid-hline g ry (1+ split) (- cols split 1) rule bg)
-                (incf ry)
-                (grid-put g ry rx "RECENT TRANSCRIPT (transcript.tail)" dim bg +attr-bold+)
-                (incf ry 2)
-                (let ((turns (last (agent-tx-turns sel) 4)))
-                  (if (null turns)
-                      (grid-put g ry rx "Press [v] or F3 to load transcript.tail, or [Enter] to attach F2." dim bg 0 rw)
-                      (dolist (tr turns)
-                        (when (< ry (- rows 3))
-                          (let ((rc (cond ((string= (transcript-turn-role tr) "USER") green)
-                                          ((string= (transcript-turn-role tr) "ASST") cyan)
-                                          (t dim))))
-                            (grid-put g ry rx (transcript-turn-role tr) rc bg +attr-bold+ 5)
-                            (grid-put g ry (+ rx 6) (transcript-turn-summary tr)
-                                      (if (string= (transcript-turn-role tr) "TOOL") dim fg) bg 0 (- rw 7)))
-                          (incf ry 2))))))
+             ;; Recent transcript preview
+             (when (< ry (- rows 4))
+               (grid-hline g ry (1+ split) (- cols split 1) rule bg)
+               (incf ry)
+               (grid-put g ry rx "RECENT TRANSCRIPT (transcript.tail)" dim bg +attr-bold+)
+               (incf ry 2)
+               (let ((turns (last (agent-tx-turns sel) 4)))
+                 (if (null turns)
+                     (grid-put g ry rx "Press [v] or F3 to load transcript.tail, or [Enter] to attach F2." dim bg 0 rw)
+                     (dolist (tr turns)
+                       (when (< ry (- rows 3))
+                         (let ((rc (cond ((string= (transcript-turn-role tr) "USER") green)
+                                         ((string= (transcript-turn-role tr) "ASST") cyan)
+                                         (t dim))))
+                           (grid-put g ry rx (transcript-turn-role tr) rc bg +attr-bold+ 5)
+                           (grid-put g ry (+ rx 6) (transcript-turn-summary tr)
+                                     (if (string= (transcript-turn-role tr) "TOOL") dim fg) bg 0 (- rw 7)))
+                         (incf ry 2))))))
 
-              ;; Action strip
-              (let ((ay (- rows 2)))
-                (grid-put g ay rx
-                          (if q
-                              "[1-9] answer  [Enter] attach  [v] log  [R] rename  [i] inspect"
-                              "[Enter] attach F2  [v] log F3  [R] rename  [i] inspect F4  [r] refresh")
-                          dim bg 0 rw))))))))
+             ;; Action strip
+             (let ((ay (- rows 2)))
+               (grid-put g ay rx
+                         (if q
+                             "[1-9] answer  [Enter] attach  [v] log  [R] rename  [Tab] flat"
+                             "[Enter] attach F2  [v] log F3  [R] rename  [i] inspect  [Tab] flat")
+                         dim bg 0 rw)))))))))
 
 ;;; ============================================================================
 ;;; Room F2: Attached Live side2 Terminal (Ghostty runs -> cell-grid)
@@ -1457,14 +1771,18 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           "  ○ IDLE     Standing by / waiting for your next prompt (dim)"
           "  ✓ EXIT     Process exited (dim)"
           ""
-          "KEYS IN F1 DESK:"
-          "  j / k      Move selection down / up (or Up / Down arrows; auto-scrolls)"
+          "KEYS IN F1 DESK (Host -> Space -> Tab -> Agent/Shell Tree):"
+          "  j / k      Move through Hosts, Spaces, Tabs, and Agents (or Up/Down)"
+          "  PgUp/PgDn  Scroll page-by-page through the Fleet Tree"
+          "  Space/h/l  Collapse / expand Host, Space, or Tab (h jumps up to parent)"
+          "  c          Toggle collapse all tabs / expand full tree"
+          "  Tab        Switch between Tree View and Flat Urgency List"
           "  g <key>    Jump directly to any visible agent by its highlighted tag"
           "  1..9       Answer the selected agent's pending side2_ask_user option"
-          "  Enter      Attach to the selected agent in F2 Terminal"
+          "  Enter      On agent: attach F2 Term  |  On group: expand / collapse"
+          "  R          Rename the selected terminal (opens :rename ; empty clears)"
           "  v          Open the selected agent's reflowed transcript in F3 Log"
           "  i          Inspect the selected agent CLOS object in F4 Lisp"
-          "  R          Rename the selected terminal (opens :rename ; empty clears)"
           "  r          Refresh inbox.list from side2d"
           "  a          Jump to next blocked agent"))
    (cons "4. F2 Terminal & F8 Sizing"
@@ -2193,20 +2511,36 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
       (t (forward-key-to-side2 app key)))
     (return-from handle-key))
 
-    ;; Jump-label mode (relative to current scroll window)
+  ;; Jump-label mode (relative to current scroll window — supports Tree & Flat Desk)
   (when (app-jump-mode app)
     (setf (app-jump-mode app) nil (app-dirty app) t)
     (when (characterp key)
-      (let* ((pos (position key *jump-chars*))
-             (g (app-grid app))
-             (hosts-h (min 6 (+ 2 (max 1 (length (store-hosts (app-store app)))))))
-             (slots (max 1 (floor (1+ (- (1- (- (cell-grid-rows g) 1 hosts-h)) 3)) 3)))
-             (start (max 0 (- (app-selected-idx app) (max 0 (1- slots)))))
-             (target (when pos (+ start pos))))
-        (when (and target (< target (length (store-agents (app-store app)))))
-          (select-agent-at app target)
-          (setf (app-last-echo app) (format nil "(select-agent #~D)"
-                                          (agent-session-id (nth target (store-agents (app-store app)))))))))
+      (let ((pos (position key *jump-chars*)))
+        (when pos
+          (if (and (eq (app-room app) :desk) (eq (app-desk-view app) :tree))
+              (let* ((nodes (build-desk-tree app))
+                     (avail (max 1 (- (cell-grid-rows (app-grid app)) 4)))
+                     (scr (app-desk-scroll app))
+                     (vis-agents
+                       (loop for vy below avail
+                             for ni = (+ scr vy)
+                             while (< ni (length nodes))
+                             for nd = (aref nodes ni)
+                             when (eq (desk-node-kind nd) :agent)
+                               collect (desk-node-agent nd))))
+                (when (< pos (length vis-agents))
+                  (let ((chosen (nth pos vis-agents)))
+                    (select-agent app chosen)
+                    (setf (app-last-echo app) (format nil "(select-agent #~D)" (agent-session-id chosen))))))
+              (let* ((g (app-grid app))
+                     (hosts-h (min 6 (+ 2 (max 1 (length (store-hosts (app-store app)))))))
+                     (slots (max 1 (floor (1+ (- (1- (- (cell-grid-rows g) 1 hosts-h)) 3)) 3)))
+                     (start (max 0 (- (app-selected-idx app) (max 0 (1- slots)))))
+                     (target (+ start pos)))
+                (when (< target (length (store-agents (app-store app))))
+                  (select-agent-at app target)
+                  (setf (app-last-echo app) (format nil "(select-agent #~D)"
+                                                  (agent-session-id (nth target (store-agents (app-store app))))))))))))
     (return-from handle-key))
 
   ;; 6. F4 Listener typing & PgUp/PgDn output scroll
@@ -2397,17 +2731,77 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (setf (app-docs-topic app) (- (char-code key) (char-code #\1))
                 (app-docs-scroll app) 0 (app-dirty app) t)))))
     ((eq (app-room app) :desk)
-     (let ((n (length (store-agents (app-store app)))))
+     (let ((n (length (store-agents (app-store app))))
+           (tree-mode (eq (app-desk-view app) :tree))
+           (page (max 4 (- (cell-grid-rows (app-grid app)) 8))))
        (cond
+         ((eq key :tab)
+          (setf (app-desk-view app) (if tree-mode :flat :tree)
+                (app-last-echo app) (format nil "(desk-view ~S)" (app-desk-view app))
+                (app-dirty app) t))
+         ((and tree-mode (eql key #\c))
+          (desk-toggle-all-collapse app))
          ((or (eql key #\j) (eq key :down))
-          (when (> n 0) (select-agent-at app (1+ (app-selected-idx app)))))
+          (if tree-mode
+              (desk-move-tree-cursor app 1)
+              (when (> n 0) (select-agent-at app (1+ (app-selected-idx app))))))
          ((or (eql key #\k) (eq key :up))
-          (when (> n 0) (select-agent-at app (+ (app-selected-idx app) n -1))))
+          (if tree-mode
+              (desk-move-tree-cursor app -1)
+              (when (> n 0) (select-agent-at app (+ (app-selected-idx app) n -1)))))
          ((eq key :pgdn)
-          (when (> n 0) (select-agent-at app (min (1- n) (+ (app-selected-idx app) 5)))))
+          (if tree-mode
+              (desk-move-tree-cursor app page)
+              (when (> n 0) (select-agent-at app (min (1- n) (+ (app-selected-idx app) 5))))))
          ((eq key :pgup)
-          (when (> n 0) (select-agent-at app (max 0 (- (app-selected-idx app) 5)))))
-         ((eq key :enter) (switch-room app :terminal))
+          (if tree-mode
+              (desk-move-tree-cursor app (- page))
+              (when (> n 0) (select-agent-at app (max 0 (- (app-selected-idx app) 5))))))
+         ((and tree-mode (or (eql key #\h) (eq key :left)))
+          (let* ((nodes (build-desk-tree app))
+                 (nd (when (> (length nodes) 0) (aref nodes (desk-cursor-index app nodes)))))
+            (when nd
+              (if (and (not (eq (desk-node-kind nd) :agent)) (not (desk-node-collapsed nd)))
+                  (setf (gethash (desk-node-key nd) (app-desk-collapsed app)) t
+                        (app-dirty app) t)
+                  (when (desk-node-parent-key nd)
+                    (let ((pnode (find (desk-node-parent-key nd) nodes :key #'desk-node-key :test #'equal)))
+                      (when pnode (desk-set-cursor-node! app pnode))))))))
+         ((and tree-mode (or (eql key #\l) (eq key :right)))
+          (let* ((nodes (build-desk-tree app))
+                 (cidx (desk-cursor-index app nodes))
+                 (nd (when (> (length nodes) 0) (aref nodes cidx))))
+            (when nd
+              (cond
+                ((eq (desk-node-kind nd) :agent)
+                 (switch-room app :terminal))
+                ((desk-node-collapsed nd)
+                 (remhash (desk-node-key nd) (app-desk-collapsed app))
+                 (setf (app-dirty app) t))
+                ((< (1+ cidx) (length nodes))
+                 (desk-set-cursor-node! app (aref nodes (1+ cidx))))))))
+         ((and tree-mode (eql key #\Space))
+          (let* ((nodes (build-desk-tree app))
+                 (nd (when (> (length nodes) 0) (aref nodes (desk-cursor-index app nodes)))))
+            (when (and nd (not (eq (desk-node-kind nd) :agent)))
+              (if (desk-node-collapsed nd)
+                  (remhash (desk-node-key nd) (app-desk-collapsed app))
+                  (setf (gethash (desk-node-key nd) (app-desk-collapsed app)) t))
+              (setf (app-dirty app) t))))
+         ((eq key :enter)
+          (if tree-mode
+              (let* ((nodes (build-desk-tree app))
+                     (nd (when (> (length nodes) 0) (aref nodes (desk-cursor-index app nodes)))))
+                (cond
+                  ((null nd) nil)
+                  ((eq (desk-node-kind nd) :agent)
+                   (switch-room app :terminal))
+                  (t
+                   (if (desk-node-collapsed nd)
+                       (remhash (desk-node-key nd) (app-desk-collapsed app))
+                       (setf (gethash (desk-node-key nd) (app-desk-collapsed app)) t))
+                   (setf (app-dirty app) t))))
+              (switch-room app :terminal)))
          ((eql key #\v)   (switch-room app :transcript))
          ((eql key #\i)   (setf (app-inspector-open app) t) (switch-room app :listener))
          ((eql key #\R)

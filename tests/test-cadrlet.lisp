@@ -500,7 +500,36 @@
   (let ((gr (make-instance 'greeter-state :username "swatson" :password "secret" :demo t)))
     (check "render-greeter-pass" (progn (render-greeter (app-grid app) gr) t))
     (setf (gr-focus gr) :username (gr-theme gr) :paper)
-    (check "render-greeter-user-paper" (progn (render-greeter (app-grid app) gr) t))))
+    (check "render-greeter-user-paper" (progn (render-greeter (app-grid app) gr) t)))
+  ;; F1 Desk Tree View (Host -> Space -> Tab -> Agent/Shell)
+  (setf (app-room app) :desk (app-desk-view app) :tree)
+  (clrhash (app-desk-collapsed app))
+  (let ((nodes (build-desk-tree app)))
+    (check "desk-tree-4-levels"
+           (and (some (lambda (n) (eq (desk-node-kind n) :host)) nodes)
+                (some (lambda (n) (eq (desk-node-kind n) :space)) nodes)
+                (some (lambda (n) (eq (desk-node-kind n) :tab)) nodes)
+                (some (lambda (n) (eq (desk-node-kind n) :agent)) nodes)))
+    (desk-set-cursor-node! app (aref nodes 0))
+    (check "desk-tree-render-group-pane" (progn (render-desk app) t))
+    ;; Collapse host node -> fewer visible nodes
+    (let ((before (length nodes)))
+      (handle-key app #\Space)
+      (check "desk-tree-collapse-host" (< (length (build-desk-tree app)) before))
+      ;; select-agent automatically uncollapses ancestors
+      (select-agent app (first (store-agents st)))
+      (check "desk-tree-auto-uncollapse" (= (length (build-desk-tree app)) before)))
+    ;; c toggles collapse tabs / expand all
+    (handle-key app #\c)
+    (check "desk-tree-collapse-tabs" (> (hash-table-count (app-desk-collapsed app)) 0))
+    (handle-key app #\c)
+    (check "desk-tree-expand-all" (= (hash-table-count (app-desk-collapsed app)) 0))
+    ;; Tab toggles tree <-> flat view and renders cleanly
+    (handle-key app :tab)
+    (check "desk-toggle-flat" (eq (app-desk-view app) :flat))
+    (check "desk-render-flat" (progn (render-desk app) t))
+    (handle-key app :tab)
+    (check "desk-toggle-tree" (eq (app-desk-view app) :tree))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)
