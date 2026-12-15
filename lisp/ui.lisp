@@ -207,6 +207,13 @@
                            (agent-attention a)))
                      (store-agents st)))))
 
+(defun unread-agents ()
+  "Return agents that finished working and have unread output (done-unread)."
+  (when *app*
+    (let ((st (app-store *app*)))
+      (remove-if-not (lambda (a) (agent-done-unread-p st a))
+                     (store-agents st)))))
+
 (defun inbox () (when *app* (store-questions (app-store *app*))))
 (defun hosts () (when *app* (store-hosts (app-store *app*))))
 (defun agents () (when *app* (store-agents (app-store *app*))))
@@ -619,10 +626,13 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (send-terminal-attach st a (cell-grid-cols g) (max 10 (- (cell-grid-rows g) 3)))))
       (:transcript
        (setf (app-tx-follow app) t)
-       (when (and a (store-ws st) (ws-client-connected (store-ws st)))
-         (if (agent-tx-path a)
-             (send-transcript-tail st a)
-             (send-transcript-find st a))))
+       (when a
+         (when (agent-unread a)
+           (send-terminal-clear-flags st a))
+         (when (and (store-ws st) (ws-client-connected (store-ws st)))
+           (if (agent-tx-path a)
+               (send-transcript-tail st a)
+               (send-transcript-find st a)))))
       (:notebook
        (let ((sy (app-sy app)))
          (when (and (sy-configured-p sy) (null (sy-store-notes sy)))
@@ -650,6 +660,20 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                (next (nth (if pos (mod (1+ pos) (length bl)) 0) bl)))
           (select-agent app next)
           (setf (app-last-echo app) (format nil "(focus-agent #~D)" (agent-session-id next)))
+          (switch-room app :desk :remember-return (not (eq (app-room app) :desk)))))))
+
+(defun jump-next-unread (app)
+  "Jump to the next done-unread agent in F1 Desk (saving return room for Alt+;)."
+  (sync-globals app)
+  (let ((unr (unread-agents)))
+    (if (null unr)
+        (setf (app-last-echo app) "; no unread agents"
+              (app-dirty app) t)
+        (let* ((cur (current-agent app))
+               (pos (position cur unr))
+               (next (nth (if pos (mod (1+ pos) (length unr)) 0) unr)))
+          (select-agent app next)
+          (setf (app-last-echo app) (format nil "(unread-agent #~D)" (agent-session-id next)))
           (switch-room app :desk :remember-return (not (eq (app-room app) :desk)))))))
 
 (defun return-from-interrupt (app)
@@ -740,7 +764,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
              (sx (max 0 (- cols (length sys-str) 1))))
         (grid-put g 0 sx sys-str dim bar-bg)
         (let ((bl (blocked-agents))
-              (att (attention-agents)))
+              (att (attention-agents))
+              (unr (unread-agents)))
           (multiple-value-bind (wstr wcol)
               (cond
                 ((and (app-prev-room app) (member (app-room app) '(:desk :docs)))
@@ -755,6 +780,11 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                    (values (format nil "◆ ~D BELL: ~A@~A [Alt+A]"
                                    (length att) (agent-harness a) (agent-host a))
                            cyan)))
+                ((> (length unr) 0)
+                 (let ((a (first unr)))
+                   (values (format nil "λ ~D UNREAD: ~A@~A [Alt+U]"
+                                   (length unr) (agent-harness a) (agent-host a))
+                           green)))
                 (t (values "● CLEAR" green)))
             (let* ((avail (- sx x 3)))
               (when (> avail 8)
@@ -819,6 +849,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
      (values "▲" "ASK" (theme-color th :amber) +attr-bold+))
     ((agent-attention a)
      (values "◆" "BELL" (theme-color th :cyan) +attr-bold+))
+    ((agent-done-unread-p store a)
+     (values "λ" "UNREAD" (theme-color th :green) +attr-bold+))
     ((string= (agent-state a) "working")
      (values (braille-spinner-char (if *app* (app-anim-tick *app*) 0))
              "RUN" (theme-color th :green) +attr-bold+))
@@ -851,27 +883,45 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 
 (defun desk-group-badge (store agents th)
   "Roll up highest-urgency status across descendant AGENTS for Host/Space/Tab tree nodes."
-  (let ((n-bl 0) (n-att 0) (n-run 0))
+  (let ((n-bl 0) (n-att 0) (n-unr 0) (n-run 0))
     (dolist (a agents)
       (cond
         ((or (agent-question store a) (string= (agent-state a) "blocked")) (incf n-bl))
         ((agent-attention a) (incf n-att))
+        ((agent-done-unread-p store a) (incf n-unr))
         ((string= (agent-state a) "working") (incf n-run))))
     (cond
       ((> n-bl 0)  (values (format nil "▲~D" n-bl) (theme-color th :amber) +attr-bold+))
       ((> n-att 0) (values (format nil "◆~D" n-att) (theme-color th :cyan) +attr-bold+))
+      ((> n-unr 0) (values (format nil "λ~D" n-unr) (theme-color th :green) +attr-bold+))
       ((> n-run 0) (values (format nil "~A~D" (braille-spinner-char (if *app* (app-anim-tick *app*) 0)) n-run)
                            (theme-color th :green) +attr-bold+))
       (t           (values (format nil "~D" (length agents)) (theme-color th :dim) 0)))))
 
 (defun build-desk-tree (app)
-  "Build visible Host -> Space -> Tab -> Agent/Shell tree nodes respecting collapsed state."
+  "Build visible [Unread] + Host -> Space -> Tab -> Agent/Shell tree nodes respecting collapsed state."
   (let* ((st (app-store app))
          (ags (store-agents st))
          (collapsed (app-desk-collapsed app))
+         (unr-ags (remove-if-not (lambda (a) (agent-done-unread-p st a)) ags))
          (host-order nil)
          (host-map (make-hash-table :test #'equal))
          (nodes nil))
+    ;; Auto-expanded Unread section at top whenever any agent is done-unread (hidden when empty)
+    (when unr-ags
+      (let* ((u-key '(:unread))
+             (u-col (not (null (gethash u-key collapsed)))))
+        (push (make-desk-node :kind :unread :key u-key :parent-key nil :depth 0
+                              :label "UNREAD" :agents unr-ags :collapsed u-col)
+              nodes)
+        (unless u-col
+          (dolist (a unr-ags)
+            (push (make-desk-node :kind :agent
+                                  :key (list :unread-agent (agent-host a) (agent-session-id a))
+                                  :parent-key u-key :depth 1
+                                  :label (format nil "~A @~A" (agent-display-name a) (agent-host a))
+                                  :agent a :agents (list a))
+                  nodes)))))
     ;; Seed known hosts in stable declared order
     (dolist (h (store-hosts st))
       (setf (gethash (host-id h) host-map) h)
@@ -1008,16 +1058,16 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (st (app-store app))
          (ags (desk-node-agents node))
          (n-bl (count-if (lambda (a) (or (agent-question st a) (string= (agent-state a) "blocked"))) ags))
+         (n-unr (count-if (lambda (a) (agent-done-unread-p st a)) ags))
          (n-run (count-if (lambda (a) (string= (agent-state a) "working")) ags))
          (n-att (count-if #'agent-attention ags))
          (kind-lbl (symbol-name (desk-node-kind node)))
          (hdr (format nil "~A · ~A (~D)" kind-lbl (desk-node-label node) (length ags))))
-    (grid-put g 1 rx hdr (if (> n-bl 0) amber cyan) bg +attr-bold+ rw)
+    (grid-put g 1 rx hdr (cond ((> n-bl 0) amber) ((> n-unr 0) (theme-color th :green)) (t cyan)) bg +attr-bold+ rw)
     (grid-hline g 2 (1- rx) (1+ rw) rule bg)
     (grid-put g 4 rx
-              (format nil "Sessions: ~D   Blocked: ~D   Running: ~D   Bell: ~D   State: ~A"
-                      (length ags) n-bl n-run n-att
-                      (if (desk-node-collapsed node) "COLLAPSED" "EXPANDED"))
+              (format nil "Sessions: ~D   Unread: ~D   Blocked: ~D   Running: ~D   Bell: ~D"
+                      (length ags) n-unr n-bl n-run n-att)
               dim bg 0 rw)
     (grid-hline g 6 (1- rx) (1+ rw) rule bg)
     (if (null ags)
@@ -1083,7 +1133,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (when (> total 0)
             (setf focused-node (aref nodes cidx)))
           (grid-put g 1 2 "FLEET TREE  [Tab flat]" dim bg +attr-bold+ (- split 16))
-          (let ((cnt (format nil "~Dh · ~Da" (length (store-hosts st)) (length ags))))
+          (let ((cnt (if (> total 0)
+                         (format nil "~D/~D" (1+ cidx) total)
+                         "0/0")))
             (grid-put g 1 (max 20 (- split (length cnt) 1)) cnt dim bg))
           (grid-hline g 2 1 (1- split) rule bg)
           (if (zerop total)
@@ -1099,6 +1151,14 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                                (indent (+ 2 (* 2 (desk-node-depth nd)))))
                           (grid-fill g y 1 (1- split) rbg fg)
                           (case (desk-node-kind nd)
+                            (:unread
+                             (let ((caret (if (desk-node-collapsed nd) "▸" "▾"))
+                                   (badge (format nil "λ~D" (length (desk-node-agents nd)))))
+                               (grid-put g y 2 caret (if is-cur cyan green) rbg +attr-bold+)
+                               (grid-put g y 4 "λ" green rbg +attr-bold+)
+                               (grid-put g y 6 "UNREAD (DONE)" (if is-cur cyan green) rbg +attr-bold+
+                                         (max 8 (- split 8 (length badge))))
+                               (grid-put g y (max 14 (- split (length badge) 1)) badge green rbg +attr-bold+)))
                             (:host
                              (let* ((h (desk-node-host-obj nd))
                                     (online (or (null h) (string-equal (host-status h) "online")))
@@ -1828,7 +1888,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           ""
           "GLOBAL CHORDS & NAVIGATION:"
           "  Alt+A      Jump to next agent needing attention (saves return room)"
-          "  Alt+;      Return to previous room (after Alt+A or ? Docs)"
+          "  Alt+U      Jump to next done-unread agent (saves return room)"
+          "  Alt+;      Return to previous room (after Alt+A, Alt+U, or ? Docs)"
           "  Alt+P / /  Fuzzy search all spaces, tabs, agents, and hosts (works everywhere!)"
           "  :          Open 1-line bottom Interactor (commands or Lisp forms)"
           "  g          Light up 1-letter jump labels on visible agents"
@@ -1844,6 +1905,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           ""
           "STATUS SYMBOLS:"
           "  ▲ ASK      Blocked or waiting on a side2_ask_user question (amber)"
+          "  ◆ BELL     Terminal bell / notification flag latched (cyan)"
+          "  λ UNREAD   Finished working with unread output (green; clears on view)"
           "  ● RUN      Actively working (green)"
           "  ○ IDLE     Standing by / waiting for your next prompt (dim)"
           "  ✓ EXIT     Process exited (dim)"
@@ -2448,7 +2511,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                kind (cond (tb-id :tab) (sp-id :space) (t nil)))))
       ((and nd (eq (desk-node-kind nd) :agent) (desk-node-agent nd))
        (setf ag (desk-node-agent nd)))
-      ((and nd (eq (desk-node-kind nd) :host))
+      ((and nd (member (desk-node-kind nd) '(:host :unread)))
        (setf (app-last-echo app) "; select a Space, Tab, or Shell to delete"
              (app-dirty app) t)
        (return-from open-delete-dialog nil))
@@ -2888,6 +2951,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
      (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (member (second key) '(#\a #\A)))
      (jump-next-blocked app) (return-from handle-key))
+    ((and (consp key) (eq (first key) :alt) (member (second key) '(#\u #\U)))
+     (jump-next-unread app) (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (member (second key) '(#\p #\P)))
      (open-fuzzy-picker app) (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (char= (second key) #\;))
@@ -3242,6 +3307,18 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (if tree-mode
               (desk-move-tree-cursor app (- page))
               (when (> n 0) (select-agent-at app (max 0 (- (app-selected-idx app) 5))))))
+         ((eq key :home)
+          (if tree-mode
+              (let ((nodes (build-desk-tree app)))
+                (when (> (length nodes) 0) (desk-set-cursor-node! app (aref nodes 0))))
+              (when (> n 0) (select-agent-at app 0))))
+         ((eq key :end)
+          (if tree-mode
+              (let ((nodes (build-desk-tree app)))
+                (when (> (length nodes) 0) (desk-set-cursor-node! app (aref nodes (1- (length nodes))))))
+              (when (> n 0) (select-agent-at app (1- n)))))
+         ((eql key #\u)
+          (jump-next-unread app))
          ((and tree-mode (or (eql key #\h) (eq key :left)))
           (let* ((nodes (build-desk-tree app))
                  (nd (when (> (length nodes) 0) (aref nodes (desk-cursor-index app nodes)))))

@@ -12,6 +12,7 @@
    #:*gx*
    ;; Interactive Lisp API (usable directly from F4 Listener & bottom Interactor)
    #:blocked-agents
+   #:unread-agents
    #:inbox
    #:hosts
    #:agents

@@ -130,14 +130,24 @@
 (defun truthy-json (v)
   (and v (not (eq v :false))))
 
+(defun agent-done-unread-p (store a)
+  "True when A finished working and has unread output (and is not currently working/blocked)."
+  (and a
+       (agent-unread a)
+       (not (agent-question store a))
+       (not (string= (agent-state a) "working"))
+       (not (string= (agent-state a) "blocked"))))
+
 (defun parse-agent-from-summary (store obj default-host)
   (let* ((host (or (jget obj "host") default-host))
          (sid (jget obj "session_id" 0))
          (existing (find-agent store host sid))
+         (prev-state (when existing (agent-state existing)))
          (a (or existing
                 (make-instance 'side2-agent :host host :session-id sid)))
          (ag (jget obj "agent"))
-         (sp-id (jget obj "space_id")))
+         (sp-id (jget obj "space_id"))
+         (saw-unread nil))
     (when sp-id
       (setf (agent-space-id a) sp-id)
       (let ((sn (space-name-for store host sp-id)))
@@ -169,7 +179,9 @@
     (multiple-value-bind (v found) (gethash "attention" obj)
       (when found (setf (agent-attention a) (truthy-json v))))
     (multiple-value-bind (v found) (gethash "unread" obj)
-      (when found (setf (agent-unread a) (truthy-json v))))
+      (when found
+        (setf (agent-unread a) (truthy-json v)
+              saw-unread t)))
     (let ((h (or (and (hash-table-p ag) (jget ag "harness"))
                  (jget obj "harness"))))
       (when (and (stringp h) (> (length h) 0))
@@ -179,6 +191,15 @@
       (when (jget ag "detail") (setf (agent-detail a) (jget ag "detail"))))
     (unless (agent-alive a)
       (setf (agent-state a) "exited"))
+    ;; Mirror side2d done-unread semantics locally too when state transitions working -> done
+    (cond
+      ((string= (agent-state a) "working")
+       (setf (agent-unread a) nil))
+      ((and (not saw-unread)
+            (stringp prev-state)
+            (string= prev-state "working")
+            (member (agent-state a) '("idle" "unknown" "exited") :test #'string=))
+       (setf (agent-unread a) t)))
     (unless existing
       (setf (store-agents store) (append (store-agents store) (list a))))
     a))
@@ -200,9 +221,10 @@
   (cond
     ((agent-question store a) 0)
     ((or (agent-attention a) (string= (agent-state a) "blocked")) 1)
-    ((string= (agent-state a) "working") 2)
-    ((string= (agent-state a) "idle") 3)
-    (t 4)))
+    ((agent-done-unread-p store a) 2)
+    ((string= (agent-state a) "working") 3)
+    ((string= (agent-state a) "idle") 4)
+    (t 5)))
 
 (defun sort-agents! (store)
   (setf (store-agents store)
@@ -695,7 +717,9 @@
         (let ((old (find-agent store (car prev) (cdr prev))))
           (when old (send-terminal-detach store old)))))
     (setf (store-attached-key store) (agent-key agent)
-          (store-sizing-policy store) policy)
+          (store-sizing-policy store) policy
+          (agent-unread agent) nil
+          (agent-attention agent) nil)
     (let ((fields (list "session_id" (agent-session-id agent)
                         "sizing_policy" policy)))
       (when (string= policy "follow-active")

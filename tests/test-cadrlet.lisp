@@ -560,7 +560,27 @@
     ;; Clear bell flag locally via x
     (setf (agent-attention (first (store-agents st))) t)
     (handle-key app #\x)
-    (check "clear-bell-key" (not (agent-attention (first (store-agents st)))))))
+    (check "clear-bell-key" (not (agent-attention (first (store-agents st)))))
+    ;; Done-unread indicator: working -> idle transition, Unread section at top of tree, Alt+U jump, clear on F3/attach
+    (let ((a2 (find-agent st "steam-machine1" 102))) ; starts working in demo seed
+      (check "unread-starts-false-when-working" (not (agent-done-unread-p st a2)))
+      (parse-agent-from-summary
+       st
+       (json-parse "{\"host\":\"steam-machine1\",\"session_id\":102,\"agent\":{\"state\":\"idle\",\"detail\":\"Ready\"}}")
+       "steam-machine1")
+      (check "unread-set-on-working-to-idle" (agent-done-unread-p st a2))
+      (check "unread-agents-api" (member a2 (unread-agents)))
+      (let ((tnodes (build-desk-tree app)))
+        (check "desk-tree-unread-section-first" (eq (desk-node-kind (aref tnodes 0)) :unread))
+        (check "render-desk-with-unread" (progn (render-desk app) (render-top-bar app) t)))
+      (handle-key app '(:alt #\u))
+      (check "alt-u-jumps-to-unread" (eq (current-agent app) a2))
+      (switch-room app :transcript)
+      (check "unread-clears-on-transcript-view" (not (agent-done-unread-p st a2)))
+      (setf (app-room app) :desk)
+      (check "desk-tree-hides-unread-when-empty" (not (eq (desk-node-kind (aref (build-desk-tree app) 0)) :unread))))
+    ;; SS3 arrow decoding
+    (check "decode-ss3-arrows" (equal (decode-key-bytes #(27 79 66 27 79 65)) '(:down :up)))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

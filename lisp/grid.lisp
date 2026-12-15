@@ -352,6 +352,7 @@
                    (< (+ i 2) len))
               (let ((ch (code-char (aref bytes (+ i 2)))))
                 (push (case ch
+                        (#\A :up) (#\B :down) (#\C :right) (#\D :left)
                         (#\P :f1) (#\Q :f2) (#\R :f3) (#\S :f4)
                         (#\H :home) (#\F :end)
                         (t (list :ss3 ch)))
