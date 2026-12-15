@@ -5,6 +5,7 @@
              "lisp/ws.lisp"
              "lisp/hardware.lisp"
              "lisp/side2.lisp"
+             "lisp/switchyard.lisp"
              "lisp/ui.lisp"
              "lisp/main.lisp"))
   (load f))
@@ -114,7 +115,7 @@
   (seed-demo-store st)
   (dolist (th '(:amber :paper :slate))
     (setf (app-theme app) th)
-    (dolist (rm '(:desk :terminal :transcript :listener :notebook :field :docs))
+    (dolist (rm '(:desk :terminal :transcript :listener :notebook :field :docs :yard))
       (setf (app-room app) rm)
       (check (format nil "render-~A-~A" rm th)
              (progn
@@ -128,7 +129,8 @@
                  (:listener   (render-listener app))
                  (:notebook   (render-notebook app))
                  (:field      (render-field app))
-                 (:docs       (render-docs app)))
+                 (:docs       (render-docs app))
+                 (:yard       (render-yard app)))
                (render-bottom-bar app)
                (> (length (grid-diff-ansi (app-grid app))) 0)))))
   ;; Verify all 7 F7 Docs chapters render cleanly and ? context-jumps cleanly
@@ -182,6 +184,25 @@
            (and (= (length (agent-tx-turns cdx-a)) 2)
                 (string= (transcript-turn-role (first (agent-tx-turns cdx-a))) "USER")
                 (string= (transcript-turn-role (second (agent-tx-turns cdx-a))) "TOOL"))))
+  ;; Verify Switchyard fleet + locks parser + F10 Yard render
+  (let ((sy (app-sy app)))
+    (parse-sy-fleet!
+     sy
+     (json-parse
+      "{\"hosts\":[{\"id\":\"chungus2\",\"hostname\":\"cachyos-chungus2\",\"platform\":\"linux\",\"architecture\":\"x86_64\",
+         \"observation\":{\"freshness\":\"fresh\",\"snapshot\":{\"cpu\":{\"utilization_percent\":12.5,\"load_1m\":0.8},
+         \"memory\":{\"total_bytes\":68719476736,\"available_bytes\":34359738368},
+         \"gpus\":[{\"driver\":\"amdgpu\",\"busy_percent\":20.0,\"vram_total_bytes\":25769803776,\"vram_used_bytes\":12884901888}]}}}],
+        \"workloads\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"device_id\":\"chungus2\",\"lifecycle\":\"running\",\"health\":\"healthy\",\"backend\":\"podman\",\"purpose\":\"Local LLM server\"}]}"))
+    (parse-sy-locks!
+     sy
+     (json-parse
+      "{\"ledgers\":[{\"device\":\"CHUNGUS2\",\"state\":\"held\",\"current\":{\"owner\":\"swatson\",\"scope\":\"test\"}},{\"device\":\"THOR\",\"state\":\"free\"}]}"))
+    (check "sy-parse-hosts" (= (length (sy-store-hosts sy)) 1))
+    (check "sy-parse-workloads" (= (length (sy-store-workloads sy)) 1))
+    (check "sy-parse-locks" (= (length (sy-store-locks sy)) 2))
+    (setf (app-room app) :yard)
+    (check "render-yard-populated" (progn (render-yard app) t)))
   ;; Overlays: jump-mode, interactor-open, restart-cond, f12-open
   (setf (app-room app) :desk (app-jump-mode app) t (app-interactor-open app) t)
   (check "render-overlays-1" (progn (render-desk app) (render-bottom-bar app) t))

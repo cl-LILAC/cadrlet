@@ -8,6 +8,7 @@
    #:*agents*
    #:*inbox*
    #:*current*
+   #:*sy*
    ;; Interactive Lisp API (usable directly from F4 Listener & bottom Interactor)
    #:blocked-agents
    #:inbox
@@ -21,6 +22,12 @@
    #:format-table
    #:new-agent
    #:reconnect
+   ;; Switchyard API
+   #:sy-refresh
+   #:sy-hosts
+   #:sy-workloads
+   #:sy-locks
+   #:sy-table
    ;; Conditions & Restarts
    #:side2-error
    #:side2-disconnected

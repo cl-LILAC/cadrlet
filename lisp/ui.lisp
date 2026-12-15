@@ -9,9 +9,11 @@
 (defvar *agents* nil)
 (defvar *inbox* nil)
 (defvar *current* nil)
+(defvar *sy* nil)
 
 (defclass cadrlet-app ()
   ((store            :initarg :store :accessor app-store)
+   (sy               :initarg :sy    :initform (make-instance 'sy-store) :accessor app-sy)
    (grid             :initarg :grid  :accessor app-grid)
    (room             :initform :desk :accessor app-room)
    (prev-room        :initform nil   :accessor app-prev-room)
@@ -53,6 +55,12 @@
    ;; F7 Docs (Document Examiner)
    (docs-topic       :initform 0     :accessor app-docs-topic)
    (docs-scroll      :initform 0     :accessor app-docs-scroll)
+   ;; F10 Yard (Switchyard Model Board)
+   (sy-pane          :initform :hosts :accessor app-sy-pane)
+   (sy-host-idx      :initform 0     :accessor app-sy-host-idx)
+   (sy-wl-idx        :initform 0     :accessor app-sy-wl-idx)
+   (sy-running-only  :initform t     :accessor app-sy-running-only)
+   (sy-filter-host   :initform nil   :accessor app-sy-filter-host)
    (dirty            :initform t     :accessor app-dirty)))
 
 (defun sync-globals (app)
@@ -72,7 +80,8 @@
           *hosts* (store-hosts st)
           *agents* ags
           *inbox* (store-questions st)
-          *current* cur)))
+          *current* cur
+          *sy* (app-sy app))))
 
 (defun select-agent (app agent)
   (when agent
@@ -132,9 +141,44 @@
   theme)
 
 (defun goto-room (r)
-  (when (and *app* (member r '(:desk :terminal :transcript :listener :notebook :field :docs)))
+  (when (and *app* (member r '(:desk :terminal :transcript :listener :notebook :field :docs :yard)))
     (switch-room *app* r))
   r)
+
+(defun sy-refresh ()
+  (when *app*
+    (let ((ok (sy-refresh-store (app-sy *app*))))
+      (setf (app-dirty *app*) t)
+      (if ok
+          (list :ok (length (sy-store-hosts (app-sy *app*)))
+                (length (sy-store-workloads (app-sy *app*))))
+          (list :error (sy-store-last-error (app-sy *app*)))))))
+
+(defun sy-hosts () (when *app* (sy-store-hosts (app-sy *app*))))
+(defun sy-workloads () (when *app* (sy-store-workloads (app-sy *app*))))
+(defun sy-locks () (when *app* (sy-store-locks (app-sy *app*))))
+
+(defun sy-table (&optional (kind :hosts))
+  (when *app*
+    (let ((sy (app-sy *app*)))
+      (with-output-to-string (out)
+        (case kind
+          (:workloads
+           (dolist (w (sy-store-workloads sy))
+             (format out "~-24A ~-14A ~-10A ~A~%"
+                     (sy-wl-id w) (sy-wl-host-id w) (sy-wl-lifecycle w) (sy-wl-health w))))
+          (:locks
+           (dolist (l (sy-store-locks sy))
+             (format out "~-14A ~-8A ~A~%" (sy-lock-device l) (sy-lock-state l) (sy-lock-owner l))))
+          (t
+           (dolist (h (sy-store-hosts sy))
+             (format out "~-18A ~-7A CPU:~5A RAM:~10A~%"
+                     (sy-host-hostname h)
+                     (sy-host-freshness h)
+                     (if (sy-host-cpu-pct h) (format nil "~,0F%" (sy-host-cpu-pct h)) "-")
+                     (if (sy-host-mem-tot-gb h)
+                         (format nil "~,1F/~,0FG" (or (sy-host-mem-used-gb h) 0.0) (sy-host-mem-tot-gb h))
+                         "-")))))))))
 
 (defun brightness (pct)
   (let ((res (set-hardware-brightness pct)))
@@ -275,7 +319,11 @@
              (send-transcript-tail st a)
              (send-transcript-find st a))))
       (:field
-       (setf (app-hw app) (read-hw-snapshot))))))
+       (setf (app-hw app) (read-hw-snapshot)))
+      (:yard
+       (let ((sy (app-sy app)))
+         (when (and (sy-configured-p sy) (null (sy-store-last-sync sy)))
+           (sy-refresh-store sy)))))))
 
 (defun jump-next-blocked (app)
   (sync-globals app)
@@ -333,13 +381,14 @@
 ;;; ============================================================================
 
 (defparameter *room-tabs*
-  '((:desk       "F1" "DESK")
-    (:terminal   "F2" "TERM")
-    (:transcript "F3" "LOG")
-    (:listener   "F4" "LISP")
-    (:notebook   "F5" "NOTE")
-    (:field      "F6" "HW")
-    (:docs       "F7" "DOCS")))
+  '((:desk       "F1"  "DESK")
+    (:terminal   "F2"  "TERM")
+    (:transcript "F3"  "LOG")
+    (:listener   "F4"  "LISP")
+    (:notebook   "F5"  "NOTE")
+    (:field      "F6"  "HW")
+    (:docs       "F7"  "DOCS")
+    (:yard       "F10" "YARD")))
 
 (defun render-top-bar (app)
   (let* ((g (app-grid app))
@@ -1070,6 +1119,7 @@
           "  F7         Docs (this built-in manual; press ? anywhere for context help)"
           "  F8         Toggle terminal sizing: desktop-primary <-> follow-active"
           "  F9         Cycle themes: Amber Phosphor -> Warm Paper -> Muted Slate"
+          "  F10 / y    Yard (Switchyard fleet hosts, workloads, GPU VRAM, and device locks)"
           "  F12        In F2: toggle Cockpit Escape overlay; elsewhere: toggle Interactor"
           ""
           "GLOBAL CHORDS & NAVIGATION:"
@@ -1153,7 +1203,8 @@
           "  (set-theme :amber|:paper|:slate)  Switch color theme immediately"
           "  (brightness 60)              Set Eee PC backlight percentage"
           "  (attach) / (reconnect)       Attach current agent / reconnect WS"
-          "  (goto-room :field)           Switch room programmatically"
+          "  (sy-refresh) / (sy-table)    Refresh & inspect Switchyard fleet (*sy*)"
+          "  (goto-room :yard)            Switch room programmatically"
           ""
           "KEYS: Enter eval  |  Tab toggle CLOS Inspector  |  Ctrl+C clear  |  Ctrl+D quit"
           "BOTTOM INTERACTOR (:): accepts Lisp '(...)' OR shorthand like 'theme paper', 'sizing', 'quit'."))
@@ -1375,6 +1426,150 @@
       (grid-put g fy (+ x0 2) "[Enter] attach F2   [Tab] select F1   [Ctrl+T] log F3   [Esc] close"
                 dim bar-bg 0 (- w 4)))))
 
+;;; ============================================================================
+;;; Room F10: Switchyard Model Board (Hosts, Workloads, Device Locks)
+;;; ============================================================================
+
+(defun filtered-sy-workloads (app)
+  (let* ((sy (app-sy app))
+         (wls (sy-store-workloads sy))
+         (hosts (sy-store-hosts sy))
+         (sel-host (when (and hosts (< (app-sy-host-idx app) (length hosts)))
+                     (sy-host-id (nth (app-sy-host-idx app) hosts)))))
+    (remove-if-not
+     (lambda (w)
+       (and (or (not (app-sy-running-only app))
+                (string= (sy-wl-lifecycle w) "running"))
+            (or (not (app-sy-filter-host app))
+                (null sel-host)
+                (string= (sy-wl-host-id w) sel-host))))
+     wls)))
+
+(defun render-yard (app)
+  (let* ((g (app-grid app))
+         (cols (cell-grid-cols g))
+         (rows (cell-grid-rows g))
+         (th (app-theme app))
+         (bg (theme-color th :bg))
+         (bg2 (theme-color th :bg2))
+         (sel-bg (theme-color th :sel))
+         (fg (theme-color th :fg))
+         (fg-s (theme-color th :fg-strong))
+         (dim (theme-color th :dim))
+         (rule (theme-color th :rule))
+         (cyan (theme-color th :cyan))
+         (green (theme-color th :green))
+         (amber (theme-color th :amber))
+         (red (theme-color th :red))
+         (sy (app-sy app))
+         (hosts (sy-store-hosts sy))
+         (wls (filtered-sy-workloads app))
+         (locks (sy-store-locks sy))
+         (held-locks (remove-if (lambda (l) (string-equal (sy-lock-state l) "free")) locks))
+         (free-count (- (length locks) (length held-locks)))
+         (split (max 44 (min 58 (floor (* cols 45) 100))))
+         (locks-h (min 7 (+ 3 (max 1 (length held-locks)))))
+         (locks-y (- rows 1 locks-h)))
+    (grid-vline g split 1 (1- rows) rule bg)
+    ;; Left header: Hosts
+    (let ((focus-h (eq (app-sy-pane app) :hosts)))
+      (grid-put g 1 2
+                (format nil "SWITCHYARD HOSTS (~D)~A"
+                        (length hosts) (if (sy-store-last-sync sy) (format nil " · ~A" (sy-store-last-sync sy)) ""))
+                (if focus-h cyan dim) bg +attr-bold+ (- split 4))
+      (grid-hline g 2 1 (1- split) rule bg)
+      (cond
+        ((sy-store-last-error sy)
+         (let ((y 4))
+           (grid-put g y 2 "Switchyard error:" red bg +attr-bold+)
+           (dolist (ln (wrap-text (sy-store-last-error sy) (- split 4)))
+             (incf y)
+             (when (< y locks-y) (grid-put g y 2 ln fg bg 0 (- split 4))))
+           (grid-put g (+ y 2) 2 "Press [r] to retry." dim bg)))
+        ((null hosts)
+         (grid-put g 4 2 "No Switchyard hosts loaded. Press [r] to fetch." dim bg 0 (- split 4)))
+        (t
+         (let* ((avail (max 1 (- locks-y 3)))
+                (hidx (max 0 (min (1- (length hosts)) (app-sy-host-idx app))))
+                (start (max 0 (- hidx (max 0 (1- avail))))))
+           (setf (app-sy-host-idx app) hidx)
+           (loop for h in (nthcdr start hosts) for i from 0 below avail
+                 for abs-i = (+ start i)
+                 for y = (+ 3 i)
+                 for is-sel = (= abs-i hidx)
+                 for rbg = (if is-sel (if focus-h sel-bg bg2) bg) do
+                   (let* ((fresh (string-equal (sy-host-freshness h) "fresh"))
+                          (cpu-s (if (sy-host-cpu-pct h) (format nil "~3D%" (round (sy-host-cpu-pct h))) "  - "))
+                          (mem-s (if (sy-host-mem-tot-gb h)
+                                     (format nil "~,1F/~,0FG" (or (sy-host-mem-used-gb h) 0.0) (sy-host-mem-tot-gb h))
+                                     "-"))
+                          (gpu-s (if (and (sy-host-vram-tot h) (> (sy-host-vram-tot h) 0.5))
+                                     (format nil " G:~,0F/~,0FG" (or (sy-host-vram-used h) 0.0) (sy-host-vram-tot h))
+                                     ""))
+                          (stats (format nil "~A ~A~A" cpu-s mem-s gpu-s)))
+                     (grid-fill g y 1 (1- split) rbg fg)
+                     (grid-put g y 2 (if fresh "●" "○") (if fresh green dim) rbg)
+                     (grid-put g y 4 (sy-host-hostname h) (if is-sel (if focus-h cyan fg-s) fg) rbg
+                               (if is-sel +attr-bold+ 0) (max 8 (- split (length stats) 6)))
+                     (grid-put g y (max 16 (- split (length stats) 1)) stats dim rbg)))))))
+
+    ;; Left bottom: Active Device Locks (held/blocked shown, free collapsed to one line)
+    (grid-hline g locks-y 1 (1- split) rule bg)
+    (grid-put g (1+ locks-y) 2 "DEVICE LOCKS" dim bg +attr-bold+)
+    (let ((ly (+ locks-y 2)))
+      (dolist (l held-locks)
+        (when (< ly (- rows 2))
+          (let ((col (if (string-equal (sy-lock-state l) "blocked") amber cyan)))
+            (grid-put g ly 2 "◆" col bg +attr-bold+)
+            (grid-put g ly 4 (format nil "~A (~A) ~A" (sy-lock-device l) (sy-lock-state l) (sy-lock-owner l))
+                      fg-s bg 0 (- split 6)))
+          (incf ly)))
+      (when (< ly (1- rows))
+        (grid-put g ly 2 (format nil "○ ~D devices free (SQLite authority)" free-count) dim bg 0 (- split 3))))
+
+    ;; Right pane: Workloads
+    (let* ((rx (+ split 2))
+           (rw (- cols rx 1))
+           (focus-w (eq (app-sy-pane app) :workloads))
+           (mode-str (format nil "~A~A"
+                             (if (app-sy-running-only app) "RUNNING" "ALL")
+                             (if (app-sy-filter-host app) " · HOST" ""))))
+      (grid-put g 1 rx (format nil "WORKLOADS (~D · ~A)" (length wls) mode-str)
+                (if focus-w cyan amber) bg +attr-bold+ (- rw 30))
+      (grid-put g 1 (max rx (- cols 31)) "Tab pane  f run  h host  r sync" dim bg)
+      (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
+      (if (null wls)
+          (grid-put g 4 rx "No workloads match current filter. Press [f] for all or [h] for all hosts." dim bg 0 rw)
+          (let* ((avail (max 1 (- rows 6)))
+                 (widx (max 0 (min (1- (length wls)) (app-sy-wl-idx app))))
+                 (start (max 0 (- widx (max 0 (1- avail))))))
+            (setf (app-sy-wl-idx app) widx)
+            (loop for w in (nthcdr start wls) for i from 0 below avail
+                  for abs-i = (+ start i)
+                  for y = (+ 3 i)
+                  for is-sel = (= abs-i widx)
+                  for rbg = (if is-sel (if focus-w sel-bg bg2) bg) do
+                    (let* ((lc (sy-wl-lifecycle w))
+                           (dot (cond ((string= lc "running") "●")
+                                      ((string= lc "degraded") "▲")
+                                      (t "○")))
+                           (col (cond ((string= lc "running") green)
+                                      ((string= lc "degraded") amber)
+                                      (t dim)))
+                           (right-meta (format nil "@~A  ~A" (sy-wl-host-id w) lc)))
+                      (grid-fill g y rx rw rbg fg)
+                      (grid-put g y rx dot col rbg +attr-bold+)
+                      (grid-put g y (+ rx 2) (sy-wl-name w) (if is-sel (if focus-w cyan fg-s) fg) rbg
+                                (if is-sel +attr-bold+ 0) (max 10 (- rw (length right-meta) 4)))
+                      (grid-put g y (max (+ rx 14) (- (+ rx rw) (length right-meta))) right-meta col rbg)))
+            ;; Selected workload purpose footer
+            (let ((sel-w (nth widx wls))
+                  (fy (- rows 3)))
+              (grid-hline g (1- fy) (1+ split) (- cols split 1) rule bg)
+              (grid-put g fy rx
+                        (format nil "~A (~A): ~A" (sy-wl-id sel-w) (sy-wl-backend sel-w) (sy-wl-purpose sel-w))
+                        dim bg 0 rw)))))))
+
 (defun render-app (app)
   (sync-globals app)
   (let* ((g (app-grid app))
@@ -1388,7 +1583,8 @@
       (:listener   (render-listener app))
       (:notebook   (render-notebook app))
       (:field      (render-field app))
-      (:docs       (render-docs app)))
+      (:docs       (render-docs app))
+      (:yard       (render-yard app)))
     (render-bottom-bar app)
     (when (app-fuzzy-open app)
       (render-fuzzy-overlay app))
@@ -1476,6 +1672,7 @@
     ((eq key :f7) (switch-room app :docs :remember-return (not (eq (app-room app) :docs))) (return-from handle-key))
     ((eq key :f8) (toggle-sizing app) (return-from handle-key))
     ((eq key :f9) (cycle-theme app) (return-from handle-key))
+    ((eq key :f10) (switch-room app :yard) (return-from handle-key))
     ((eq key :f12)
      (if (eq (app-room app) :terminal)
          (setf (app-f12-open app) (not (app-f12-open app)) (app-dirty app) t)
@@ -1667,6 +1864,7 @@
   ;; 8. Cockpit Navigation Mode (F1 Desk, F3 Transcript, F6 Field, F7 Docs)
   (cond
     ((eql key #\/) (open-fuzzy-picker app))
+    ((eql key #\y) (switch-room app :yard))
     ((eql key #\:) (setf (app-interactor-open app) t (app-dirty app) t))
     ((eql key #\?) (open-context-docs app))
     ((eql key #\g) (setf (app-jump-mode app) t (app-dirty app) t))
@@ -1742,6 +1940,32 @@
             (if (agent-tx-path a)
                 (send-transcript-tail (app-store app) a)
                 (send-transcript-find (app-store app) a)))))))
+    ((eq (app-room app) :yard)
+     (cond
+       ((eq key :tab)
+        (setf (app-sy-pane app) (if (eq (app-sy-pane app) :hosts) :workloads :hosts)
+              (app-dirty app) t))
+       ((eql key #\f)
+        (setf (app-sy-running-only app) (not (app-sy-running-only app))
+              (app-sy-wl-idx app) 0 (app-dirty app) t))
+       ((eql key #\h)
+        (setf (app-sy-filter-host app) (not (app-sy-filter-host app))
+              (app-sy-wl-idx app) 0 (app-dirty app) t))
+       ((eql key #\r)
+        (sy-refresh-store (app-sy app))
+        (setf (app-dirty app) t))
+       ((or (eql key #\j) (eq key :down))
+        (if (eq (app-sy-pane app) :hosts)
+            (let ((n (length (sy-store-hosts (app-sy app)))))
+              (when (> n 0) (setf (app-sy-host-idx app) (mod (1+ (app-sy-host-idx app)) n) (app-dirty app) t)))
+            (let ((n (length (filtered-sy-workloads app))))
+              (when (> n 0) (setf (app-sy-wl-idx app) (mod (1+ (app-sy-wl-idx app)) n) (app-dirty app) t)))))
+       ((or (eql key #\k) (eq key :up))
+        (if (eq (app-sy-pane app) :hosts)
+            (let ((n (length (sy-store-hosts (app-sy app)))))
+              (when (> n 0) (setf (app-sy-host-idx app) (mod (+ (app-sy-host-idx app) n -1) n) (app-dirty app) t)))
+            (let ((n (length (filtered-sy-workloads app))))
+              (when (> n 0) (setf (app-sy-wl-idx app) (mod (+ (app-sy-wl-idx app) n -1) n) (app-dirty app) t)))))))
     ((eq (app-room app) :field)
      (cond
        ((or (eql key #\-) (eql key #\[))
