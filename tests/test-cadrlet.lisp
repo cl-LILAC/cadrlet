@@ -106,6 +106,37 @@
                                       (= (length (aref (agent-screen-rows a) 0)) 2)))
     (check "side2-color-hex" (= (parse-side2-color "#84c6d1" 0) #x84c6d1))))
 
+;; 6b. Render every room & theme + overlays into a real 128x37 cell-grid (catches nil-color/type bugs!)
+(let* ((st (make-instance 'side2-store))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 37) :theme :amber)))
+  (seed-demo-store st)
+  (dolist (th '(:amber :paper :slate))
+    (setf (app-theme app) th)
+    (dolist (rm '(:desk :terminal :transcript :listener :notebook :field))
+      (setf (app-room app) rm)
+      (check (format nil "render-~A-~A" rm th)
+             (progn
+               (sync-globals app)
+               (grid-clear (app-grid app) (theme-color th :fg) (theme-color th :bg))
+               (render-top-bar app)
+               (case rm
+                 (:desk       (render-desk app))
+                 (:terminal   (render-terminal app))
+                 (:transcript (render-transcript app))
+                 (:listener   (render-listener app))
+                 (:notebook   (render-notebook app))
+                 (:field      (render-field app)))
+               (render-bottom-bar app)
+               (> (length (grid-diff-ansi (app-grid app))) 0)))))
+  ;; Overlays: jump-mode, interactor-open, restart-cond, f12-open
+  (setf (app-room app) :desk (app-jump-mode app) t (app-interactor-open app) t)
+  (check "render-overlays-1" (progn (render-desk app) (render-bottom-bar app) t))
+  (setf (app-interactor-open app) nil
+        (app-restart-cond app) (make-condition 'side2-disconnected :host "test" :reason "boom"))
+  (check "render-restart-strip" (progn (render-bottom-bar app) t))
+  (setf (app-restart-cond app) nil (app-room app) :terminal (app-f12-open app) t)
+  (check "render-f12-overlay" (progn (render-terminal app) t)))
+
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)
 (let* ((tok-path (merge-pathnames ".config/side2/phone_token"
