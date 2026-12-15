@@ -23,6 +23,7 @@
    #:format-table
    #:new-agent
    #:reconnect
+   #:rename-terminal
    ;; Switchyard API (fleet + direct Switchyard Notes)
    #:sy-refresh
    #:sy-hosts

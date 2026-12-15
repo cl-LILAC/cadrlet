@@ -335,6 +335,32 @@
   (when *app*
     (attempt-connect *app*)))
 
+(defun rename-terminal (name &optional agent)
+  "Rename AGENT (or currently selected agent) via side2.phone.v1 terminal.rename.
+Pass \"\", NIL, or :clear to clear the custom pane name."
+  (when *app*
+    (let* ((st (app-store *app*))
+           (a (cond
+                ((typep agent 'side2-agent) agent)
+                ((integerp agent) (find-agent st nil agent))
+                (t (current-agent *app*))))
+           (clean (cond
+                    ((or (null name) (eq name :clear)) "")
+                    ((stringp name) (string-trim '(#\Space #\Tab #\Return #\Newline) name))
+                    (t (string-trim '(#\Space #\Tab #\Return #\Newline) (princ-to-string name))))))
+      (if (null a)
+          :no-agent
+          (progn
+            (side2-rename-terminal st a clean)
+            (setf (app-last-echo *app*)
+                  (if (> (length clean) 0)
+                      (format nil "(rename-terminal ~S #~D)" clean (agent-session-id a))
+                      (format nil "(rename-terminal :clear #~D)" (agent-session-id a)))
+                  (app-dirty *app*) t)
+            (if (> (length clean) 0)
+                (list :renamed (agent-session-id a) clean)
+                (list :cleared (agent-session-id a))))))))
+
 (defun format-table (items &optional (cols '(:id :host :space :state)))
   (let ((rows (loop for a in items
                     collect (loop for c in cols
@@ -344,6 +370,7 @@
                                             (:space (if (> (length (agent-space-name a)) 0)
                                                         (agent-space-name a)
                                                         (agent-title a)))
+                                            ((:title :name) (agent-title a))
                                             (:harness (agent-harness a))
                                             (:state (string-upcase (agent-state a)))
                                             (t ""))))))
@@ -742,10 +769,10 @@
                 while (<= (+ y 1) max-y) do
                   (let* ((is-sel (eq a sel))
                          (rbg (if is-sel sel-bg bg))
-                         (sp (if (> (length (agent-space-name a)) 0)
-                                 (agent-space-name a)
-                                 (if (> (length (agent-title a)) 0) (agent-title a)
-                                     (format nil "term-~D" (agent-session-id a))))))
+                         (sp (agent-display-name a))
+                         (show-sp-meta (and (> (length (agent-pane-name a)) 0)
+                                            (> (length (agent-space-name a)) 0)
+                                            (not (string= (agent-pane-name a) (agent-space-name a))))))
                     (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
                       (grid-fill g y 1 (1- split) rbg fg)
                       (grid-fill g (1+ y) 1 (1- split) rbg dim)
@@ -757,9 +784,13 @@
                         (grid-put g y (+ cx 2) (agent-harness a) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) 9)
                         (grid-put g y (+ cx 11) sp (if is-sel cyan fg-s) rbg +attr-bold+ (max 6 (- split cx 18)))
                         (grid-put g y (max 2 (- split (length badge) 2)) badge scol rbg sattr))
-                      (grid-put g (1+ y) 4 (format nil "@~A  #~D  ~Dx~D"
-                                                   (agent-host a) (agent-session-id a)
-                                                   (agent-cols a) (agent-rows a))
+                      (grid-put g (1+ y) 4 (if show-sp-meta
+                                               (format nil "~A · @~A #~D ~Dx~D"
+                                                       (agent-space-name a) (agent-host a)
+                                                       (agent-session-id a) (agent-cols a) (agent-rows a))
+                                               (format nil "@~A  #~D  ~Dx~D"
+                                                       (agent-host a) (agent-session-id a)
+                                                       (agent-cols a) (agent-rows a)))
                                 dim rbg 0 (- split 5))))
                   (incf y 3))))
 
@@ -787,8 +818,7 @@
                  (hdr (format nil "~A~A @ ~A :: ~A"
                               (if q "PENDING PROMPT · " "SELECTED · ")
                               (agent-harness sel) (agent-host sel)
-                              (if (> (length (agent-space-name sel)) 0)
-                                  (agent-space-name sel) (agent-title sel)))))
+                              (agent-header-label sel))))
             (grid-put g 1 rx hdr (if q amber cyan) bg +attr-bold+ rw)
             (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
             (let ((ry 4))
@@ -844,8 +874,8 @@
               (let ((ay (- rows 2)))
                 (grid-put g ay rx
                           (if q
-                              "[1-9] answer   [Enter] attach F2   [v] transcript F3   [i] inspect F4"
-                              "[Enter] attach F2   [v] transcript F3   [i] inspect F4   [r] refresh")
+                              "[1-9] answer  [Enter] attach  [v] log  [R] rename  [i] inspect"
+                              "[Enter] attach F2  [v] log F3  [R] rename  [i] inspect F4  [r] refresh")
                           dim bg 0 rw))))))))
 
 ;;; ============================================================================
@@ -874,7 +904,7 @@
                (alt-scr (= (agent-active-screen a) 1))
                (left (format nil "~A @ ~A :: ~A"
                              (agent-harness a) (agent-host a)
-                             (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a))))
+                             (agent-header-label a)))
                (right (if follow
                           (format nil "PTY ~Dx~D~A · follow-active [F8]"
                                   cols view-rows (if alt-scr " · ALT PgUp/Dn=wheel" ""))
@@ -996,7 +1026,7 @@
        (grid-put g 1 2
                  (format nil "TRANSCRIPT · ~A @ ~A :: ~A"
                          (agent-harness a) (agent-host a)
-                         (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a)))
+                         (agent-header-label a))
                  cyan bg +attr-bold+ (- cols 36))
        (grid-put g 1 (max 30 (- cols 34)) "r retry tail  F2 attach terminal" dim bg)
        (grid-put g 4 2 "No transcript turns found for this session yet." dim bg)
@@ -1018,7 +1048,7 @@
                (setf (app-tx-selected app) (if (app-tx-follow app) bot-ti top-ti)))))
          (let ((hdr (format nil "LOG · ~A@~A :: ~A (~D turns · ~D%~A)"
                             (agent-harness a) (agent-host a)
-                            (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a))
+                            (agent-header-label a)
                             (length turns) pct (if (app-tx-follow app) " FOLLOW" "")))
                (hint "j/k scroll  n/p turn  Space fold  G end  r tail"))
            (grid-put g 1 2 hdr cyan bg +attr-bold+ (max 12 (- cols (length hint) 4)))
@@ -1143,6 +1173,8 @@
                            (cons "HARNESS" (agent-harness a))
                            (cons "HOST" (agent-host a))
                            (cons "SPACE" (agent-space-name a))
+                           (cons "TITLE" (agent-title a))
+                           (cons "PANE-NAME" (if (> (length (agent-pane-name a)) 0) (agent-pane-name a) "-"))
                            (cons "STATE" (string-upcase (agent-state a)))
                            (cons "PTY" (format nil "~Dx~D" (agent-cols a) (agent-rows a)))
                            (cons "GENERIX" gx-lbl)
@@ -1432,6 +1464,7 @@
           "  Enter      Attach to the selected agent in F2 Terminal"
           "  v          Open the selected agent's reflowed transcript in F3 Log"
           "  i          Inspect the selected agent CLOS object in F4 Lisp"
+          "  R          Rename the selected terminal (opens :rename ; empty clears)"
           "  r          Refresh inbox.list from side2d"
           "  a          Jump to next blocked agent"))
    (cons "4. F2 Terminal & F8 Sizing"
@@ -1493,6 +1526,7 @@
           "  (set-theme :amber|:paper|:slate)  Switch color theme immediately"
           "  (brightness 60)              Set Eee PC backlight percentage"
           "  (attach) / (reconnect)       Attach current agent / reconnect WS"
+          "  (rename-terminal \"name\")     Rename current terminal (\"\" or :clear resets)"
           "  (sy-refresh) / (sy-table)    Refresh & inspect Switchyard fleet (*sy*)"
           "  (sy-notes) / (sy-note-open id) / (sy-note-new \"Title\")  Direct Switchyard Notes"
           "  (gx-status) / (gx-windows)   Query remote Generix desktop (*gx*)"
@@ -1502,7 +1536,7 @@
           "  (goto-room :yard)            Switch room programmatically"
           ""
           "KEYS: Enter eval | PgUp/PgDn scroll log | Tab toggle Inspector | Ctrl+C clear"
-          "BOTTOM INTERACTOR (:): accepts Lisp '(...)' OR shorthand like 'theme paper', 'sizing', 'quit'."))
+          "BOTTOM INTERACTOR (:): accepts Lisp '(...)' OR shorthand like ':rename <name>', 'theme paper', 'sizing', 'quit'."))
    (cons "7. F5 Switchyard Notes, F6 HW & F10 Yard"
          (list
           "F5 NOTE (Direct Switchyard Notes + Offline Local Scratchpad):"
@@ -1644,8 +1678,9 @@
         (- score (floor hlen 8))))))
 
 (defun agent-search-text (a)
-  (format nil "~A ~A ~A @~A #~D ~A"
-          (agent-space-name a) (agent-title a) (agent-harness a)
+  (format nil "~A ~A ~A ~A ~A @~A #~D ~A"
+          (agent-space-name a) (agent-pane-name a) (agent-tab-title a)
+          (agent-title a) (agent-harness a)
           (agent-host a) (agent-session-id a) (agent-state a)))
 
 (defun fuzzy-matches (app)
@@ -1939,6 +1974,16 @@
       ((string= lc "reconnect") (attempt-connect app))
       ((string= lc "attach") (attach))
       ((string= lc "sizing") (toggle-sizing app))
+      ((or (string= lc "rename")
+           (string= lc ":rename"))
+       (sync-globals app)
+       (rename-terminal ""))
+      ((and (> (length lc) 7) (string= lc "rename " :end1 7))
+       (sync-globals app)
+       (rename-terminal (string-trim '(#\Space #\Tab) (subseq s 7))))
+      ((and (> (length lc) 8) (string= lc ":rename " :end1 8))
+       (sync-globals app)
+       (rename-terminal (string-trim '(#\Space #\Tab) (subseq s 8))))
       ((and (> (length lc) 11) (string= lc "brightness " :end1 11))
        (let ((n (ignore-errors (parse-integer lc :start 11 :junk-allowed t))))
          (when n (brightness n))))
@@ -2328,7 +2373,7 @@
     ((eql key #\/) (open-fuzzy-picker app))
     ((eql key #\y) (switch-room app :yard))
     ((eql key #\S) (screensaver t))
-    ((eql key #\:) (setf (app-interactor-open app) t (app-dirty app) t))
+    ((eql key #\:) (setf (app-interactor-open app) t (app-interactor-buf app) "" (app-dirty app) t))
     ((eql key #\?) (open-context-docs app))
     ((eql key #\g) (setf (app-jump-mode app) t (app-dirty app) t))
     ((eql key #\a) (jump-next-blocked app))
@@ -2365,6 +2410,13 @@
          ((eq key :enter) (switch-room app :terminal))
          ((eql key #\v)   (switch-room app :transcript))
          ((eql key #\i)   (setf (app-inspector-open app) t) (switch-room app :listener))
+         ((eql key #\R)
+          (if (current-agent app)
+              (setf (app-interactor-open app) t
+                    (app-interactor-buf app) ":rename "
+                    (app-dirty app) t)
+              (setf (app-last-echo app) "; no agent selected"
+                    (app-dirty app) t)))
          ((eql key #\r)   (send-side2-req (app-store app) "inbox.list" nil))
          ((and (characterp key) (char<= #\1 key #\9))
           (answer (- (char-code key) (char-code #\1)))))))

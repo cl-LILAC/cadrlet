@@ -112,6 +112,193 @@
                                       (= (length (aref (agent-screen-rows a) 0)) 2)))
     (check "side2-color-hex" (= (parse-side2-color "#84c6d1" 0) #x84c6d1))))
 
+;; 6a. Protocol-level terminal renaming (terminal.rename, pane_name, tab_title, workspace.updated)
+(let* ((sent nil)
+       (orig-send (symbol-function 'ws-send-text)))
+  (unwind-protect
+       (progn
+         (setf (symbol-function 'ws-send-text)
+               (lambda (client text)
+                 (declare (ignore client))
+                 (push text sent)))
+         ;; parse-agent-from-summary prefers pane_name over tab_title/title
+         (let ((st (make-instance 'side2-store :ws (make-ws-client :connected t))))
+           (let ((a1 (parse-agent-from-summary
+                      st
+                      (json-parse
+                       "{\"session_id\":11,\"host\":\"steam-machine1\",\"title\":\"zsh\",\"tab_title\":\"zsh\",\"pane_name\":\"API Server\",\"alive\":true}")
+                      "steam-machine1")))
+             (check "summary-prefers-pane-name"
+                    (and (string= (agent-pane-name a1) "API Server")
+                         (string= (agent-tab-title a1) "zsh")
+                         (string= (agent-title a1) "API Server"))))
+           ;; Partial terminal.summary without title fields preserves pane_name & tab_title
+           (handle-side2-message
+            st
+            (json-parse "{\"type\":\"terminal.summary\",\"host\":\"steam-machine1\",\"session_id\":11,\"attention\":true}"))
+           (let ((a1 (find-agent st "steam-machine1" 11)))
+             (check "partial-summary-preserves-names"
+                    (and (string= (agent-pane-name a1) "API Server")
+                         (string= (agent-tab-title a1) "zsh")
+                         (string= (agent-title a1) "API Server"))))
+           ;; Summary with tab_title and empty pane_name falls back to tab_title
+           (parse-agent-from-summary
+            st
+            (json-parse "{\"session_id\":11,\"host\":\"steam-machine1\",\"tab_title\":\"zsh\",\"pane_name\":\"\"}")
+            "steam-machine1")
+           (let ((a1 (find-agent st "steam-machine1" 11)))
+             (check "summary-empty-pane-name-fallback"
+                    (and (string= (agent-pane-name a1) "")
+                         (string= (agent-tab-title a1) "zsh")
+                         (string= (agent-title a1) "zsh"))))
+
+           ;; welcome + workspace.updated live update and clear (both empty string and absent pane_name)
+           (handle-side2-message
+            st
+            (json-parse
+             "{\"type\":\"welcome\",\"host\":\"steam-machine1\",\"daemon_id\":3,
+               \"spaces\":[{\"space_id\":1,\"name\":\"side2\",\"cwd\":\"/tmp\"}],
+               \"terminals\":[{\"session_id\":20,\"space_id\":1,\"title\":\"claude\",\"tab_title\":\"claude\",\"alive\":true}],
+               \"tabs\":[{\"tab_id\":5,\"space_id\":1,\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":20,\"pane_name\":\"Initial\"}]}],
+               \"questions\":[]}"))
+           (let ((a20 (find-agent st "steam-machine1" 20)))
+             (check "welcome-tabs-pane-name"
+                    (and a20
+                         (string= (agent-pane-name a20) "Initial")
+                         (string= (agent-tab-title a20) "claude")
+                         (string= (agent-title a20) "Initial")))
+             ;; Live rename via workspace.updated
+             (handle-side2-message
+              st
+              (json-parse
+               "{\"type\":\"workspace.updated\",\"host\":\"steam-machine1\",
+                 \"spaces\":[{\"space_id\":1,\"name\":\"side2\",\"cwd\":\"/tmp\"}],
+                 \"tabs\":[{\"tab_id\":5,\"space_id\":1,\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":20,\"pane_name\":\"Build Watch\"}]}]}"))
+             (check "workspace-updated-sets-pane-name"
+                    (and (string= (agent-pane-name a20) "Build Watch")
+                         (string= (agent-tab-title a20) "claude")
+                         (string= (agent-title a20) "Build Watch")))
+             ;; Clear via workspace.updated with absent pane_name
+             (handle-side2-message
+              st
+              (json-parse
+               "{\"type\":\"workspace.updated\",\"host\":\"steam-machine1\",
+                 \"spaces\":[{\"space_id\":1,\"name\":\"side2\",\"cwd\":\"/tmp\"}],
+                 \"tabs\":[{\"tab_id\":5,\"space_id\":1,\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":20}]}]}"))
+             (check "workspace-updated-absent-clears-to-tab-title"
+                    (and (string= (agent-pane-name a20) "")
+                         (string= (agent-tab-title a20) "claude")
+                         (string= (agent-title a20) "claude")))
+             ;; Set again then clear with empty string pane_name
+             (setf (agent-pane-name a20) "Temp" (agent-title a20) "Temp")
+             (handle-side2-message
+              st
+              (json-parse
+               "{\"type\":\"workspace.updated\",\"host\":\"steam-machine1\",
+                 \"spaces\":[{\"space_id\":1,\"name\":\"side2\",\"cwd\":\"/tmp\"}],
+                 \"tabs\":[{\"tab_id\":5,\"space_id\":1,\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":20,\"pane_name\":\"\"}]}]}"))
+             (check "workspace-updated-empty-clears-to-tab-title"
+                    (and (string= (agent-pane-name a20) "")
+                         (string= (agent-title a20) "claude")))
+
+             ;; side2-rename-terminal JSON payload formatting (single-daemon with host)
+             (setf sent nil)
+             (side2-rename-terminal st a20 "Deploy Runner")
+             (let ((req (and sent (json-parse (first sent)))))
+               (check "rename-req-payload-host"
+                      (and req
+                           (string= (jget req "type") "terminal.rename")
+                           (integerp (jget req "id"))
+                           (= (jget req "session_id") 20)
+                           (string= (jget req "host") "steam-machine1")
+                           (string= (jget req "name") "Deploy Runner")
+                           (string= (agent-pane-name a20) "Deploy Runner")
+                           (string= (agent-title a20) "Deploy Runner"))))
+
+             ;; Clear with empty string -> sends "name":"" and reverts title
+             (setf sent nil)
+             (side2-rename-terminal st a20 "")
+             (let ((req (and sent (json-parse (first sent)))))
+               (check "rename-req-clear-empty-string"
+                      (and req
+                           (string= (jget req "type") "terminal.rename")
+                           (= (jget req "session_id") 20)
+                           (multiple-value-bind (v found) (gethash "name" req)
+                             (and found (string= v "")))
+                           (string= (agent-pane-name a20) "")
+                           (string= (agent-title a20) "claude"))))
+
+             ;; Single-daemon with empty host omits "host" key
+             (let ((anon (make-instance 'side2-agent :host "" :session-id 33 :tab-title "sh" :title "sh")))
+               (setf sent nil)
+               (side2-rename-terminal st anon "Local Shell")
+               (let ((req (and sent (json-parse (first sent)))))
+                 (check "rename-req-omits-empty-host"
+                        (and req
+                             (= (jget req "session_id") 33)
+                             (string= (jget req "name") "Local Shell")
+                             (null (nth-value 1 (gethash "host" req)))))))
+
+             ;; Fleet store routes "host" explicitly
+             (let ((fst (make-instance 'side2-store :ws (make-ws-client :connected t) :is-fleet t))
+                   (fa (make-instance 'side2-agent :host "chungus2" :session-id 77 :tab-title "codex" :title "codex")))
+               (setf sent nil)
+               (side2-rename-terminal fst fa "GPU Worker")
+               (let ((req (and sent (json-parse (first sent)))))
+                 (check "rename-req-fleet-host-routing"
+                        (and req
+                             (string= (jget req "type") "terminal.rename")
+                             (string= (jget req "host") "chungus2")
+                             (= (jget req "session_id") 77)
+                             (string= (jget req "name") "GPU Worker")))))
+
+             ;; Response handler updates note & synced name
+             (handle-side2-message
+              st
+              (json-parse
+               "{\"type\":\"response\",\"request\":\"terminal.rename\",\"id\":999,\"ok\":true,
+                 \"result\":{\"host\":\"steam-machine1\",\"session_id\":20,\"name\":\"Confirmed\"}}"))
+             (check "rename-response-sync"
+                    (and (string= (agent-pane-name a20) "Confirmed")
+                         (string= (agent-title a20) "Confirmed")
+                         (search "Confirmed" (store-last-note st))))
+
+             ;; Interactive API (rename-terminal), bottom interactor (:rename), and Desk R keybinding
+             (let ((app (make-instance 'cadrlet-app :store st :grid (make-grid 128 37) :theme :amber)))
+               (sync-globals app)
+               (setf sent nil)
+               (let ((res (rename-terminal "Lisp API Name")))
+                 (check "api-rename-terminal-set"
+                        (and (equal res '(:renamed 20 "Lisp API Name"))
+                             (string= (agent-pane-name a20) "Lisp API Name")
+                             (= (length sent) 1))))
+               (setf sent nil)
+               (let ((res (rename-terminal :clear)))
+                 (check "api-rename-terminal-clear"
+                        (and (equal res '(:cleared 20))
+                             (string= (agent-pane-name a20) "")
+                             (string= (agent-title a20) "claude")
+                             (string= (jget (json-parse (first sent)) "name") ""))))
+               ;; Desk R key opens bottom interactor pre-filled with ":rename "
+               (setf (app-room app) :desk (app-interactor-open app) nil (app-interactor-buf app) "")
+               (handle-key app #\R)
+               (check "desk-shift-r-prefills-interactor"
+                      (and (app-interactor-open app)
+                           (string= (app-interactor-buf app) ":rename ")))
+               ;; Interactor :rename <name> and empty :rename clear
+               (setf sent nil)
+               (run-interactor-command app ":rename Interactor Tab")
+               (check "interactor-colon-rename-set"
+                      (and (string= (agent-pane-name a20) "Interactor Tab")
+                           (string= (jget (json-parse (first sent)) "name") "Interactor Tab")))
+               (setf sent nil)
+               (run-interactor-command app ":rename ")
+               (check "interactor-colon-rename-clear"
+                      (and (string= (agent-pane-name a20) "")
+                           (string= (agent-title a20) "claude")
+                           (string= (jget (json-parse (first sent)) "name") "")))))))
+    (setf (symbol-function 'ws-send-text) orig-send)))
+
 ;; 6b. Render every room & theme + overlays into a real 128x37 cell-grid (catches nil-color/type bugs!)
 (let* ((st (make-instance 'side2-store))
        (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 37) :theme :amber)))

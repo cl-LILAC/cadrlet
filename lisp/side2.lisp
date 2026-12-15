@@ -31,6 +31,8 @@
    (space-name   :initarg :space-name   :initform "" :accessor agent-space-name)
    (tab-id       :initarg :tab-id       :initform nil :accessor agent-tab-id)
    (title        :initarg :title        :initform "" :accessor agent-title)
+   (pane-name    :initarg :pane-name    :initform "" :accessor agent-pane-name)
+   (tab-title    :initarg :tab-title    :initform "" :accessor agent-tab-title)
    (harness      :initarg :harness      :initform "shell" :accessor agent-harness)
    (state        :initarg :state        :initform "idle" :accessor agent-state)
    (detail       :initarg :detail       :initform "" :accessor agent-detail)
@@ -52,11 +54,30 @@
    (tx-offset    :initarg :tx-offset    :initform 0   :accessor agent-tx-offset)
    (tx-turns     :initarg :tx-turns     :initform nil :accessor agent-tx-turns)))
 
+(defun agent-display-name (a)
+  "Short display label for AGENT: custom pane-name if set, else space-name, else title, else term-#id."
+  (cond
+    ((> (length (agent-pane-name a)) 0) (agent-pane-name a))
+    ((> (length (agent-space-name a)) 0) (agent-space-name a))
+    ((> (length (agent-title a)) 0) (agent-title a))
+    (t (format nil "term-~D" (agent-session-id a)))))
+
+(defun agent-header-label (a)
+  "Header label for AGENT: shows 'space / pane-name' when both exist and differ."
+  (let ((sp (agent-space-name a))
+        (pn (agent-pane-name a)))
+    (cond
+      ((and (> (length pn) 0) (> (length sp) 0) (not (string= pn sp)))
+       (format nil "~A / ~A" sp pn))
+      ((> (length pn) 0) pn)
+      ((> (length sp) 0) sp)
+      (t (agent-title a)))))
+
 (defmethod print-object ((a side2-agent) stream)
   (print-unreadable-object (a stream :type t)
     (format stream "#~D ~A@~A :~A :~A"
             (agent-session-id a) (agent-harness a) (agent-host a)
-            (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a))
+            (agent-display-name a)
             (string-upcase (agent-state a)))))
 
 (defstruct transcript-turn
@@ -122,7 +143,23 @@
       (let ((sn (space-name-for store host sp-id)))
         (when (> (length sn) 0) (setf (agent-space-name a) sn))))
     (when (jget obj "tab_id") (setf (agent-tab-id a) (jget obj "tab_id")))
-    (when (jget obj "title")  (setf (agent-title a) (jget obj "title")))
+    (multiple-value-bind (pn has-pn) (gethash "pane_name" obj)
+      (multiple-value-bind (tt has-tt) (gethash "tab_title" obj)
+        (multiple-value-bind (ti has-ti) (gethash "title" obj)
+          (when has-tt
+            (setf (agent-tab-title a) (if (stringp tt) tt "")))
+          (cond
+            (has-pn
+             (setf (agent-pane-name a) (if (stringp pn) pn "")))
+            ((and has-tt (not has-pn))
+             (setf (agent-pane-name a) "")))
+          (when (or has-pn has-tt has-ti)
+            (setf (agent-title a)
+                  (cond
+                    ((> (length (agent-pane-name a)) 0) (agent-pane-name a))
+                    ((> (length (agent-tab-title a)) 0) (agent-tab-title a))
+                    ((and has-ti (stringp ti) (> (length ti) 0)) ti)
+                    (t "")))))))
     (when (jget obj "cols")   (setf (agent-cols a) (jget obj "cols")))
     (when (jget obj "rows")   (setf (agent-rows a) (jget obj "rows")))
     (when (jget obj "generation") (setf (agent-generation a) (jget obj "generation")))
@@ -355,6 +392,48 @@
                   (subseq all (- (length all) 160))
                   all))))))
 
+(defun apply-workspace-tabs! (store tabs-vec default-host)
+  "Sync tab_id, space_id, tab-title, pane-name, and effective title from workspace tabs[].panes[]."
+  (when (vectorp tabs-vec)
+    (loop for tab across tabs-vec
+          when (hash-table-p tab) do
+            (let* ((tab-host (or (jget tab "host") default-host))
+                   (tab-id (jget tab "tab_id"))
+                   (space-id (jget tab "space_id"))
+                   (panes (jget tab "panes")))
+              (multiple-value-bind (tt-raw has-tt) (gethash "title" tab)
+                (let ((tab-title (cond
+                                   ((and has-tt (stringp tt-raw)) tt-raw)
+                                   (has-tt "")
+                                   (t nil))))
+                  (when (vectorp panes)
+                    (loop for pane across panes
+                          when (hash-table-p pane) do
+                            (let* ((kind (jget pane "kind"))
+                                   (sid (jget pane "session_id"))
+                                   (phost (or (jget pane "host") tab-host)))
+                              (when (and (integerp sid)
+                                         (or (null kind) (string= kind "terminal")))
+                                (let ((a (find-agent store phost sid)))
+                                  (when a
+                                    (when tab-id (setf (agent-tab-id a) tab-id))
+                                    (when space-id
+                                      (setf (agent-space-id a) space-id)
+                                      (let ((sn (space-name-for store (agent-host a) space-id)))
+                                        (when (> (length sn) 0)
+                                          (setf (agent-space-name a) sn))))
+                                    (let* ((pn-raw (jget pane "pane_name"))
+                                           (pn (if (stringp pn-raw) pn-raw ""))
+                                           (h (jget pane "harness")))
+                                      (when (and (stringp h) (> (length h) 0))
+                                        (setf (agent-harness a) h))
+                                      (when tab-title
+                                        (setf (agent-tab-title a) tab-title))
+                                      (setf (agent-pane-name a) pn
+                                            (agent-title a) (if (> (length pn) 0)
+                                                                pn
+                                                                (agent-tab-title a))))))))))))))))
+
 (defun handle-side2-message (store msg)
   "Process one decoded JSON hash-table message from side2ctl ws-serve."
   (let ((mtype (jget msg "type" "")))
@@ -400,6 +479,7 @@
          (when (vectorp terms-vec)
            (loop for tm across terms-vec do
              (parse-agent-from-summary store tm host)))
+         (apply-workspace-tabs! store (jget msg "tabs") host)
          (when (vectorp qs-vec)
            (setf (store-questions store)
                  (loop for q across qs-vec collect (parse-question q host))))
@@ -423,7 +503,8 @@
          (dolist (a (store-agents store))
            (when (agent-space-id a)
              (let ((sn (space-name-for store (agent-host a) (agent-space-id a))))
-               (when (> (length sn) 0) (setf (agent-space-name a) sn)))))))
+               (when (> (length sn) 0) (setf (agent-space-name a) sn)))))
+         (apply-workspace-tabs! store (jget msg "tabs") host)))
 
       ((string= mtype "terminal.summary")
        (parse-agent-from-summary store msg (store-server-host store))
@@ -478,6 +559,24 @@
            ((string= req-name "question.answer")
             (setf (store-last-note store)
                   (format nil "answered prompt (~A)" (or (and (hash-table-p res) (jget res "status")) "ok"))))
+           ((string= req-name "terminal.rename")
+            (let* ((res-sid (and (hash-table-p res) (jget res "session_id")))
+                   (res-host (or (and (hash-table-p res) (jget res "host"))
+                                 (and ctx (agent-host ctx))
+                                 (store-server-host store)))
+                   (res-name (if (and (hash-table-p res) (stringp (jget res "name")))
+                                 (jget res "name")
+                                 ""))
+                   (a (or ctx (and (integerp res-sid) (find-agent store res-host res-sid)))))
+              (when a
+                (setf (agent-pane-name a) res-name
+                      (agent-title a) (if (> (length res-name) 0)
+                                          res-name
+                                          (agent-tab-title a))))
+              (setf (store-last-note store)
+                    (if (> (length res-name) 0)
+                        (format nil "renamed #~D -> ~A" (or res-sid (and a (agent-session-id a)) 0) res-name)
+                        (format nil "cleared name on #~D" (or res-sid (and a (agent-session-id a)) 0))))))
            ((string= req-name "transcript.find")
             (when (and ctx (hash-table-p res) (truthy-json (jget res "found")))
               (let ((path (jget res "path")))
@@ -606,6 +705,29 @@
       (setf fields (append fields (list "host" host))))
     (send-side2-req store "tab.create" fields)))
 
+(defun side2-rename-terminal (store agent new-name)
+  "Send terminal.rename for AGENT over side2.phone.v1 (empty string or :clear clears custom name)."
+  (when agent
+    (let* ((clean-name (cond
+                         ((or (null new-name) (eq new-name :clear)) "")
+                         ((stringp new-name) (string-trim '(#\Space #\Tab #\Return #\Newline) new-name))
+                         (t (string-trim '(#\Space #\Tab #\Return #\Newline) (princ-to-string new-name)))))
+           (host (agent-host agent))
+           (fields (list "session_id" (agent-session-id agent)
+                         "name" clean-name)))
+      (when (or (store-is-fleet store)
+                (and (stringp host) (> (length host) 0)))
+        (setf fields (append fields (list "host" (or host "")))))
+      (setf (agent-pane-name agent) clean-name
+            (agent-title agent) (if (> (length clean-name) 0)
+                                    clean-name
+                                    (agent-tab-title agent))
+            (store-last-note store)
+            (if (> (length clean-name) 0)
+                (format nil "renamed #~D -> ~A" (agent-session-id agent) clean-name)
+                (format nil "cleared name on #~D" (agent-session-id agent))))
+      (send-side2-req store "terminal.rename" fields agent))))
+
 ;;; ============================================================================
 ;;; Demo / Offline Seed Data (used when launched with --demo)
 ;;; ============================================================================
@@ -617,7 +739,7 @@
               (make-instance 'side2-host :id "chungus2"       :url "ws://100.64.0.14:8782/v1"  :status "online")))
   (let ((a1 (make-instance 'side2-agent
                            :host "steam-machine1" :session-id 101 :space-name "lilac-os"
-                           :title "claude" :harness "claude" :state "blocked" :attention t
+                           :title "claude" :tab-title "claude" :harness "claude" :state "blocked" :attention t
                            :cols 160 :rows 48
                            :tx-turns (list
                                       (make-transcript-turn :role "USER" :summary "Verify image/hardware dependencies and build next smoke.")
@@ -625,12 +747,12 @@
                                       (make-transcript-turn :role "ASST" :summary "All checks green. Ready for serial smoke or full hardware USB image?"))))
         (a2 (make-instance 'side2-agent
                            :host "steam-machine1" :session-id 102 :space-name "cadrlet"
-                           :title "agy" :harness "agy" :state "working" :cols 128 :rows 37
+                           :title "agy" :tab-title "agy" :harness "agy" :state "working" :cols 128 :rows 37
                            :tx-turns (list
                                       (make-transcript-turn :role "ASST" :summary "Running Phase 1 pure-CL side2.phone.v1 client on Alpine x86."))))
         (a3 (make-instance 'side2-agent
                            :host "chungus2" :session-id 201 :space-name "switchyard"
-                           :title "codex" :harness "codex" :state "idle" :cols 140 :rows 40)))
+                           :title "codex" :tab-title "codex" :harness "codex" :state "idle" :cols 140 :rows 40)))
     (setf (agent-screen-rows a1)
           (vector
            (list (jhash "t" "╭─ claude @ steam-machine1 :: ~/Repos/lilac/lilac-os (main)" "fg" 8))
