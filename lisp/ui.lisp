@@ -108,8 +108,16 @@
     (let ((st (app-store *app*)))
       (remove-if-not (lambda (a)
                        (or (agent-question st a)
-                           (agent-attention a)
                            (string= (agent-state a) "blocked")))
+                     (store-agents st)))))
+
+(defun attention-agents ()
+  (when *app*
+    (let ((st (app-store *app*)))
+      (remove-if-not (lambda (a)
+                       (or (agent-question st a)
+                           (string= (agent-state a) "blocked")
+                           (agent-attention a)))
                      (store-agents st)))))
 
 (defun inbox () (when *app* (store-questions (app-store *app*))))
@@ -271,7 +279,7 @@
 
 (defun jump-next-blocked (app)
   (sync-globals app)
-  (let ((bl (blocked-agents)))
+  (let ((bl (or (blocked-agents) (attention-agents))))
     (if (null bl)
         (setf (app-last-echo app) "; all agents clear"
               (app-dirty app) t)
@@ -369,7 +377,8 @@
              (sys-str (format nil "~A  ~A" bat-str (current-hhmm)))
              (sx (max 0 (- cols (length sys-str) 1))))
         (grid-put g 0 sx sys-str dim bar-bg)
-        (let ((bl (blocked-agents)))
+        (let ((bl (blocked-agents))
+              (att (attention-agents)))
           (multiple-value-bind (wstr wcol)
               (cond
                 ((and (app-prev-room app) (member (app-room app) '(:desk :docs)))
@@ -379,6 +388,11 @@
                    (values (format nil "▲ ~D BLOCKED: ~A@~A [Alt+A]"
                                    (length bl) (agent-harness a) (agent-host a))
                            amber)))
+                ((> (length att) 0)
+                 (let ((a (first att)))
+                   (values (format nil "◆ ~D BELL: ~A@~A [Alt+A]"
+                                   (length att) (agent-harness a) (agent-host a))
+                           cyan)))
                 (t (values "● CLEAR" green)))
             (let* ((avail (- sx x 3)))
               (when (> avail 8)
@@ -439,8 +453,10 @@
 
 (defun agent-status-style (store a th)
   (cond
-    ((or (agent-question store a) (agent-attention a) (string= (agent-state a) "blocked"))
+    ((or (agent-question store a) (string= (agent-state a) "blocked"))
      (values "▲" "ASK" (theme-color th :amber) +attr-bold+))
+    ((agent-attention a)
+     (values "◆" "BELL" (theme-color th :cyan) +attr-bold+))
     ((string= (agent-state a) "working")
      (values "●" "RUN" (theme-color th :green) 0))
     ((string= (agent-state a) "exited")

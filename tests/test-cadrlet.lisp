@@ -71,6 +71,8 @@
 (check "key-alt-semi" (equal (decode-key-bytes #(27 59)) '((:alt #\;))))
 (check "key-shift-right" (equal (decode-key-bytes #(27 91 49 59 50 67)) '((:shift :right))))
 (check "key-ctrl-s" (equal (decode-key-bytes #(19)) '((:ctrl #\s))))
+(check "key-enter-cr" (equal (decode-key-bytes #(13)) '(:enter)))
+(check "key-ctrl-j-lf" (equal (decode-key-bytes #(10)) '((:ctrl #\j))))
 
 ;; 5. Cell-grid diff emitter
 (let ((g (make-grid 40 10)))

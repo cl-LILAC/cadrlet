@@ -141,8 +141,6 @@
       (when (jget ag "detail") (setf (agent-detail a) (jget ag "detail"))))
     (unless (agent-alive a)
       (setf (agent-state a) "exited"))
-    (when (and (agent-attention a) (string= (agent-state a) "idle"))
-      (setf (agent-state a) "blocked"))
     (unless existing
       (setf (store-agents store) (append (store-agents store) (list a))))
     a))

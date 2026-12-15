@@ -357,7 +357,8 @@
               ;; Alt+<char>
               (push (list :alt (code-char (aref bytes (1+ i)))) out)
               (incf i 2))))
-          ((or (= b 13) (= b 10)) (push :enter out) (incf i))
+          ((= b 13) (push :enter out) (incf i))
+          ((= b 10) (push (list :ctrl #\j) out) (incf i))
           ((= b 9) (push :tab out) (incf i))
           ((or (= b 127) (= b 8)) (push :backspace out) (incf i))
           ((< b 32)
