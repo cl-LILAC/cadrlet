@@ -644,7 +644,12 @@
     (handle-key app '(:shift :up))
     (check "reenter-scrollback" (= (agent-sb-offset a) 5))
     (handle-key app #\a)
-    (check "typing-snaps-to-live" (= (agent-sb-offset a) 0))))
+    (check "typing-snaps-to-live" (= (agent-sb-offset a) 0))
+    ;; Shift+Left / Shift+Right pass through to side2d (e.g. Codex) instead of panning pan-x
+    (setf (app-pan-x app) 0)
+    (handle-key app '(:shift :right))
+    (handle-key app '(:shift :left))
+    (check "shift-lr-passthrough-no-pan" (= (app-pan-x app) 0))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

@@ -2015,8 +2015,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           "TWO SIZING POLICIES (toggle anytime with F8):"
           "  desktop-primary (default):"
           "    Preserves your desktop window's exact PTY dimensions (e.g. 160x48)."
-          "    Use Shift+Left/Right to pan horizontally and Shift+Up/Down to pan"
-          "    vertically without disrupting your desktop layout."
+          "    Shift+Up/Down pan vertically and scroll history; Shift+Left/Right"
+          "    pass straight through to the remote agent (e.g. Codex)."
           ""
           "  follow-active:"
           "    Resizes the remote PTY to match the Eee PC's exact grid (e.g. 128x35)"
@@ -3040,6 +3040,8 @@ on primary-screen sessions (agy, claude, codex, bash)."
         ((eq key :down)      (send-terminal-key st a "Down"))
         ((eq key :left)      (send-terminal-key st a "Left"))
         ((eq key :right)     (send-terminal-key st a "Right"))
+        ((equal key '(:shift :left))  (send-terminal-key st a "Left" "shift"))
+        ((equal key '(:shift :right)) (send-terminal-key st a "Right" "shift"))
         ((eq key :home)      (send-terminal-key st a "Home"))
         ((eq key :end)       (send-terminal-key st a "End"))
         ((eq key :pgup)      (send-terminal-key st a "PageUp"))
@@ -3192,10 +3194,6 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (cond
            ((eq key :esc) (setf (app-f12-open app) nil (app-dirty app) t))
            ((or (eql key #\/) (eql key #\p)) (open-fuzzy-picker app))))
-        ((equal key '(:shift :right))
-         (setf (app-pan-x app) (min 80 (+ (app-pan-x app) 12)) (app-dirty app) t))
-        ((equal key '(:shift :left))
-         (setf (app-pan-x app) (max 0 (- (app-pan-x app) 12)) (app-dirty app) t))
         ((or (eq key :pgup) (equal key '(:shift :pgup)))
          (terminal-scroll-view app page-step))
         ((or (eq key :pgdn) (equal key '(:shift :pgdn)))
