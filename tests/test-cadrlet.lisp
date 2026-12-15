@@ -154,7 +154,7 @@
     (setf (agent-state target) "blocked" (agent-attention target) t)
     (sort-agents! st)
     (check "stable-focus-after-resort"
-           (eq (current-agent app) target))))
+           (eq (current-agent app) target)))
   ;; Overlays: jump-mode, interactor-open, restart-cond, f12-open
   (setf (app-room app) :desk (app-jump-mode app) t (app-interactor-open app) t)
   (check "render-overlays-1" (progn (render-desk app) (render-bottom-bar app) t))
