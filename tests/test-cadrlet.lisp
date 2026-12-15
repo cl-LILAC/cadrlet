@@ -580,7 +580,18 @@
       (setf (app-room app) :desk)
       (check "desk-tree-hides-unread-when-empty" (not (eq (desk-node-kind (aref (build-desk-tree app) 0)) :unread))))
     ;; SS3 arrow decoding
-    (check "decode-ss3-arrows" (equal (decode-key-bytes #(27 79 66 27 79 65)) '(:down :up)))))
+    (check "decode-ss3-arrows" (equal (decode-key-bytes #(27 79 66 27 79 65)) '(:down :up)))
+    ;; Exited/dead tombstones hidden by default, toggled with [e]
+    (let ((dead (make-instance 'side2-agent :host "steam-machine1" :session-id 999 :space-id 1 :tab-id 11
+                               :space-name "lilac-os" :tab-title "dead-tab" :alive nil :state "exited")))
+      (push dead (store-agents st))
+      (setf (app-desk-show-exited app) nil)
+      (check "exited-hidden-by-default" (not (member dead (visible-desk-agents app))))
+      (handle-key app #\e)
+      (check "exited-shown-after-e" (and (app-desk-show-exited app)
+                                         (member dead (visible-desk-agents app))))
+      (handle-key app #\e)
+      (check "exited-hidden-again-after-e" (not (member dead (visible-desk-agents app)))))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

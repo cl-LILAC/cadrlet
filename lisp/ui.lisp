@@ -23,6 +23,7 @@
    (selected-idx     :initform 0     :accessor app-selected-idx)
    (selected-key     :initform nil   :accessor app-selected-key)
    (desk-view        :initform :tree :accessor app-desk-view)
+   (desk-show-exited :initform nil   :accessor app-desk-show-exited)
    (desk-collapsed   :initform (make-hash-table :test #'equal) :accessor app-desk-collapsed)
    (desk-cursor-key  :initform nil   :accessor app-desk-cursor-key)
    (desk-scroll      :initform 0     :accessor app-desk-scroll)
@@ -208,10 +209,10 @@
                      (store-agents st)))))
 
 (defun unread-agents ()
-  "Return agents that finished working and have unread output (done-unread)."
+  "Return live agents that finished working and have unread output (done-unread)."
   (when *app*
     (let ((st (app-store *app*)))
-      (remove-if-not (lambda (a) (agent-done-unread-p st a))
+      (remove-if-not (lambda (a) (and (agent-alive a) (agent-done-unread-p st a)))
                      (store-agents st)))))
 
 (defun inbox () (when *app* (store-questions (app-store *app*))))
@@ -898,10 +899,17 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                            (theme-color th :green) +attr-bold+))
       (t           (values (format nil "~D" (length agents)) (theme-color th :dim) 0)))))
 
+(defun visible-desk-agents (app)
+  "Return agents visible in Desk / Fuzzy Picker (hiding alive=NIL exited tombstones unless desk-show-exited)."
+  (let ((ags (store-agents (app-store app))))
+    (if (app-desk-show-exited app)
+        ags
+        (remove-if-not #'agent-alive ags))))
+
 (defun build-desk-tree (app)
-  "Build visible [Unread] + Host -> Space -> Tab -> Agent/Shell tree nodes respecting collapsed state."
+  "Build visible [Unread] + Host -> Space -> Tab -> Agent/Shell tree nodes respecting collapsed & show-exited state."
   (let* ((st (app-store app))
-         (ags (store-agents st))
+         (ags (visible-desk-agents app))
          (collapsed (app-desk-collapsed app))
          (unr-ags (remove-if-not (lambda (a) (agent-done-unread-p st a)) ags))
          (host-order nil)
@@ -1111,7 +1119,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (tag-bg (theme-color th :tag-bg))
          (tag-fg (theme-color th :tag-fg))
          (st (app-store app))
-         (ags (store-agents st))
+         (all-ags (store-agents st))
+         (ags (visible-desk-agents app))
+         (hidden-exited (- (length all-ags) (length ags)))
          (sel (current-agent app))
          (tree-mode (eq (app-desk-view app) :tree))
          (split (max 38 (min 54 (floor (* cols 43) 100))))
@@ -1132,7 +1142,13 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                 (app-desk-scroll app) scr)
           (when (> total 0)
             (setf focused-node (aref nodes cidx)))
-          (grid-put g 1 2 "FLEET TREE  [Tab flat]" dim bg +attr-bold+ (- split 16))
+          (grid-put g 1 2
+                    (if (app-desk-show-exited app)
+                        "FLEET TREE [e hide exit]"
+                        (if (> hidden-exited 0)
+                            (format nil "FLEET TREE [+~D exit:e]" hidden-exited)
+                            "FLEET TREE [Tab flat]"))
+                    dim bg +attr-bold+ (- split 12))
           (let ((cnt (if (> total 0)
                          (format nil "~D/~D" (1+ cidx) total)
                          "0/0")))
@@ -1916,6 +1932,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           "  PgUp/PgDn  Scroll page-by-page through the Fleet Tree"
           "  Space/h/l  Collapse / expand Host, Space, or Tab (h jumps up to parent)"
           "  c          Toggle collapse all tabs / expand full tree"
+          "  e          Toggle showing exited / dead sessions (hidden by default)"
           "  Tab        Switch between Tree View and Flat Urgency List"
           "  g <key>    Jump directly to any visible agent by its highlighted tag"
           "  1..9       Answer the selected agent's pending side2_ask_user option"
@@ -2146,7 +2163,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 
 (defun fuzzy-matches (app)
   (let* ((q (string-trim '(#\Space #\Tab) (app-fuzzy-query app)))
-         (ags (store-agents (app-store app))))
+         (ags (visible-desk-agents app)))
     (if (zerop (length q))
         ags
         (let ((scored nil))
@@ -3291,6 +3308,10 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                 (app-dirty app) t))
          ((and tree-mode (eql key #\c))
           (desk-toggle-all-collapse app))
+         ((eql key #\e)
+          (setf (app-desk-show-exited app) (not (app-desk-show-exited app))
+                (app-last-echo app) (format nil "(show-exited ~A)" (if (app-desk-show-exited app) "on" "off"))
+                (app-dirty app) t))
          ((or (eql key #\j) (eq key :down))
           (if tree-mode
               (desk-move-tree-cursor app 1)
