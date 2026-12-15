@@ -17,6 +17,8 @@ LISP_SRCS := \
 	lisp/switchyard.lisp \
 	lisp/generix.lisp \
 	lisp/ui.lisp \
+	lisp/juice.lisp \
+	lisp/greeter.lisp \
 	lisp/main.lisp
 
 .PHONY: all shim test build-image build-alpine-x86 clean
@@ -53,7 +55,7 @@ build-alpine-x86:
 		gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -o build/alpine-x86/libcadrlet_tty.so c/cadrlet_tty.c; \
 		CADRLET_SHIM=/src/build/alpine-x86/libcadrlet_tty.so sbcl --dynamic-space-size 96 \
 			--noinform --non-interactive --disable-debugger \
-			--eval "(dolist (f (list \"lisp/package.lisp\" \"lisp/ffi.lisp\" \"lisp/json.lisp\" \"lisp/grid.lisp\" \"lisp/ws.lisp\" \"lisp/hardware.lisp\" \"lisp/side2.lisp\" \"lisp/switchyard.lisp\" \"lisp/generix.lisp\" \"lisp/ui.lisp\" \"lisp/main.lisp\")) (load f))" \
+			--eval "(dolist (f (list \"lisp/package.lisp\" \"lisp/ffi.lisp\" \"lisp/json.lisp\" \"lisp/grid.lisp\" \"lisp/ws.lisp\" \"lisp/hardware.lisp\" \"lisp/side2.lisp\" \"lisp/switchyard.lisp\" \"lisp/generix.lisp\" \"lisp/ui.lisp\" \"lisp/juice.lisp\" \"lisp/greeter.lisp\" \"lisp/main.lisp\")) (load f))" \
 			--eval "(setf cadrlet::*tty-shim-loaded* nil)" \
 			--eval "(sb-ext:save-lisp-and-die \"build/alpine-x86/cadrlet\" :toplevel (function cadrlet::toplevel-entry) :executable t :compression t :save-runtime-options t)"; \
 		ls -lh build/alpine-x86/cadrlet build/alpine-x86/libcadrlet_tty.so'

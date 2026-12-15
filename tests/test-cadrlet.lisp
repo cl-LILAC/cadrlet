@@ -8,6 +8,8 @@
              "lisp/switchyard.lisp"
              "lisp/generix.lisp"
              "lisp/ui.lisp"
+             "lisp/juice.lisp"
+             "lisp/greeter.lisp"
              "lisp/main.lisp"))
   (load f))
 
@@ -285,7 +287,33 @@
         (app-restart-cond app) (make-condition 'side2-disconnected :host "test" :reason "boom"))
   (check "render-restart-strip" (progn (render-bottom-bar app) t))
   (setf (app-restart-cond app) nil (app-room app) :terminal (app-f12-open app) t)
-  (check "render-f12-overlay" (progn (render-terminal app) t)))
+  (check "render-f12-overlay" (progn (render-terminal app) t))
+  ;; Juice, Alt+1..0 QoL, screensaver & greetd PAM greeter tests
+  (check "rgb-lerp-mid" (= (rgb-lerp #x000000 #xffffff 0.5) #x808080))
+  (check "lerp-theme-alist" (integerp (theme-color (lerp-theme-alist :amber :paper 0.5) :bg)))
+  (check "sparkline-basic" (string= (sparkline-string '(0 50 100) 10) "▁▅█"))
+  (check "push-ring-cap" (equal (push-ring '(1 2 3) 4 3) '(2 3 4)))
+  (setf (app-room app) :desk (app-f12-open app) nil)
+  (handle-key app '(:alt #\4))
+  (check "alt-4-listener" (eq (app-room app) :listener))
+  (handle-key app '(:alt #\0))
+  (check "alt-0-yard" (eq (app-room app) :yard))
+  (handle-key app '(:alt #\1))
+  (check "alt-1-desk" (eq (app-room app) :desk))
+  ;; Screensaver render + wake
+  (screensaver t)
+  (check "screensaver-on" (app-screensaver-on app))
+  (check "render-screensaver" (progn (render-screensaver app) t))
+  (handle-key app #\Space)
+  (check "screensaver-wake" (not (app-screensaver-on app)))
+  ;; greetd IPC wire framing & greeter render
+  (let* ((frame (greetd-encode-frame "{\"type\":\"create_session\",\"username\":\"swatson\"}"))
+         (dlen (greetd-decode-length frame)))
+    (check "greetd-wire-len" (= dlen (- (length frame) 4))))
+  (let ((gr (make-instance 'greeter-state :username "swatson" :password "secret" :demo t)))
+    (check "render-greeter-pass" (progn (render-greeter (app-grid app) gr) t))
+    (setf (gr-focus gr) :username (gr-theme gr) :paper)
+    (check "render-greeter-user-paper" (progn (render-greeter (app-grid app) gr) t))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

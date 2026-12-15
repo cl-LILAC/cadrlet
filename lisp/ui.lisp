@@ -73,6 +73,20 @@
    (sy-wl-idx        :initform 0     :accessor app-sy-wl-idx)
    (sy-running-only  :initform t     :accessor app-sy-running-only)
    (sy-filter-host   :initform nil   :accessor app-sy-filter-host)
+   (sy-cpu-hist      :initform (make-hash-table :test #'equal) :accessor app-sy-cpu-hist)
+   ;; Cyberdeck Juice: animation tick, sparkline rings, bell, screensaver
+   (anim-tick        :initform 0     :accessor app-anim-tick)
+   (last-anim-ms     :initform 0     :accessor app-last-anim-ms)
+   (last-input-ms    :initform 0     :accessor app-last-input-ms)
+   (idle-secs        :initarg :idle-secs    :initform 300 :accessor app-idle-secs)
+   (no-intro         :initarg :no-intro     :initform nil :accessor app-no-intro)
+   (bell-enabled     :initarg :bell-enabled :initform nil :accessor app-bell-enabled)
+   (prev-blocked     :initform 0     :accessor app-prev-blocked)
+   (screensaver-on   :initform nil   :accessor app-screensaver-on)
+   (tty-active       :initform nil   :accessor app-tty-active)
+   (hw-watts-hist    :initform nil   :accessor app-hw-watts-hist)
+   (hw-load-hist     :initform nil   :accessor app-hw-load-hist)
+   (hw-wifi-hist     :initform nil   :accessor app-hw-wifi-hist)
    (dirty            :initform t     :accessor app-dirty)))
 
 (defun sync-globals (app)
@@ -122,8 +136,22 @@
 ;;; Interactive Lisp API (for F4 Listener & bottom Interactor)
 ;;; ============================================================================
 
-(declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook)
-         (ftype (function (t t &key (:remember-return t)) t) switch-room))
+(declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook render-screensaver)
+         (ftype (function (t t &key (:remember-return t)) t) switch-room)
+         (ftype (function (t) string) braille-spinner-char)
+         (ftype (function (t t) t) whisper-pulse-color play-room-sweep)
+         (ftype (function (t &optional t) string) sparkline-string)
+         (ftype (function (t t &optional t) list) push-ring)
+         (ftype (function (t t t) list) lerp-theme-alist)
+         (ftype (function (t t &key (:subtitle t) (:checks t)) t) play-crt-boot-intro))
+
+(defun screensaver (&optional (on t))
+  "Activate (or dismiss) the ambient phosphor Fleet Constellation screensaver."
+  (when *app*
+    (setf (app-screensaver-on *app*) (not (null on))
+          (cell-grid-force-full (app-grid *app*)) t
+          (app-dirty *app*) t))
+  on)
 
 (defun blocked-agents ()
   (when *app*
@@ -423,15 +451,36 @@
               (app-dirty app) t)
         :error))))
 
+(defun record-hw-sample! (app)
+  (let ((hw (app-hw app)))
+    (when (hw-snapshot-bat-watts hw)
+      (setf (app-hw-watts-hist app) (push-ring (app-hw-watts-hist app) (hw-snapshot-bat-watts hw) 24)))
+    (let ((ld (ignore-errors (read-from-string (hw-snapshot-load-1m hw)))))
+      (when (numberp ld)
+        (setf (app-hw-load-hist app) (push-ring (app-hw-load-hist app) (float ld) 24))))
+    (when (hw-snapshot-wifi-dbm hw)
+      (setf (app-hw-wifi-hist app) (push-ring (app-hw-wifi-hist app) (hw-snapshot-wifi-dbm hw) 24)))))
+
+(defun record-sy-samples! (app)
+  (let ((ht (app-sy-cpu-hist app)))
+    (dolist (h (sy-store-hosts (app-sy app)))
+      (when (numberp (sy-host-cpu-pct h))
+        (setf (gethash (sy-host-id h) ht)
+              (push-ring (gethash (sy-host-id h) ht) (sy-host-cpu-pct h) 24))))))
+
 (defun switch-room (app target &key remember-return)
-  (when (and remember-return (not (eq (app-room app) target)))
-    (setf (app-prev-room app) (app-room app)))
-  (when (eq target (app-prev-room app))
-    (setf (app-prev-room app) nil))
-  (setf (app-room app) target
-        (app-jump-mode app) nil
-        (app-f12-open app) nil
-        (app-dirty app) t)
+  (let ((changed (not (eq (app-room app) target))))
+    (when (and remember-return changed)
+      (setf (app-prev-room app) (app-room app)))
+    (when (eq target (app-prev-room app))
+      (setf (app-prev-room app) nil))
+    (setf (app-room app) target
+          (app-jump-mode app) nil
+          (app-f12-open app) nil
+          (app-screensaver-on app) nil
+          (app-dirty app) t)
+    (when (and changed (app-tty-active app))
+      (play-room-sweep (app-grid app) (app-theme app))))
   (let* ((st (app-store app))
          (a (current-agent app))
          (g (app-grid app)))
@@ -455,11 +504,13 @@
              (setf (app-note-status app)
                    (if err (format nil "Switchyard: ~A" err) "Switchyard notes synced"))))))
       (:field
-       (setf (app-hw app) (read-hw-snapshot)))
+       (setf (app-hw app) (read-hw-snapshot))
+       (record-hw-sample! app))
       (:yard
        (let ((sy (app-sy app)))
          (when (and (sy-configured-p sy) (null (sy-store-last-sync sy)))
-           (sy-refresh-store sy)))))))
+           (when (sy-refresh-store sy)
+             (record-sy-samples! app))))))))
 
 (defun jump-next-blocked (app)
   (sync-globals app)
@@ -536,7 +587,6 @@
          (fg-s (theme-color th :fg-strong))
          (dim (theme-color th :dim))
          (cyan (theme-color th :cyan))
-         (amber (theme-color th :amber))
          (green (theme-color th :green))
          (hw (app-hw app)))
     (grid-fill g 0 0 cols bar-bg fg)
@@ -572,7 +622,7 @@
                  (let ((a (first bl)))
                    (values (format nil "▲ ~D BLOCKED: ~A@~A [Alt+A]"
                                    (length bl) (agent-harness a) (agent-host a))
-                           amber)))
+                           (whisper-pulse-color th (app-anim-tick app)))))
                 ((> (length att) 0)
                  (let ((a (first att)))
                    (values (format nil "◆ ~D BELL: ~A@~A [Alt+A]"
@@ -643,7 +693,8 @@
     ((agent-attention a)
      (values "◆" "BELL" (theme-color th :cyan) +attr-bold+))
     ((string= (agent-state a) "working")
-     (values "●" "RUN" (theme-color th :green) 0))
+     (values (braille-spinner-char (if *app* (app-anim-tick *app*) 0))
+             "RUN" (theme-color th :green) +attr-bold+))
     ((string= (agent-state a) "exited")
      (values "✓" "EXIT" (theme-color th :dim) 0))
     (t
@@ -1228,6 +1279,9 @@
                                   (format nil "~DC" (hw-snapshot-cpu-temp-c hw))
                                   "n/a"))
                 fg bg 0 (- split 3))
+      (incf y)
+      (when (app-hw-load-hist app)
+        (grid-put g y 13 (sparkline-string (app-hw-load-hist app) 24) cyan bg 0 (- split 14)))
       (incf y 2)
       (let ((bp (hw-snapshot-bat-pct hw)))
         (grid-put g y 2 (format nil "Battery:   ~A (~A~A)"
@@ -1238,7 +1292,9 @@
                                     ""))
                   green bg 0 (- split 3))
         (incf y)
-        (when bp (grid-put g y 2 (ascii-bar bp 28) cyan bg))
+        (when bp (grid-put g y 2 (ascii-bar bp 20) cyan bg))
+        (when (app-hw-watts-hist app)
+          (grid-put g y 24 (sparkline-string (app-hw-watts-hist app) 18) amber bg 0 (- split 25)))
         (incf y 2))
       (let ((bl (hw-snapshot-backlight-pct hw)))
         (grid-put g y 2 (format nil "Backlight: ~A   [-]/[+] adjust"
@@ -1254,11 +1310,8 @@
         (incf y)
         (grid-put g y 2 (ascii-bar mp 28) cyan bg)
         (incf y 2))
-      (grid-put g y 2 (format nil "zram Swap: ~D / ~D MiB"
-                              (hw-snapshot-swap-used-mb hw) (hw-snapshot-swap-total-mb hw))
-                dim bg 0 (- split 3))
-      (incf y 2)
-      (grid-put g y 2 (format nil "SBCL Heap: ~,1F MiB live"
+      (grid-put g y 2 (format nil "zram Swap: ~D / ~D MiB · Heap: ~,1FM"
+                              (hw-snapshot-swap-used-mb hw) (hw-snapshot-swap-total-mb hw)
                               (/ (sb-kernel:dynamic-usage) 1048576.0))
                 dim bg 0 (- split 3))
       (incf y 2)
@@ -1267,7 +1320,18 @@
                               (if (hw-snapshot-wifi-dbm hw)
                                   (format nil "~D dBm" (hw-snapshot-wifi-dbm hw))
                                   (if (hw-snapshot-wifi-up hw) "UP" "n/a")))
-                green bg 0 (- split 3)))
+                green bg 0 (- split 3))
+      (incf y)
+      (when (app-hw-wifi-hist app)
+        (grid-put g y 13 (sparkline-string (app-hw-wifi-hist app) 24) green bg 0 (- split 14)))
+      (incf y 2)
+      (when (< y (1- rows))
+        (grid-put g y 2 (format nil "Alert Bell [b]: ~A  ·  Saver [S]: ~As"
+                                (if (app-bell-enabled app) "ON" "OFF")
+                                (if (and (app-idle-secs app) (> (app-idle-secs app) 0))
+                                    (format nil "~D" (app-idle-secs app))
+                                    "off"))
+                  dim bg 0 (- split 3))))
 
     ;; Right pane: USB-Serial Console
     (let* ((rx (+ split 2))
@@ -1346,6 +1410,8 @@
           "  :          Open 1-line bottom Interactor (commands or Lisp forms)"
           "  g          Light up 1-letter jump labels on visible agents"
           "  ?          Jump straight to the F7 Docs chapter for the current room"
+          "  Alt+1..7/0 Universal room shortcuts (for 60% / desktop keyboards without F-keys)"
+          "  S          Preview the ambient phosphor Fleet Constellation screensaver"
           "  PgUp/PgDn  Scroll smoothly in EVERY room (F1/F3/F4/F5/F6/F7/F10 + F2 wheel)"
           "  q          Quit cadrlet cleanly (restores terminal)"))
    (cons "3. F1 Desk & Attention Inbox"
@@ -1801,32 +1867,42 @@
                       (grid-put g y (+ rx 2) (sy-wl-name w) (if is-sel (if focus-w cyan fg-s) fg) rbg
                                 (if is-sel +attr-bold+ 0) (max 10 (- rw (length right-meta) 4)))
                       (grid-put g y (max (+ rx 14) (- (+ rx rw) (length right-meta))) right-meta col rbg)))
-            ;; Selected workload purpose footer
-            (let ((sel-w (nth widx wls))
-                  (fy (- rows 3)))
+            ;; Selected workload purpose + selected host CPU sparkline footer
+            (let* ((sel-w (nth widx wls))
+                   (sel-h (when (and hosts (< (app-sy-host-idx app) (length hosts)))
+                            (nth (app-sy-host-idx app) hosts)))
+                   (spark (when sel-h
+                            (let ((hist (gethash (sy-host-id sel-h) (app-sy-cpu-hist app))))
+                              (when hist (format nil " CPU ~A" (sparkline-string hist 12))))))
+                   (fy (- rows 3)))
               (grid-hline g (1- fy) (1+ split) (- cols split 1) rule bg)
               (grid-put g fy rx
                         (format nil "~A (~A): ~A" (sy-wl-id sel-w) (sy-wl-backend sel-w) (sy-wl-purpose sel-w))
-                        dim bg 0 rw)))))))
+                        dim bg 0 (max 10 (- rw (if spark (length spark) 0) 1)))
+              (when spark
+                (grid-put g fy (max rx (- (+ rx rw) (length spark))) spark cyan bg))))))))
 
 (defun render-app (app)
   (sync-globals app)
   (let* ((g (app-grid app))
          (th (app-theme app)))
-    (grid-clear g (theme-color th :fg) (theme-color th :bg))
-    (render-top-bar app)
-    (case (app-room app)
-      (:desk       (render-desk app))
-      (:terminal   (render-terminal app))
-      (:transcript (render-transcript app))
-      (:listener   (render-listener app))
-      (:notebook   (render-notebook app))
-      (:field      (render-field app))
-      (:docs       (render-docs app))
-      (:yard       (render-yard app)))
-    (render-bottom-bar app)
-    (when (app-fuzzy-open app)
-      (render-fuzzy-overlay app))
+    (if (app-screensaver-on app)
+        (render-screensaver app)
+        (progn
+          (grid-clear g (theme-color th :fg) (theme-color th :bg))
+          (render-top-bar app)
+          (case (app-room app)
+            (:desk       (render-desk app))
+            (:terminal   (render-terminal app))
+            (:transcript (render-transcript app))
+            (:listener   (render-listener app))
+            (:notebook   (render-notebook app))
+            (:field      (render-field app))
+            (:docs       (render-docs app))
+            (:yard       (render-yard app)))
+          (render-bottom-bar app)
+          (when (app-fuzzy-open app)
+            (render-fuzzy-overlay app))))
     (let ((ansi (grid-diff-ansi g)))
       (when (> (length ansi) 0)
         (fd-write-string 1 ansi)))
@@ -1838,7 +1914,14 @@
 
 (defun cycle-theme (app)
   (let* ((order '(:amber :paper :slate))
-         (next (nth (mod (1+ (or (position (app-theme app) order) 0)) (length order)) order)))
+         (from (app-theme app))
+         (next (nth (mod (1+ (or (position from order) 0)) (length order)) order)))
+    (when (and (app-tty-active app) (symbolp from))
+      (dolist (alpha '(0.33 0.66))
+        (setf (app-theme app) (lerp-theme-alist from next alpha)
+              (cell-grid-force-full (app-grid app)) t)
+        (render-app app)
+        (poll-fds '() 28)))
     (set-theme next)
     (setf (app-last-echo app) (format nil "(set-theme ~S)" next))))
 
@@ -1849,6 +1932,7 @@
       ((zerop (length s)) nil)
       ((char= (char s 0) #\() (eval-lisp-string app s))
       ((member lc '("q" "quit" "exit") :test #'string=) (setf (app-running app) nil))
+      ((member lc '("saver" "screensaver") :test #'string=) (screensaver t))
       ((string= lc "theme amber") (set-theme :amber) (setf (app-last-echo app) "(set-theme :amber)"))
       ((string= lc "theme paper") (set-theme :paper) (setf (app-last-echo app) "(set-theme :paper)"))
       ((string= lc "theme slate") (set-theme :slate) (setf (app-last-echo app) "(set-theme :slate)"))
@@ -1926,18 +2010,34 @@
          (send-terminal-key st a (string (second key)) "alt"))))))
 
 (defun handle-key (app key)
-  ;; 1. Global hardware function keys & Interrupt-and-Return (work everywhere!)
+  (when (app-tty-active app)
+    (setf (app-last-input-ms app) (monotonic-ms)))
+
+  ;; 0. Wake from ambient screensaver on any keystroke (Alt+A / F9 still act immediately!)
+  (when (app-screensaver-on app)
+    (setf (app-screensaver-on app) nil
+          (cell-grid-force-full (app-grid app)) t
+          (app-dirty app) t)
+    (cond
+      ((eq key :f9) (cycle-theme app))
+      ((and (consp key) (eq (first key) :alt) (member (second key) '(#\a #\A)))
+       (jump-next-blocked app)))
+    (return-from handle-key))
+
+  ;; 1. Global hardware function keys, Alt+1..7/Alt+0 aliases & Interrupt-and-Return (work everywhere!)
   (cond
-    ((eq key :f1) (switch-room app :desk) (return-from handle-key))
-    ((eq key :f2) (switch-room app :terminal) (return-from handle-key))
-    ((eq key :f3) (switch-room app :transcript) (return-from handle-key))
-    ((eq key :f4) (switch-room app :listener) (return-from handle-key))
-    ((eq key :f5) (switch-room app :notebook) (return-from handle-key))
-    ((eq key :f6) (switch-room app :field) (return-from handle-key))
-    ((eq key :f7) (switch-room app :docs :remember-return (not (eq (app-room app) :docs))) (return-from handle-key))
+    ((or (eq key :f1) (equal key '(:alt #\1))) (switch-room app :desk) (return-from handle-key))
+    ((or (eq key :f2) (equal key '(:alt #\2))) (switch-room app :terminal) (return-from handle-key))
+    ((or (eq key :f3) (equal key '(:alt #\3))) (switch-room app :transcript) (return-from handle-key))
+    ((or (eq key :f4) (equal key '(:alt #\4))) (switch-room app :listener) (return-from handle-key))
+    ((or (eq key :f5) (equal key '(:alt #\5))) (switch-room app :notebook) (return-from handle-key))
+    ((or (eq key :f6) (equal key '(:alt #\6))) (switch-room app :field) (return-from handle-key))
+    ((or (eq key :f7) (equal key '(:alt #\7)))
+     (switch-room app :docs :remember-return (not (eq (app-room app) :docs)))
+     (return-from handle-key))
     ((eq key :f8) (toggle-sizing app) (return-from handle-key))
     ((eq key :f9) (cycle-theme app) (return-from handle-key))
-    ((eq key :f10) (switch-room app :yard) (return-from handle-key))
+    ((or (eq key :f10) (equal key '(:alt #\0))) (switch-room app :yard) (return-from handle-key))
     ((eq key :f12)
      (if (eq (app-room app) :terminal)
          (setf (app-f12-open app) (not (app-f12-open app)) (app-dirty app) t)
@@ -2227,6 +2327,7 @@
   (cond
     ((eql key #\/) (open-fuzzy-picker app))
     ((eql key #\y) (switch-room app :yard))
+    ((eql key #\S) (screensaver t))
     ((eql key #\:) (setf (app-interactor-open app) t (app-dirty app) t))
     ((eql key #\?) (open-context-docs app))
     ((eql key #\g) (setf (app-jump-mode app) t (app-dirty app) t))
@@ -2318,7 +2419,8 @@
         (setf (app-sy-filter-host app) (not (app-sy-filter-host app))
               (app-sy-wl-idx app) 0 (app-dirty app) t))
        ((eql key #\r)
-        (sy-refresh-store (app-sy app))
+        (when (sy-refresh-store (app-sy app))
+          (record-sy-samples! app))
         (setf (app-dirty app) t))
        ((or (eql key #\j) (eq key :down))
         (if (eq (app-sy-pane app) :hosts)
@@ -2353,6 +2455,10 @@
           (incf (app-serial-scroll app) page) (setf (app-dirty app) t))
          ((eq key :pgdn)
           (setf (app-serial-scroll app) (max 0 (- (app-serial-scroll app) page)) (app-dirty app) t))
+         ((eql key #\b)
+          (setf (app-bell-enabled app) (not (app-bell-enabled app))
+                (app-last-echo app) (format nil "(bell ~A)" (if (app-bell-enabled app) "on" "off"))
+                (app-dirty app) t))
          ((or (eql key #\-) (eql key #\[))
           (let ((cur (or (hw-snapshot-backlight-pct (app-hw app)) 50)))
             (brightness (- cur 10))))
@@ -2390,9 +2496,31 @@
            ;; Enter alternate screen buffer
            (fd-write-string 1 (format nil "~C[?1049h~C[2J" #\Escape #\Escape))
            (load-notebook app)
-           (setf (app-hw app) (read-hw-snapshot)
-                 (app-last-hw-ms app) (monotonic-ms)
-                 (app-last-ping-ms app) (monotonic-ms))
+           (let ((now (monotonic-ms)))
+             (setf (app-tty-active app) t
+                   (app-hw app) (read-hw-snapshot)
+                   (app-last-hw-ms app) now
+                   (app-last-anim-ms app) now
+                   (app-last-input-ms app) now
+                   (app-last-ping-ms app) now))
+           (record-hw-sample! app)
+           (unless (app-no-intro app)
+             (let ((hw (app-hw app))
+                   (ws (store-ws (app-store app))))
+               (play-crt-boot-intro
+                (app-grid app) (app-theme app)
+                :subtitle "COMMON LISP CYBERDECK"
+                :checks (list (cons "RUNTIME"    (format nil "~A ~A (~A)"
+                                                         (lisp-implementation-type)
+                                                         (lisp-implementation-version)
+                                                         (machine-type)))
+                              (cons "POWER"      (if (hw-snapshot-bat-pct hw)
+                                                     (format nil "BAT0 ~D% (~A)" (hw-snapshot-bat-pct hw) (hw-snapshot-bat-status hw))
+                                                     (format nil "MEM ~D / ~D MiB" (hw-snapshot-mem-used-mb hw) (hw-snapshot-mem-total-mb hw))))
+                              (cons "SIDE2"      (if ws (format nil "~A:~D" (ws-client-host ws) (ws-client-port ws)) "offline demo"))
+                              (cons "SWITCHYARD" (if (sy-configured-p (app-sy app)) "configured (CA pinned)" "not configured"))
+                              (cons "GENERIX"    (if (gx-configured-p (app-gx app)) (gx-client-label (app-gx app)) "not configured")))))
+             (setf (cell-grid-force-full (app-grid app)) t))
            (when (store-ws (app-store app))
              (attempt-connect app))
            (loop while (app-running app) do
@@ -2401,7 +2529,7 @@
              (let* ((ws (store-ws (app-store app)))
                     (ws-fd (if (and ws (ws-client-connected ws)) (ws-client-fd ws) -1))
                     (ser-fd (app-serial-fd app))
-                    (revs (poll-fds (list 0 sig-fd ws-fd ser-fd) 250)))
+                    (revs (poll-fds (list 0 sig-fd ws-fd ser-fd) 220)))
                ;; 0: stdin
                (when (logtest (aref revs 0) +poll-in+)
                  (multiple-value-bind (bytes st) (fd-read-octets 0 256)
@@ -2440,12 +2568,36 @@
                        (setf (app-serial-lines app)
                              (last (append (app-serial-lines app) (list s)) 120)
                              (app-dirty app) t)))))
-               ;; Periodic hardware + clock refresh (every 5s) & WS ping (every 25s)
+               ;; Periodic animation tick (~4.5 Hz), blocked bell, idle screensaver, HW refresh & WS ping
                (let ((now (monotonic-ms)))
+                 ;; Optional alert bell when blocked count increases
+                 (let ((bl-n (length (blocked-agents))))
+                   (when (and (app-bell-enabled app) (> bl-n (app-prev-blocked app)))
+                     (fd-write-string 1 (string #\Bel)))
+                   (setf (app-prev-blocked app) bl-n))
+                 ;; Living telemetry spinner / pulse / screensaver clock tick
+                 (when (> (- now (app-last-anim-ms app)) 220)
+                   (incf (app-anim-tick app))
+                   (setf (app-last-anim-ms app) now)
+                   (when (or (app-screensaver-on app)
+                             (> (app-prev-blocked app) 0)
+                             (and (eq (app-room app) :desk)
+                                  (some (lambda (a) (string= (agent-state a) "working"))
+                                        (store-agents (app-store app)))))
+                     (setf (app-dirty app) t)))
+                 ;; Auto idle screensaver
+                 (when (and (not (app-screensaver-on app))
+                            (integerp (app-idle-secs app))
+                            (> (app-idle-secs app) 0)
+                            (> (- now (app-last-input-ms app)) (* 1000 (app-idle-secs app))))
+                   (setf (app-screensaver-on app) t
+                         (cell-grid-force-full (app-grid app)) t
+                         (app-dirty app) t))
                  (when (> (- now (app-last-hw-ms app)) 5000)
                    (setf (app-hw app) (read-hw-snapshot)
                          (app-last-hw-ms app) now
-                         (app-dirty app) t))
+                         (app-dirty app) t)
+                   (record-hw-sample! app))
                  (when (and (>= ws-fd 0) (> (- now (app-last-ping-ms app)) 25000))
                    (ws-send-ping ws)
                    (setf (app-last-ping-ms app) now))))))

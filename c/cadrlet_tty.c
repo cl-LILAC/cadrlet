@@ -12,6 +12,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/un.h>
 #include <termios.h>
 #include <time.h>
 #include <unistd.h>
@@ -216,6 +217,30 @@ int cadrlet_tcp_connect(const char *host, int port, int timeout_ms) {
         sock = -1;
     }
     freeaddrinfo(res);
+    return sock;
+}
+
+int cadrlet_unix_connect(const char *path) {
+    struct sockaddr_un addr;
+    int sock;
+    size_t plen;
+
+    if (!path) return -1;
+    plen = strlen(path);
+    if (plen == 0 || plen >= sizeof(addr.sun_path)) return -1;
+
+    sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0) return -1;
+    (void)fcntl(sock, F_SETFD, FD_CLOEXEC);
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    memcpy(addr.sun_path, path, plen + 1);
+
+    if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        close(sock);
+        return -1;
+    }
     return sock;
 }
 

@@ -98,6 +98,10 @@
   (port sb-alien:int)
   (timeout-ms sb-alien:int))
 
+(sb-alien:define-alien-routine ("cadrlet_unix_connect" %cadrlet-unix-connect)
+    sb-alien:int
+  (path sb-alien:c-string))
+
 (sb-alien:define-alien-routine ("cadrlet_open_serial" %cadrlet-open-serial)
     sb-alien:int
   (path sb-alien:c-string)
@@ -162,6 +166,21 @@
         (if (> n 0)
             (loop for i below n collect (aref buf i))
             nil)))))
+
+(defun fd-read-exact (fd n)
+  "Read exactly N bytes from blocking FD. Returns octet vector or NIL on EOF/error."
+  (let ((out (make-array n :element-type '(unsigned-byte 8)))
+        (off 0))
+    (loop while (< off n) do
+      (multiple-value-bind (chunk st) (fd-read-octets fd (- n off))
+        (cond
+          ((eq st :ok)
+           (replace out chunk :start1 off)
+           (incf off (length chunk)))
+          ((eq st :again)
+           (poll-fds (list fd) 50))
+          (t (return-from fd-read-exact nil)))))
+    out))
 
 (defun monotonic-ms ()
   (%cadrlet-monotonic-ms))

@@ -42,6 +42,12 @@
    #:gx-merge
    #:gx-notify
    #:gx-tools
+   ;; Juice & Greeter API
+   #:screensaver
+   #:rgb-lerp
+   #:sparkline-string
+   #:greetd-encode-frame
+   #:greetd-decode-length
    ;; Conditions & Restarts
    #:side2-error
    #:side2-disconnected

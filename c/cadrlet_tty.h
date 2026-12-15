@@ -39,6 +39,9 @@ int cadrlet_close_fd(int fd);
 /* TCP client connect with timeout (portable across 32-bit musl & 64-bit glibc) */
 int cadrlet_tcp_connect(const char *host, int port, int timeout_ms);
 
+/* AF_UNIX stream socket connect (for greetd IPC, etc.) */
+int cadrlet_unix_connect(const char *path);
+
 /* Serial port (/dev/ttyUSB0 etc.) */
 int cadrlet_open_serial(const char *path, int baud);
 

@@ -30,11 +30,16 @@
   (format t "  --sy-url URL       Switchyard HTTPS URL (e.g. https://cachyos-chungus2.tail1bffd0.ts.net:8712)~%")
   (format t "  --sy-token PATH    Switchyard bearer token file~%")
   (format t "  --sy-ca PATH       Switchyard local CA cert PEM file~%")
+  (format t "  --greeter          Run PAM-backed greetd login screen ($GREETD_SOCK)~%")
+  (format t "  --greeter-user U   Default username for --greeter (default: swatson)~%")
+  (format t "  --greeter-cmd CMD  Session command for --greeter (default: /usr/local/bin/cadrlet-session)~%")
+  (format t "  --idle-secs N      Screensaver idle timeout in seconds (default: 300, 0=off)~%")
+  (format t "  --no-intro         Skip CRT phosphor warm-up boot animation~%")
   (format t "  --demo             Launch with built-in offline demo data~%")
   (format t "  --version          Print version and exit~%")
   (format t "  --help             Show this help~%~%")
-  (format t "Keys: F1 Desk  F2 Term  F3 Log  F4 Lisp  F5 Note  F6 HW  F7 Docs  F10 Yard~%")
-  (format t "      F8 Sizing  F9 Theme  F12 Escape  Alt+A Blocked  Alt+; Return  PgUp/PgDn Scroll~%"))
+  (format t "Keys: F1-F7/F10 or Alt+1..7/Alt+0 rooms   F8 Sizing   F9 Theme   F12 Escape~%")
+  (format t "      Alt+A Blocked   Alt+; Return   Alt+P Fuzzy   PgUp/PgDn Scroll   S Saver~%"))
 
 (defun parse-theme-arg (s)
   (cond
@@ -53,6 +58,12 @@
          (sy-ca nil)
          (gx-cmd nil)
          (gx-label nil)
+         (greeter nil)
+         (greeter-user "swatson")
+         (greeter-cmd '("/usr/local/bin/cadrlet-session"))
+         (idle-secs nil)
+         (no-intro nil)
+         (bell nil)
          (theme nil)
          (demo nil))
     ;; Parse CLI args
@@ -82,7 +93,15 @@
           ((string= arg "--sy-token")
            (setf rest (cdr rest) sy-token-file (first rest)))
           ((string= arg "--sy-ca")
-           (setf rest (cdr rest) sy-ca (first rest))))))
+           (setf rest (cdr rest) sy-ca (first rest)))
+          ((string= arg "--greeter") (setf greeter t))
+          ((string= arg "--greeter-user")
+           (setf rest (cdr rest) greeter-user (or (first rest) "swatson")))
+          ((string= arg "--greeter-cmd")
+           (setf rest (cdr rest) greeter-cmd (list (or (first rest) "/usr/local/bin/cadrlet-session"))))
+          ((string= arg "--idle-secs")
+           (setf rest (cdr rest) idle-secs (ignore-errors (parse-integer (or (first rest) "300")))))
+          ((string= arg "--no-intro") (setf no-intro t)))))
     ;; Merge ~/.config/cadrlet/config.lisp defaults
     (let ((cfg (load-config-plist cfg-path)))
       (when (listp cfg)
@@ -95,7 +114,18 @@
         (unless sy-ca         (setf sy-ca (getf cfg :switchyard-ca)))
         (unless gx-cmd        (setf gx-cmd (getf cfg :generix-cmd)))
         (unless gx-label      (setf gx-label (getf cfg :generix-label)))
+        (unless idle-secs     (setf idle-secs (getf cfg :idle-secs)))
+        (unless no-intro      (setf no-intro (getf cfg :no-intro)))
+        (unless bell          (setf bell (getf cfg :bell)))
         (unless theme         (setf theme (getf cfg :theme)))))
+    ;; Greeter mode exits directly after greetd PAM handoff
+    (when greeter
+      (return-from main
+        (run-greeter :username greeter-user
+                     :session-cmd greeter-cmd
+                     :theme (or theme :amber)
+                     :demo demo
+                     :no-intro no-intro)))
     ;; Default token file if not provided
     (unless (or token token-file)
       (let* ((home (or (sb-ext:posix-getenv "HOME") "/tmp"))
@@ -118,7 +148,10 @@
                                  :sy sy
                                  :gx gx
                                  :grid (make-grid cols rows)
-                                 :theme (or theme :amber))))
+                                 :theme (or theme :amber)
+                                 :idle-secs (or idle-secs 300)
+                                 :no-intro no-intro
+                                 :bell-enabled bell)))
         (setf (app-repl-log app)
               (list (cons :out "Try: (blocked-agents)  (sy-table)  (sy-notes)  (gx-status)  (gx-eval '(+ 40 2))")))
         (cond

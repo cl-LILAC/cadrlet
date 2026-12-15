@@ -52,8 +52,10 @@
                (:err-bg    . #x381d23)))))
 
 (defun theme-color (theme key)
-  (let* ((alist (or (cdr (assoc theme *themes*))
-                    (cdr (first *themes*))))
+  (let* ((alist (if (consp theme)
+                    theme
+                    (or (cdr (assoc theme *themes*))
+                        (cdr (first *themes*)))))
          (pair (assoc key alist)))
     (if pair (cdr pair) #xe8c588)))
 
