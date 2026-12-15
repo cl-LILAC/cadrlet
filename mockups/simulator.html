@@ -1,0 +1,2272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>cadrlet — 1024×600 Eee PC 900A Console Simulator</title>
+<style>
+/* __INLINED_FONTS__ */
+
+:root {
+  --page-bg: #0c0d10;
+  --page-panel: #15181e;
+  --page-border: #262b35;
+  --page-text: #d7dde6;
+  --page-dim: #8591a3;
+  --page-accent: #e8b058;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  background: var(--page-bg);
+  color: var(--page-text);
+  font-family: 'Generix CADR Mono', ui-monospace, 'JetBrains Mono', 'Fira Code', Menlo, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+/* Outer workbench controls */
+.deck-shell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 14px 16px 28px;
+  gap: 12px;
+}
+
+.controls {
+  width: 100%;
+  max-width: 1064px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  background: var(--page-panel);
+  border: 1px solid var(--page-border);
+  border-radius: 8px;
+}
+
+.brand {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.brand h1 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: #f3e4c6;
+}
+.brand .sub {
+  font-size: 11px;
+  color: var(--page-dim);
+}
+
+.ctrl-groups {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.ctrl-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: #0f1217;
+  padding: 3px;
+  border-radius: 6px;
+  border: 1px solid var(--page-border);
+}
+
+.ctrl-group .lbl {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--page-dim);
+  padding: 0 6px;
+}
+
+button.chip {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--page-dim);
+  font-family: inherit;
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: background 100ms, color 100ms, border-color 100ms;
+}
+button.chip:hover {
+  color: var(--page-text);
+  background: #1d222c;
+}
+button.chip.active {
+  color: #12100d;
+  background: var(--page-accent);
+  font-weight: 700;
+}
+button.chip.warn {
+  color: #f0a45d;
+  border-color: rgba(240, 164, 93, 0.35);
+}
+button.chip.warn.active {
+  background: #d95d4c;
+  color: #fff;
+  border-color: #d95d4c;
+}
+
+/* Eee PC 900A Hardware Frame */
+.bezel-wrap {
+  display: flex;
+  justify-content: center;
+  width: 100%;
+  overflow-x: auto;
+  padding: 2px 0;
+}
+
+.eee-bezel {
+  background: linear-gradient(180deg, #1f2126 0%, #16181c 100%);
+  border: 2px solid #2b2e36;
+  border-radius: 14px;
+  padding: 18px 20px 26px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  position: relative;
+  transform-origin: top center;
+}
+
+.bezel-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 10px;
+  font-size: 10px;
+  color: #6b7280;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  padding: 0 4px;
+}
+
+.bezel-cam {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #0a0b0e;
+  border: 1px solid #353944;
+  box-shadow: inset 0 0 2px #3b82f6;
+}
+
+.bezel-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 10px;
+  padding: 0 6px;
+  font-size: 10px;
+  color: #676e7b;
+  letter-spacing: 0.12em;
+}
+
+.bezel-leds {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.led {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+}
+.led-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.led-dot.pwr { background: #6ee7b7; box-shadow: 0 0 6px rgba(110, 231, 183, 0.7); }
+.led-dot.wifi { background: #60a5fa; box-shadow: 0 0 6px rgba(96, 165, 250, 0.7); }
+.led-dot.wifi.off { background: #ef4444; box-shadow: 0 0 6px rgba(239, 68, 68, 0.7); }
+.led-dot.attn { background: #fbbf24; box-shadow: 0 0 7px rgba(251, 191, 36, 0.85); }
+.led-dot.attn.idle { background: #374151; box-shadow: none; }
+
+/* The exact 1024x600 LCD Panel */
+.lcd {
+  width: 1024px;
+  height: 600px;
+  position: relative;
+  overflow: hidden;
+  border-radius: 3px;
+  border: 1px solid #090a0c;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  font-variant-ligatures: contextual;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Themes applied to .lcd */
+.lcd[data-theme="amber"] {
+  --bg: #12100d;
+  --bg2: #1b1712;
+  --bg-bar: #221c14;
+  --bg-sel: #30271a;
+  --fg: #e8c588;
+  --fg-strong: #f6dfb1;
+  --dim: #8a7352;
+  --rule: #443828;
+  --amber: #ffb84d;
+  --green: #92cc7e;
+  --red: #eb6f5c;
+  --cyan: #84c6d1;
+  --tag-bg: #ffb84d;
+  --tag-fg: #12100d;
+  --err-bg: #3b1d18;
+}
+
+.lcd[data-theme="paper"] {
+  --bg: #f3efe6;
+  --bg2: #e9e3d6;
+  --bg-bar: #e0d9cb;
+  --bg-sel: #d5cbb8;
+  --fg: #24211d;
+  --fg-strong: #12100e;
+  --dim: #756d61;
+  --rule: #c4bcae;
+  --amber: #b86212;
+  --green: #2b7a44;
+  --red: #b5342a;
+  --cyan: #1a6684;
+  --tag-bg: #24211d;
+  --tag-fg: #f3efe6;
+  --err-bg: #f4d8d4;
+}
+
+.lcd[data-theme="slate"] {
+  --bg: #13171d;
+  --bg2: #1a2029;
+  --bg-bar: #1d242f;
+  --bg-sel: #263140;
+  --fg: #d7dde6;
+  --fg-strong: #f1f5f9;
+  --dim: #778496;
+  --rule: #343f4f;
+  --amber: #f2b85c;
+  --green: #76d194;
+  --red: #eb6f77;
+  --cyan: #74c7ec;
+  --tag-bg: #74c7ec;
+  --tag-fg: #13171d;
+  --err-bg: #381d23;
+}
+
+/* Density modes on 1024x600 */
+.lcd[data-density="128x37"] {
+  --cell-w: 8px;
+  --cell-h: 16px;
+  font-size: 13px;
+  line-height: 16px;
+}
+.lcd[data-density="113x37"] {
+  --cell-w: 9px;
+  --cell-h: 16px;
+  font-size: 14px;
+  line-height: 16px;
+}
+.lcd[data-density="146x42"] {
+  --cell-w: 7px;
+  --cell-h: 14px;
+  font-size: 11.5px;
+  line-height: 14px;
+}
+
+.lcd {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+/* Subtle optional matte LCD texture */
+.lcd.matte::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background:
+    repeating-linear-gradient(
+      0deg,
+      rgba(0, 0, 0, 0.045) 0px,
+      rgba(0, 0, 0, 0.045) 1px,
+      transparent 1px,
+      transparent 2px
+    );
+  z-index: 40;
+}
+
+/* Brightness dim layer */
+.lcd-dimmer {
+  position: absolute;
+  inset: 0;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  z-index: 45;
+  transition: opacity 120ms;
+}
+
+/* Row 0: Top Whisper & Room Bar */
+.top-bar {
+  height: calc(var(--cell-h) + 6px);
+  background: var(--bg-bar);
+  border-bottom: 1px solid var(--rule);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.rooms {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.room-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  cursor: pointer;
+  color: var(--dim);
+  border-radius: 2px;
+}
+.room-tab:hover { color: var(--fg); }
+.room-tab.active {
+  background: var(--bg-sel);
+  color: var(--fg-strong);
+  font-weight: 700;
+}
+.room-tab .fkey { color: var(--dim); }
+.room-tab.active .fkey { color: var(--cyan); }
+
+.top-right {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.whisper-pill {
+  color: var(--amber);
+  font-weight: 700;
+  cursor: pointer;
+  padding: 1px 6px;
+  border-radius: 2px;
+  background: rgba(255, 184, 77, 0.1);
+}
+.whisper-pill.calm {
+  color: var(--green);
+  background: transparent;
+  font-weight: 400;
+}
+.whisper-pill.return-pill {
+  color: var(--cyan);
+  background: rgba(116, 199, 236, 0.12);
+}
+
+.sys-strip {
+  color: var(--dim);
+  display: flex;
+  gap: 10px;
+}
+.sys-strip .bad { color: var(--red); font-weight: 700; }
+
+/* Main Console Viewport */
+.main-area {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+  position: relative;
+}
+
+/* Shared Pane Styling */
+.pane-left {
+  width: 416px;
+  border-right: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  flex-shrink: 0;
+}
+.pane-right {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.pane-full {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+
+.sec-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px 4px;
+  border-bottom: 1px solid var(--rule);
+  color: var(--dim);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  flex-shrink: 0;
+}
+.sec-hdr .amber { color: var(--amber); }
+.sec-hdr .cyan { color: var(--cyan); }
+.sec-hdr .green { color: var(--green); }
+.sec-hdr .meta { font-weight: 400; color: var(--dim); }
+
+.scroll-body {
+  flex: 1;
+  overflow-y: auto;
+  min-height: 0;
+  padding: 6px 0;
+}
+.scroll-body::-webkit-scrollbar { width: 4px; }
+.scroll-body::-webkit-scrollbar-thumb { background: var(--rule); }
+
+/* Presentation Jump Tag */
+.jtag {
+  display: none;
+  background: var(--tag-bg);
+  color: var(--tag-fg);
+  font-weight: 700;
+  padding: 0 4px;
+  margin-right: 5px;
+  border-radius: 2px;
+}
+.lcd.jump-mode .jtag {
+  display: inline-block;
+}
+
+/* Desk: Agent Rows */
+.agent-row {
+  padding: 5px 10px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  border-left: 2px solid transparent;
+}
+.agent-row:hover { background: var(--bg2); }
+.agent-row.selected {
+  background: var(--bg-sel);
+  border-left-color: var(--cyan);
+}
+.agent-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.agent-row-id {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.agent-row-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-left: 14px;
+  color: var(--dim);
+}
+.st-blocked { color: var(--amber); font-weight: 700; }
+.st-working { color: var(--green); }
+.st-idle { color: var(--dim); }
+.st-exited { color: var(--dim); }
+.sp-name { color: var(--fg-strong); font-weight: 700; }
+.agent-row.selected .sp-name { color: var(--cyan); }
+
+/* Desk: Hosts Mini List */
+.hosts-box {
+  border-top: 1px solid var(--rule);
+  padding: 6px 10px;
+  flex-shrink: 0;
+}
+.hosts-title {
+  color: var(--dim);
+  font-weight: 700;
+  margin-bottom: 4px;
+  display: flex;
+  justify-content: space-between;
+}
+.host-line {
+  display: flex;
+  justify-content: space-between;
+  padding: 1px 0;
+}
+.host-line .url { color: var(--dim); }
+
+/* Desk: Right Panel (Question + Preview) */
+.detail-pad {
+  padding: 8px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.prompt-card {
+  background: var(--bg2);
+  border-left: 3px solid var(--amber);
+  padding: 8px 12px;
+}
+.prompt-card .ptitle {
+  color: var(--amber);
+  font-weight: 700;
+  margin-bottom: 3px;
+}
+.prompt-card .pbody {
+  color: var(--fg-strong);
+  white-space: pre-wrap;
+}
+
+.opt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.opt-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 10px;
+  cursor: pointer;
+  border-radius: 2px;
+}
+.opt-item:hover { background: var(--bg2); }
+.opt-item.rec { background: var(--bg-sel); color: var(--fg-strong); }
+.opt-item .okey { color: var(--amber); font-weight: 700; }
+.opt-item.rec .okey { color: var(--cyan); }
+
+.mini-tx {
+  border-top: 1px solid var(--rule);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tx-line {
+  display: flex;
+  gap: 10px;
+}
+.tx-role {
+  width: 44px;
+  flex-shrink: 0;
+  font-weight: 700;
+}
+.tx-role.asst { color: var(--cyan); }
+.tx-role.user { color: var(--green); }
+.tx-role.tool { color: var(--dim); }
+.tx-text { color: var(--fg); white-space: pre-wrap; }
+.tx-text.dim { color: var(--dim); }
+
+.action-strip {
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--rule);
+  color: var(--dim);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+}
+.act-btn {
+  color: var(--fg);
+  cursor: pointer;
+}
+.act-btn:hover { color: var(--cyan); }
+.act-btn .k { color: var(--amber); font-weight: 700; }
+
+/* New Agent Inline Drawer */
+.new-drawer {
+  background: var(--bg2);
+  border-bottom: 1px solid var(--rule);
+  padding: 8px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.new-drawer select, .new-drawer input {
+  background: var(--bg);
+  color: var(--fg-strong);
+  border: 1px solid var(--rule);
+  font-family: inherit;
+  font-size: inherit;
+  padding: 2px 6px;
+  outline: none;
+}
+.new-drawer button {
+  background: var(--bg-sel);
+  color: var(--cyan);
+  border: 1px solid var(--rule);
+  font-family: inherit;
+  font-size: inherit;
+  font-weight: 700;
+  padding: 2px 10px;
+  cursor: pointer;
+}
+
+/* F2: Attached Terminal */
+.term-meta-bar {
+  background: var(--bg2);
+  border-bottom: 1px solid var(--rule);
+  padding: 3px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: var(--dim);
+  flex-shrink: 0;
+}
+.term-meta-bar .mode-badge {
+  color: var(--cyan);
+  font-weight: 700;
+  cursor: pointer;
+}
+.term-meta-bar .pan-ctrl {
+  display: inline-flex;
+  gap: 6px;
+}
+.term-meta-bar .pan-btn {
+  cursor: pointer;
+  color: var(--fg);
+  padding: 0 4px;
+}
+.term-meta-bar .pan-btn:hover { color: var(--amber); }
+
+.term-canvas-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+}
+.term-lines {
+  flex: 1;
+  overflow-y: auto;
+  white-space: pre;
+}
+.term-clip-gutter {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 22px;
+  background: linear-gradient(90deg, transparent, var(--bg2));
+  border-left: 1px dashed var(--rule);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  writing-mode: vertical-rl;
+  color: var(--dim);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+}
+.term-input-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--rule);
+  padding-top: 5px;
+  margin-top: 4px;
+}
+.term-input-row input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--fg-strong);
+  font-family: inherit;
+  font-size: inherit;
+  outline: none;
+}
+
+.f12-overlay {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 12px;
+  background: var(--bg-bar);
+  border: 1px solid var(--cyan);
+  padding: 8px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  z-index: 20;
+}
+
+/* F3: Transcript Reader */
+.tx-reader {
+  padding: 10px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tx-turn {
+  display: flex;
+  gap: 12px;
+}
+.tx-turn-rail {
+  width: 58px;
+  flex-shrink: 0;
+  font-weight: 700;
+  text-align: right;
+  padding-right: 8px;
+  border-right: 1px solid var(--rule);
+}
+.tx-turn-rail.user { color: var(--green); }
+.tx-turn-rail.asst { color: var(--cyan); }
+.tx-turn-rail.tool { color: var(--dim); }
+.tx-turn-body {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+}
+.tool-fold {
+  cursor: pointer;
+  color: var(--dim);
+}
+.tool-fold:hover { color: var(--fg); }
+.tool-detail {
+  margin-top: 4px;
+  padding: 5px 8px;
+  background: var(--bg2);
+  color: var(--dim);
+  border-left: 2px solid var(--rule);
+}
+
+/* F4: Listener / REPL */
+.repl-wrap {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.repl-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 8px 12px;
+}
+.repl-log {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  white-space: pre-wrap;
+}
+.repl-in {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-top: 1px solid var(--rule);
+  padding-top: 6px;
+  margin-top: 6px;
+}
+.repl-in input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--fg-strong);
+  font-family: inherit;
+  font-size: inherit;
+  outline: none;
+}
+.inspector-pane {
+  width: 340px;
+  border-left: 1px solid var(--rule);
+  background: var(--bg2);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.slot-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 3px 10px;
+  border-bottom: 1px solid rgba(128,128,128,0.1);
+}
+.slot-k { color: var(--cyan); }
+.slot-v { color: var(--fg); text-align: right; overflow: hidden; text-overflow: ellipsis; }
+
+/* F5: Notebook */
+.note-wrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 12px 24px;
+}
+.note-editor {
+  flex: 1;
+  width: 100%;
+  background: transparent;
+  color: var(--fg-strong);
+  border: none;
+  outline: none;
+  resize: none;
+  font-family: inherit;
+  font-size: inherit;
+  line-height: 1.5;
+  user-select: text;
+}
+
+/* F6: Field (Hardware & Serial) */
+.field-grid {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+}
+.hw-col {
+  width: 440px;
+  border-right: 1px solid var(--rule);
+  padding: 10px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+}
+.hw-kv {
+  display: flex;
+  justify-content: space-between;
+  padding: 2px 0;
+}
+.bar-ascii {
+  color: var(--cyan);
+  letter-spacing: -0.02em;
+}
+.serial-col {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 10px 14px;
+}
+.serial-log {
+  flex: 1;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  color: var(--fg);
+}
+
+/* Row 36: Bottom Interactor / Restart Strip */
+.bottom-bar {
+  height: calc(var(--cell-h) + 8px);
+  background: var(--bg-bar);
+  border-top: 1px solid var(--rule);
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  gap: 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.bottom-bar.restart-mode {
+  background: var(--err-bg);
+  border-top-color: var(--red);
+}
+.bottom-bar .prompt-sym {
+  color: var(--cyan);
+  font-weight: 700;
+}
+.bottom-bar input {
+  flex: 1;
+  background: transparent;
+  border: none;
+  color: var(--fg-strong);
+  font-family: inherit;
+  font-size: inherit;
+  outline: none;
+}
+.keybar-hints {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  color: var(--dim);
+  flex: 1;
+  overflow: hidden;
+}
+.keybar-hints span b { color: var(--fg); font-weight: 700; }
+.echo-lisp {
+  color: var(--dim);
+  font-style: italic;
+}
+
+.restart-btn {
+  cursor: pointer;
+  color: var(--fg-strong);
+  padding: 0 4px;
+}
+.restart-btn b { color: var(--amber); }
+.restart-btn:hover { text-decoration: underline; }
+
+/* Legend footer below hardware */
+.legend {
+  width: 100%;
+  max-width: 1064px;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 10px;
+}
+.legend-card {
+  background: var(--page-panel);
+  border: 1px solid var(--page-border);
+  border-radius: 6px;
+  padding: 10px 12px;
+  font-size: 11.5px;
+}
+.legend-card h3 {
+  margin: 0 0 5px;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--page-accent);
+}
+.legend-card p {
+  margin: 0;
+  color: var(--page-dim);
+}
+.legend-card code {
+  color: var(--page-text);
+  background: #0d1015;
+  padding: 1px 4px;
+  border-radius: 3px;
+}
+</style>
+</head>
+<body>
+<div class="deck-shell">
+  <!-- External Simulator Controls -->
+  <div class="controls">
+    <div class="brand">
+      <h1>cadrlet</h1>
+      <span class="sub">1024×600 Eee PC 900A Console Simulator · Generix CADR Mono · side2.phone.v1</span>
+    </div>
+    <div class="ctrl-groups">
+      <div class="ctrl-group">
+        <span class="lbl">Theme (F9)</span>
+        <button class="chip active" data-set-theme="amber">Amber</button>
+        <button class="chip" data-set-theme="paper">Paper</button>
+        <button class="chip" data-set-theme="slate">Slate</button>
+      </div>
+      <div class="ctrl-group">
+        <span class="lbl">Grid</span>
+        <button class="chip active" data-set-density="128x37">128×37 (8×16)</button>
+        <button class="chip" data-set-density="113x37">113×37 (9×16)</button>
+        <button class="chip" data-set-density="146x42">146×42 (7×14)</button>
+      </div>
+      <div class="ctrl-group">
+        <span class="lbl">Demos</span>
+        <button class="chip" id="btn-jump">Jump Labels [g]</button>
+        <button class="chip warn" id="btn-restart">Simulate Wi-Fi Drop</button>
+        <button class="chip active" id="btn-matte">Matte LCD</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Eee PC 900A Matte Bezel + Exact 1024x600 Screen -->
+  <div class="bezel-wrap">
+    <div class="eee-bezel" id="bezel">
+      <div class="bezel-top">
+        <span>ASUS Eee PC 900A · 8.9" 1024×600 · Atom N270 · 1 GB RAM</span>
+        <div class="bezel-cam" title="0.3MP webcam"></div>
+        <span id="bezel-grid-readout">kmscon · 128×37 · SBCL 2.6.10</span>
+      </div>
+
+      <div class="lcd matte" id="lcd" data-theme="amber" data-density="128x37" tabindex="0">
+        <div class="lcd-dimmer" id="lcd-dimmer"></div>
+
+        <!-- Row 0: Whisper & Room Bar -->
+        <div class="top-bar" id="top-bar"></div>
+
+        <!-- Active Room Content -->
+        <div class="main-area" id="main-area"></div>
+
+        <!-- Row 36: Bottom Interactor / Keybar / Restart Strip -->
+        <div class="bottom-bar" id="bottom-bar"></div>
+      </div>
+
+      <div class="bezel-bottom">
+        <span>cl-LILAC / cadrlet · Alpine Linux x86</span>
+        <div class="bezel-leds">
+          <span class="led"><span class="led-dot pwr"></span>PWR</span>
+          <span class="led"><span class="led-dot wifi" id="led-wifi"></span>ATH5K</span>
+          <span class="led"><span class="led-dot attn" id="led-attn"></span>ATTN</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Interactive Walkthrough Hints -->
+  <div class="legend">
+    <div class="legend-card">
+      <h3>Try Interrupt-and-Return</h3>
+      <p>Switch to <code>F5 Notebook</code> and type a note. Notice the top Whisper Bar pulsing <code>▲ BLOCKED</code>. Press <code>Alt+A</code> (or click the amber pill), press <code>1</code> to answer, then <code>Alt+;</code> to bounce straight back.</p>
+    </div>
+    <div class="legend-card">
+      <h3>Try Presentations &amp; Jump Labels</h3>
+      <p>Press <code>g</code> anywhere (outside terminal passthrough) to light up inline 1-letter jump tags on agents, answer options, and actions. Press the tag letter to trigger it with zero trackpad travel.</p>
+    </div>
+    <div class="legend-card">
+      <h3>Try Terminal Sizing (F2 + F8)</h3>
+      <p>Open <code>F2 Term</code> to compare <code>desktop-primary</code> (pan a 160×48 desktop PTY without resizing it) vs <code>follow-active</code> (<code>F8</code> resizes the remote PTY cleanly to 128×35). Press <code>F12</code> for the cockpit escape bar.</p>
+    </div>
+    <div class="legend-card">
+      <h3>Try Live Lisp &amp; Restarts</h3>
+      <p>Open <code>F4 Listener</code> and run <code>(blocked-agents)</code>, <code>(set-theme :paper)</code>, or <code>(brightness 55)</code>. Or hit <code>Simulate Wi-Fi Drop</code> above to see the inline Common Lisp Restart strip.</p>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const state = {
+    room: 'desk',          // desk | terminal | transcript | listener | notebook | field
+    prevRoom: null,        // for interrupt-and-return
+    theme: 'amber',        // amber | paper | slate
+    density: '128x37',     // 128x37 | 113x37 | 146x42
+    matte: true,
+    brightness: 90,        // 30..100
+    jumpMode: false,
+    interactorOpen: false,
+    interactorText: '',
+    lastEcho: '(side2:connect-fleet)',
+    restartCondition: null, // null or object
+    newAgentDrawer: false,
+    f12Open: false,
+    sizingPolicy: 'desktop-primary', // desktop-primary | follow-active
+    panX: 0,
+    inspectorOpen: true,
+    selectedAgentId: 1,
+    hosts: [
+      { id: 'steam-machine1', url: 'ws://100.64.0.12:8782/v1', rtt: '3ms', online: true },
+      { id: 'chungus2',       url: 'ws://100.64.0.14:8782/v1', rtt: '6ms', online: true },
+      { id: 'bazzite',        url: 'ws://100.64.0.19:8782/v1', rtt: '11ms', online: true },
+    ],
+    agents: [
+      {
+        id: 1, jump: 'a', harness: 'claude', space: 'lilac-os', host: 'steam-machine1',
+        state: 'blocked', age: '2m', cols: 160, rows: 48,
+        question: {
+          prompt_id: 'q9', epoch: 14,
+          title: 'side2_ask_user: Hardware profile image build',
+          body: 'Ready to run mkosi for image/hardware (x86_64) or run the smaller\nserial smoke image first? Local agent-heavy RAM budget is tight.',
+          options: [
+            { key: '1', label: 'Run smoke-qemu-serial first (Recommended)', rec: true },
+            { key: '2', label: 'Build full image/hardware right now', rec: false },
+            { key: '3', label: 'Skip image build; run 430 unit tests only', rec: false },
+          ]
+        },
+        transcript: [
+          { role: 'USER', text: 'Verify the bare-metal image/hardware profile dependencies and prepare the next build.' },
+          { role: 'TOOL', summary: 'read_file image/hardware/mkosi.conf (142 lines)', detail: 'Packages: linux-firmware, amd-ucode, vulkan-radeon, iwd, seatd, dbus, chrony, side2d\nPARTUUID=4c494c41-4300-4000-8000-000000000001', open: false },
+          { role: 'TOOL', summary: 'run_command make test-unit -> PASS (430/430 in 1.84s)', detail: 'All 430 unit checks + test-sync-kernel.sh passed with 0 compiler warnings.\nLDD_MISSING=0 across all 8 Generix .so shims and libsameboy.so.', open: false },
+          { role: 'ASST', text: 'Verified all 8 Generix .so shims and side2d dependencies (LDD_MISSING=0). Before kicking off a full mkosi rebuild, do you want the fast serial smoke or the full bare-metal USB image?' },
+        ],
+        terminalLines: [
+          { col: 'dim',   t: '╭─ claude @ steam-machine1 :: ~/Repos/lilac/lilac-os (main)                         [cols:160 rows:48]' },
+          { col: 'fg',    t: '' },
+          { col: 'cyan',  t: '● Read(image/hardware/mkosi.conf)' },
+          { col: 'dim',   t: '  ⎿  Read 142 lines · verified vulkan-radeon, iwd, seatd, side2d, 8 Generix .so shims' },
+          { col: 'fg',    t: '' },
+          { col: 'cyan',  t: '● Bash(make test-unit && scripts/check-ldd.sh image/hardware)' },
+          { col: 'green', t: '  ⎿  430/430 unit tests PASSED in 1.84s · LDD_MISSING=0' },
+          { col: 'fg',    t: '' },
+          { col: 'fg',    t: 'All unit checks and kernel-sync hooks are green. The bare-metal hardware profile is staged:' },
+          { col: 'fg',    t: '  • PARTUUID=4c494c41-4300-4000-8000-000000000001 (deterministic live USB partition)' },
+          { col: 'fg',    t: '  • Per-user :side2d and PipeWire/WirePlumber units staged under /etc/skel' },
+          { col: 'fg',    t: '  • Boot-to-login unprivileged VT1 :greeter -> PAM -> Pillar 2 :desktop generation' },
+          { col: 'fg',    t: '' },
+          { col: 'amber', t: '▲ Waiting on side2_ask_user (epoch 14): Run smoke-qemu-serial first or build full image/hardware?' },
+        ]
+      },
+      {
+        id: 2, jump: 's', harness: 'codex', space: 'side2', host: 'steam-machine1',
+        state: 'blocked', age: '5m', cols: 148, rows: 44,
+        question: {
+          prompt_id: 'q12', epoch: 7,
+          title: 'side2_ask_user: Fleet aggregator ws-serve default',
+          body: 'Should `side2ctl ws-serve --fleet` subscribe to all configured hosts\nautomatically on client connect, or wait for explicit host selection?',
+          options: [
+            { key: '1', label: 'Subscribe to all configured hosts on connect (Recommended)', rec: true },
+            { key: '2', label: 'Subscribe on demand per host', rec: false },
+          ]
+        },
+        transcript: [
+          { role: 'USER', text: 'Wire fleet-mode host tagging into ws-serve welcome and space.create.' },
+          { role: 'TOOL', summary: 'edit_file daemon/fleet.cpp (+38/-6 lines)', detail: 'Added host field to welcome spaces/tabs/terminals and validated host param on space.create/tab.create.', open: false },
+          { role: 'ASST', text: 'Fleet host tagging is in place. Before finishing the default connect handshake, confirm whether `--fleet` should fan out to every configured host immediately on WebSocket upgrade.' },
+        ],
+        terminalLines: [
+          { col: 'dim',   t: '╭─ codex @ steam-machine1 :: ~/Repos/side2 (main)' },
+          { col: 'cyan',  t: '● Patch(daemon/fleet.cpp, tests/test_phone_protocol.py)' },
+          { col: 'green', t: '  ⎿  19/19 headless protocol tests PASS' },
+          { col: 'amber', t: '▲ side2_ask_user (epoch 7): Auto-subscribe all configured hosts in --fleet mode?' },
+        ]
+      },
+      {
+        id: 3, jump: 'd', harness: 'agy', space: 'cadrlet', host: 'steam-machine1',
+        state: 'working', age: '14s', cols: 128, rows: 37,
+        question: null,
+        transcript: [
+          { role: 'USER', text: 'Create cl-LILAC/cadrlet, write docs/DESIGN.md, and build interactive 1024x600 mockups.' },
+          { role: 'TOOL', summary: 'write_file docs/DESIGN.md (195 lines)', detail: 'Recorded hardware target, Alpine x86 sys install, single-image SBCL core, side2.phone.v1 client, and 6-room design.', open: false },
+          { role: 'ASST', text: 'Repository created and interactive 1024×600 console simulator is being bundled with Generix CADR Mono.' },
+        ],
+        terminalLines: [
+          { col: 'dim',   t: '╭─ agy @ steam-machine1 :: ~/Repos/lilac/cadrlet (main)' },
+          { col: 'green', t: '● Working: bundling Generix CADR Mono WOFF2 into simulator artifact...' },
+        ]
+      },
+      {
+        id: 4, jump: 'f', harness: 'claude', space: 'glittersmash', host: 'bazzite',
+        state: 'working', age: '1m', cols: 132, rows: 40,
+        question: null,
+        transcript: [
+          { role: 'USER', text: 'Check tick_trace parity after the sprite OAM sort refactor.' },
+          { role: 'TOOL', summary: 'run_command pytest tests/test_tick_trace.py', detail: 'Running 600-frame PyBoy deterministic replay...', open: false },
+          { role: 'ASST', text: 'Replaying deterministic 600-frame tick trace in PyBoy to confirm zero frame-timing drift.' },
+        ],
+        terminalLines: [
+          { col: 'dim',   t: '╭─ claude @ bazzite :: ~/Repos/gbc-puzzler (wt-oam-sort)' },
+          { col: 'green', t: '● Running PyBoy headless tick_trace (frame 412/600)...' },
+        ]
+      },
+      {
+        id: 5, jump: 'h', harness: 'codex', space: 'switchyard', host: 'chungus2',
+        state: 'idle', age: '19m', cols: 140, rows: 42,
+        question: null,
+        transcript: [
+          { role: 'ASST', text: 'All 34 workload rows verified after artifact store cleanup. Standing by.' },
+        ],
+        terminalLines: [
+          { col: 'dim', t: '╭─ codex @ chungus2 :: ~/Repos/switchyard-public (main)' },
+          { col: 'dim', t: '○ Idle · last task completed 19m ago (exit 0)' },
+        ]
+      },
+      {
+        id: 6, jump: 'j', harness: 'shell', space: 'homelab', host: 'chungus2',
+        state: 'exited', age: '41m', cols: 120, rows: 36,
+        question: null,
+        transcript: [
+          { role: 'TOOL', summary: 'switchyard deploy verify --all -> 0 drift findings', detail: 'Checked lan-dns, lan-web, ollama, comfyui-studio.', open: false },
+        ],
+        terminalLines: [
+          { col: 'dim', t: '╭─ shell @ chungus2 :: ~' },
+          { col: 'dim', t: '✓ Process exited cleanly (status 0)' },
+        ]
+      }
+    ],
+    replLog: [
+      { kind: 'dim',   t: 'CADRLET LISTENER · SBCL 2.6.10 (Alpine Linux x86) · 42 / 96 MiB heap · glish quasiquote' },
+      { kind: 'in',    t: '(blocked-agents)' },
+      { kind: 'amber', t: '(#<SIDE2-AGENT #1 claude@steam-machine1 :lilac-os :BLOCKED>\n #<SIDE2-AGENT #2 codex@steam-machine1  :side2    :BLOCKED>)' },
+      { kind: 'in',    t: '(format-table *hosts* \'(:id :rtt :status))' },
+      { kind: 'fg',    t: '┌────────────────┬─────┬────────┐\n│ ID             │ RTT │ STATUS │\n├────────────────┼─────┼────────┤\n│ steam-machine1 │ 3ms │ ONLINE │\n│ chungus2       │ 6ms │ ONLINE │\n│ bazzite        │11ms │ ONLINE │\n└────────────────┴─────┴────────┘' },
+      { kind: 'dim',   t: 'Try: (blocked-agents)  (inbox)  (answer 0)  (set-theme :paper)  (brightness 60)  (help)' },
+    ],
+    noteText: `# 2026-12-14 — Eee PC 900A Field Notes
+
+Ideas while testing cadrlet on the couch:
+
+- 128×37 at 8×16 with Generix CADR Mono feels super legible on 8.9".
+- Warm Paper theme is way easier to read by the window; Amber Phosphor wins at night.
+- Keep F1-F6 as instant room switches even when inside an attached F2 terminal.
+- Next hardware check:
+  1. Boot Alpine x86 USB on the 900A, confirm ath5k + kmscon + battery sysfs.
+  2. Test SBCL 2.6.10 --dynamic-space-size 96 in podman --arch 386 first.
+  3. Wire USB-serial dongle in F6 for the Sun Ultra 25 OpenBoot console.
+`,
+    serialLog: [
+      'ttyUSB0 · 115200 8N1 · connected (FT232R)',
+      '',
+      'Sun Ultra 25 Workstation, No Keyboard',
+      'Copyright 2006 Sun Microsystems, Inc.  All rights reserved.',
+      'OpenBoot 4.25.9, 2048 MB memory installed, Serial #71234567.',
+      'Ethernet address 0:14:4f:e2:bf:2e, Host ID: 843f2109.',
+      '',
+      'ok devalias',
+      'net0       /pci@1f,700000/network@2',
+      'net1       /pci@1f,700000/network@2,1',
+      'cdrom      /pci@1e,600000/ide@d/cdrom@0,0:f',
+      'ok ',
+    ],
+  };
+
+  const ROOMS = [
+    { id: 'desk',       fkey: 'F1', label: 'DESK' },
+    { id: 'terminal',   fkey: 'F2', label: 'TERM' },
+    { id: 'transcript', fkey: 'F3', label: 'TRANSCRIPT' },
+    { id: 'listener',   fkey: 'F4', label: 'LISTENER' },
+    { id: 'notebook',   fkey: 'F5', label: 'NOTEBOOK' },
+    { id: 'field',      fkey: 'F6', label: 'FIELD' },
+  ];
+
+  const lcd = document.getElementById('lcd');
+  const dimmer = document.getElementById('lcd-dimmer');
+  const topBar = document.getElementById('top-bar');
+  const mainArea = document.getElementById('main-area');
+  const bottomBar = document.getElementById('bottom-bar');
+  const bezelGrid = document.getElementById('bezel-grid-readout');
+  const ledWifi = document.getElementById('led-wifi');
+  const ledAttn = document.getElementById('led-attn');
+
+  function esc(s) {
+    return String(s)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
+  function selectedAgent() {
+    return state.agents.find(a => a.id === state.selectedAgentId) || state.agents[0];
+  }
+
+  function blockedAgents() {
+    return state.agents.filter(a => a.state === 'blocked');
+  }
+
+  function statusGlyph(st) {
+    if (st === 'blocked') return '▲';
+    if (st === 'working') return '●';
+    if (st === 'idle')    return '○';
+    return '✓';
+  }
+
+  function statusBadge(st) {
+    if (st === 'blocked') return 'ASK';
+    if (st === 'working') return 'RUN';
+    if (st === 'idle')    return 'IDLE';
+    return 'EXIT';
+  }
+
+  function setRoom(room, opts = {}) {
+    if (opts.rememberReturn && state.room !== room) {
+      state.prevRoom = state.room;
+    } else if (!opts.keepReturn && room === state.prevRoom) {
+      state.prevRoom = null;
+    }
+    state.room = room;
+    state.jumpMode = false;
+    state.f12Open = false;
+    render();
+  }
+
+  function jumpNextBlocked() {
+    const bl = blockedAgents();
+    if (!bl.length) {
+      state.lastEcho = '; no blocked agents';
+      render();
+      return;
+    }
+    const curIdx = bl.findIndex(a => a.id === state.selectedAgentId);
+    const next = bl[(curIdx + 1) % bl.length];
+    state.selectedAgentId = next.id;
+    state.lastEcho = `(focus-agent #${next.id})`;
+    setRoom('desk', { rememberReturn: state.room !== 'desk' });
+  }
+
+  function returnFromInterrupt() {
+    if (!state.prevRoom) return;
+    const target = state.prevRoom;
+    state.prevRoom = null;
+    state.lastEcho = `(return-to :${target})`;
+    setRoom(target);
+  }
+
+  function answerQuestion(agent, optIdx) {
+    if (!agent || !agent.question) return false;
+    const opt = agent.question.options[optIdx];
+    if (!opt) return false;
+    const q = agent.question;
+    agent.question = null;
+    agent.state = 'working';
+    agent.age = '0s';
+    agent.transcript.push({ role: 'USER', text: `[Answered ${q.prompt_id} · option ${opt.key}] ${opt.label}` });
+    agent.transcript.push({ role: 'ASST', text: `Got it — proceeding with: ${opt.label}.` });
+    agent.terminalLines.push({ col: 'green', t: `✓ side2_ask_user answered (epoch ${q.epoch}): ${opt.label}` });
+    agent.terminalLines.push({ col: 'cyan',  t: `● Running requested step...` });
+    state.lastEcho = `(question-answer "${q.prompt_id}" ${optIdx}) ; => :ANSWERED`;
+    state.jumpMode = false;
+    render();
+    return true;
+  }
+
+  function setTheme(name) {
+    if (!['amber', 'paper', 'slate'].includes(name)) return;
+    state.theme = name;
+    lcd.setAttribute('data-theme', name);
+    document.querySelectorAll('[data-set-theme]').forEach(b => {
+      b.classList.toggle('active', b.getAttribute('data-set-theme') === name);
+    });
+    state.lastEcho = `(set-theme :${name})`;
+    render();
+  }
+
+  function cycleTheme() {
+    const order = ['amber', 'paper', 'slate'];
+    setTheme(order[(order.indexOf(state.theme) + 1) % order.length]);
+  }
+
+  function setDensity(d) {
+    state.density = d;
+    lcd.setAttribute('data-density', d);
+    bezelGrid.textContent = `kmscon · ${d} · SBCL 2.6.10`;
+    document.querySelectorAll('[data-set-density]').forEach(b => {
+      b.classList.toggle('active', b.getAttribute('data-set-density') === d);
+    });
+    render();
+  }
+
+  function setBrightness(val) {
+    state.brightness = Math.max(30, Math.min(100, val));
+    dimmer.style.opacity = ((100 - state.brightness) / 100 * 0.65).toFixed(2);
+    state.lastEcho = `(brightness ${state.brightness})`;
+    render();
+  }
+
+  function triggerRestartDemo() {
+    if (state.restartCondition) {
+      state.restartCondition = null;
+      state.hosts[0].online = true;
+      state.lastEcho = '; reconnected side2@steam-machine1 (3ms)';
+    } else {
+      state.hosts[0].online = false;
+      state.restartCondition = {
+        condition: 'SIDE2-DISCONNECTED',
+        host: 'steam-machine1',
+        errno: 'EHOSTUNREACH',
+      };
+      state.lastEcho = '; signaled SIDE2-DISCONNECTED';
+    }
+    render();
+  }
+
+  function evalCommand(raw) {
+    const cmd = raw.trim();
+    if (!cmd) return '';
+    const lc = cmd.toLowerCase();
+
+    if (lc === '(help)' || lc === 'help') {
+      return 'Commands: (blocked-agents) (hosts) (inbox) (answer 0) (set-theme :amber|:paper|:slate) (brightness 30..100) (inspect *current*) (clear)';
+    }
+    if (lc === '(clear)' || lc === 'clear') {
+      state.replLog = [];
+      return null;
+    }
+    if (lc === '(blocked-agents)' || lc === '(inbox)') {
+      const bl = blockedAgents();
+      if (!bl.length) return 'NIL ; all agents clear';
+      return '(' + bl.map(a => `#<SIDE2-AGENT #${a.id} ${a.harness}@${a.host} :${a.space} :BLOCKED>`).join('\n ') + ')';
+    }
+    if (lc === '(hosts)') {
+      return '(' + state.hosts.map(h => `#<SIDE2-HOST ${h.id} ${h.online ? ':ONLINE ' + h.rtt : ':OFFLINE'}>`).join('\n ') + ')';
+    }
+    if (lc === '(inspect *current*)') {
+      state.inspectorOpen = true;
+      const a = selectedAgent();
+      return `#<SIDE2-AGENT #${a.id} ${a.harness}@${a.host} :${a.space} :${a.state.toUpperCase()}>`;
+    }
+    if (lc.startsWith('(format-table')) {
+      const rows = state.agents.map(a =>
+        `│ #${String(a.id).padEnd(2)} │ ${a.host.padEnd(14)} │ ${a.space.padEnd(12)} │ ${a.state.toUpperCase().padEnd(7)} │ ${a.age.padStart(4)} │`
+      ).join('\n');
+      return `┌────┬────────────────┬──────────────┬─────────┬──────┐\n│ ID │ HOST           │ SPACE        │ STATE   │ AGE  │\n├────┼────────────────┼──────────────┼─────────┼──────┤\n${rows}\n└────┴────────────────┴──────────────┴─────────┴──────┘`;
+    }
+    const themeMatch = lc.match(/^(?:\(set-theme\s+:?|theme\s+)(amber|paper|slate)\)?$/);
+    if (themeMatch) {
+      setTheme(themeMatch[1]);
+      return `:${themeMatch[1].toUpperCase()}`;
+    }
+    const brightMatch = lc.match(/^(?:\(brightness\s+|brightness\s+)(\d+)\)?$/);
+    if (brightMatch) {
+      setBrightness(parseInt(brightMatch[1], 10));
+      return `${state.brightness}%`;
+    }
+    const ansMatch = lc.match(/^(?:\(answer\s+|answer\s+)(\d+)\)?$/);
+    if (ansMatch) {
+      const bl = blockedAgents();
+      if (!bl.length) return 'NIL ; no pending side2_ask_user prompts';
+      const idx = parseInt(ansMatch[1], 10);
+      const ok = answerQuestion(bl[0], idx);
+      return ok ? `(:STATUS :ANSWERED :AGENT #${bl[0].id} :OPTION ${idx})` : ':INVALID-OPTION';
+    }
+    const roomMatch = lc.match(/^(?:room\s+|\(room\s+:?)(desk|terminal|transcript|listener|notebook|field)\)?$/);
+    if (roomMatch) {
+      setRoom(roomMatch[1]);
+      return `:${roomMatch[1].toUpperCase()}`;
+    }
+    if (lc === 'restart' || lc === 'wifi-drop') {
+      triggerRestartDemo();
+      return ':RESTART-DEMO-TOGGLED';
+    }
+    if (lc === 'jump') {
+      state.jumpMode = !state.jumpMode;
+      render();
+      return state.jumpMode ? ':JUMP-ON' : ':JUMP-OFF';
+    }
+    if (lc === 'sizing') {
+      state.sizingPolicy = state.sizingPolicy === 'desktop-primary' ? 'follow-active' : 'desktop-primary';
+      render();
+      return `:${state.sizingPolicy.toUpperCase()}`;
+    }
+    if (lc.startsWith('(+ ') && lc.endsWith(')')) {
+      const nums = lc.slice(3, -1).trim().split(/\s+/).map(Number);
+      if (nums.every(n => !Number.isNaN(n))) return String(nums.reduce((a, b) => a + b, 0));
+    }
+    return `=> "${cmd}"  ; (try (blocked-agents), (set-theme :paper), (brightness 60), or (help))`;
+  }
+
+  /* ---- Renderers ---- */
+
+  function renderTopBar() {
+    const bl = blockedAgents();
+    const tabsHtml = ROOMS.map(r => `
+      <span class="room-tab ${state.room === r.id ? 'active' : ''}" data-room="${r.id}">
+        <span class="fkey">${r.fkey}</span><span>${r.label}</span>
+      </span>
+    `).join('');
+
+    let whisperHtml = '';
+    if (state.prevRoom && state.room === 'desk') {
+      whisperHtml = `<span class="whisper-pill return-pill" id="btn-return">↩ Return to ${state.prevRoom.toUpperCase()} [Alt+;]</span>`;
+    } else if (bl.length > 0) {
+      const first = bl[0];
+      whisperHtml = `<span class="whisper-pill" id="btn-whisper">▲ ${bl.length} BLOCKED: ${first.harness}@${first.host} [Alt+A]</span>`;
+    } else {
+      whisperHtml = `<span class="whisper-pill calm" id="btn-whisper">● ALL CLEAR</span>`;
+    }
+
+    const netOk = state.hosts.every(h => h.online);
+    const sysHtml = `
+      <span class="sys-strip">
+        <span class="${netOk ? '' : 'bad'}">${netOk ? 'ts:ok' : 'ts:DEGRADED'}</span>
+        <span>wifi:${netOk ? '86%' : '0%'}</span>
+        <span>BAT 78%</span>
+        <span>21:42</span>
+      </span>
+    `;
+
+    topBar.innerHTML = `<div class="rooms">${tabsHtml}</div><div class="top-right">${whisperHtml}${sysHtml}</div>`;
+
+    topBar.querySelectorAll('[data-room]').forEach(el => {
+      el.addEventListener('click', () => setRoom(el.getAttribute('data-room')));
+    });
+    const wb = document.getElementById('btn-whisper');
+    if (wb) wb.addEventListener('click', jumpNextBlocked);
+    const rb = document.getElementById('btn-return');
+    if (rb) rb.addEventListener('click', returnFromInterrupt);
+
+    ledWifi.classList.toggle('off', !netOk);
+    ledAttn.classList.toggle('idle', bl.length === 0);
+  }
+
+  function renderDesk() {
+    const sel = selectedAgent();
+    const onlineCount = state.hosts.filter(h => h.online).length;
+
+    const drawerHtml = state.newAgentDrawer ? `
+      <div class="new-drawer">
+        <span style="color:var(--cyan);font-weight:700">tab.create</span>
+        <select id="new-host">${state.hosts.map(h => `<option value="${h.id}">${h.id}</option>`).join('')}</select>
+        <select id="new-tpl">
+          <option value="claude">claude</option>
+          <option value="codex">codex</option>
+          <option value="agy">agy</option>
+          <option value="shell">shell</option>
+        </select>
+        <input id="new-space" value="cadrlet-exp" placeholder="space name" size="14" />
+        <button id="new-submit">Launch</button>
+        <button id="new-cancel" style="color:var(--dim)">Esc</button>
+      </div>
+    ` : '';
+
+    const rowsHtml = state.agents.map(a => `
+      <div class="agent-row ${a.id === sel.id ? 'selected' : ''}" data-agent="${a.id}">
+        <div class="agent-row-top">
+          <div class="agent-row-id">
+            <span class="jtag">${a.jump}</span>
+            <span class="st-${a.state}">${statusGlyph(a.state)}</span>
+            <span>${esc(a.harness)}</span>
+            <span class="sp-name">${esc(a.space)}</span>
+          </div>
+          <span class="st-${a.state}">${statusBadge(a.state)} ${a.age}</span>
+        </div>
+        <div class="agent-row-sub">
+          <span>@${esc(a.host)}</span>
+          <span>${a.cols}×${a.rows}</span>
+        </div>
+      </div>
+    `).join('');
+
+    const hostsHtml = state.hosts.map(h => `
+      <div class="host-line">
+        <span><span style="color:${h.online ? 'var(--green)' : 'var(--red)'}">●</span> ${esc(h.id)}</span>
+        <span class="url">${h.online ? esc(h.url.replace('ws://','')) : 'DISCONNECTED'} · ${h.online ? h.rtt : '--'}</span>
+      </div>
+    `).join('');
+
+    let rightHeader = `${sel.harness} @ ${sel.host} :: ${sel.space}`;
+    let rightMeta = `${sel.state.toUpperCase()} · ${sel.cols}×${sel.rows}`;
+    let rightBody = '';
+
+    if (sel.question) {
+      const q = sel.question;
+      rightMeta = `epoch ${q.epoch} · #${q.prompt_id}`;
+      rightBody = `
+        <div class="prompt-card">
+          <div class="ptitle">${esc(q.title)}</div>
+          <div class="pbody">${esc(q.body)}</div>
+        </div>
+        <div class="opt-list">
+          ${q.options.map((o, idx) => `
+            <div class="opt-item ${o.rec ? 'rec' : ''}" data-answer-idx="${idx}">
+              <span class="jtag">${o.key}</span>
+              <span class="okey">[${o.key}]</span>
+              <span>${esc(o.label)}</span>
+            </div>
+          `).join('')}
+        </div>
+      `;
+    } else {
+      rightBody = `
+        <div style="padding:4px 0; color:var(--dim)">
+          No pending <code>side2_ask_user</code> prompt. Status: <b class="st-${sel.state}">${sel.state.toUpperCase()}</b>.
+        </div>
+      `;
+    }
+
+    const previewTurns = sel.transcript.slice(-4).map(tr => `
+      <div class="tx-line">
+        <span class="tx-role ${tr.role.toLowerCase()}">${tr.role}</span>
+        <span class="tx-text ${tr.role === 'TOOL' ? 'dim' : ''}">${esc(tr.summary || tr.text)}</span>
+      </div>
+    `).join('');
+
+    mainArea.innerHTML = `
+      <div class="pane-left">
+        <div class="sec-hdr">
+          <span>ATTENTION &amp; FLEET</span>
+          <span class="meta">${onlineCount}/${state.hosts.length} hosts · ${state.agents.length} agents</span>
+        </div>
+        ${drawerHtml}
+        <div class="scroll-body">${rowsHtml}</div>
+        <div class="hosts-box">
+          <div class="hosts-title"><span>HOSTS (side2.phone.v1)</span><span>WS</span></div>
+          ${hostsHtml}
+        </div>
+      </div>
+      <div class="pane-right">
+        <div class="sec-hdr">
+          <span class="${sel.question ? 'amber' : 'cyan'}">${sel.question ? 'PENDING PROMPT · ' : 'SELECTED · '}${esc(rightHeader)}</span>
+          <span class="meta">${esc(rightMeta)}</span>
+        </div>
+        <div class="detail-pad">
+          ${rightBody}
+          <div class="mini-tx">
+            <div style="color:var(--dim);font-weight:700;margin-bottom:2px">RECENT TRANSCRIPT (transcript.tail)</div>
+            ${previewTurns}
+          </div>
+          <div class="action-strip">
+            ${sel.question ? `<span class="act-btn" data-act="ans0"><span class="k">[1-${sel.question.options.length}]</span> answer</span>` : ''}
+            <span class="act-btn" data-act="attach"><span class="jtag">t</span><span class="k">[Enter]</span> attach F2</span>
+            <span class="act-btn" data-act="transcript"><span class="jtag">r</span><span class="k">[v]</span> transcript F3</span>
+            <span class="act-btn" data-act="inspect"><span class="jtag">i</span><span class="k">[i]</span> inspect F4</span>
+            <span class="act-btn" data-act="new"><span class="jtag">n</span><span class="k">[n]</span> new agent</span>
+          </div>
+        </div>
+      </div>
+    `;
+
+    mainArea.querySelectorAll('[data-agent]').forEach(el => {
+      el.addEventListener('click', () => {
+        state.selectedAgentId = Number(el.getAttribute('data-agent'));
+        render();
+      });
+      el.addEventListener('dblclick', () => setRoom('terminal'));
+    });
+    mainArea.querySelectorAll('[data-answer-idx]').forEach(el => {
+      el.addEventListener('click', () => answerQuestion(sel, Number(el.getAttribute('data-answer-idx'))));
+    });
+    mainArea.querySelectorAll('[data-act]').forEach(el => {
+      el.addEventListener('click', () => {
+        const act = el.getAttribute('data-act');
+        if (act === 'ans0') answerQuestion(sel, 0);
+        if (act === 'attach') setRoom('terminal');
+        if (act === 'transcript') setRoom('transcript');
+        if (act === 'inspect') { state.inspectorOpen = true; setRoom('listener'); }
+        if (act === 'new') { state.newAgentDrawer = !state.newAgentDrawer; render(); }
+      });
+    });
+
+    if (state.newAgentDrawer) {
+      const sub = document.getElementById('new-submit');
+      const can = document.getElementById('new-cancel');
+      if (sub) sub.addEventListener('click', () => {
+        const host = document.getElementById('new-host').value;
+        const harness = document.getElementById('new-tpl').value;
+        const space = document.getElementById('new-space').value.trim() || 'scratch';
+        const nextId = Math.max(...state.agents.map(a => a.id)) + 1;
+        const jumps = ['k', 'l', 'm', 'p', 'q', 'w'];
+        state.agents.unshift({
+          id: nextId, jump: jumps[nextId % jumps.length], harness, space, host,
+          state: 'working', age: '0s', cols: 128, rows: 35, question: null,
+          transcript: [{ role: 'ASST', text: `Launched ${harness} in ${space}@${host} via tab.create.` }],
+          terminalLines: [
+            { col: 'dim', t: `╭─ ${harness} @ ${host} :: ~/${space}` },
+            { col: 'green', t: `● Session #${nextId} attached (side2d hold active)` },
+          ]
+        });
+        state.selectedAgentId = nextId;
+        state.newAgentDrawer = false;
+        state.lastEcho = `(tab-create :host "${host}" :template :${harness} :space "${space}")`;
+        render();
+      });
+      if (can) can.addEventListener('click', () => { state.newAgentDrawer = false; render(); });
+    }
+  }
+
+  function renderTerminal() {
+    const sel = selectedAgent();
+    const isFollow = state.sizingPolicy === 'follow-active';
+    const viewCols = state.density === '146x42' ? 146 : (state.density === '113x37' ? 113 : 128);
+    const clipped = !isFollow && sel.cols > viewCols;
+
+    const linesHtml = sel.terminalLines.map(ln => {
+      const c = ln.col === 'fg' ? 'var(--fg)' : `var(--${ln.col})`;
+      const text = state.panX > 0 ? ln.t.slice(state.panX) : ln.t;
+      return `<div style="color:${c}">${esc(text || ' ')}</div>`;
+    }).join('');
+
+    mainArea.innerHTML = `
+      <div class="pane-full">
+        <div class="term-meta-bar">
+          <span>
+            <b style="color:var(--fg-strong)">${esc(sel.harness)} @ ${esc(sel.host)} :: ${esc(sel.space)}</b>
+            &nbsp;·&nbsp; runs stream (Ghostty VT on host)
+          </span>
+          <span>
+            <span class="mode-badge" id="toggle-sizing">
+              ${isFollow
+                ? `PTY ${viewCols}×35 · follow-active [F8]`
+                : `VIEW ${viewCols}×35 of ${sel.cols}×${sel.rows} · desktop-primary [F8]`}
+            </span>
+            ${clipped ? `
+              <span class="pan-ctrl">
+                &nbsp;pan:${state.panX}
+                <span class="pan-btn" id="pan-l">[◀]</span>
+                <span class="pan-btn" id="pan-r">[▶]</span>
+              </span>
+            ` : ''}
+          </span>
+        </div>
+        <div class="term-canvas-wrap">
+          <div class="term-lines">${linesHtml}</div>
+          ${clipped ? `<div class="term-clip-gutter">+${sel.cols - viewCols - state.panX} cols</div>` : ''}
+          <div class="term-input-row">
+            <span style="color:var(--cyan);font-weight:700">❯</span>
+            <input id="term-input" placeholder="Type to send terminal.input / Enter (F12 for cockpit bar)..." autocomplete="off" />
+          </div>
+          ${state.f12Open ? `
+            <div class="f12-overlay">
+              <span><b style="color:var(--cyan)">F12 COCKPIT ESCAPE</b> · terminal passthrough paused</span>
+              <span style="display:flex;gap:12px">
+                <span class="act-btn" id="f12-desk"><span class="k">[F1]</span> Desk</span>
+                <span class="act-btn" id="f12-tx"><span class="k">[F3]</span> Transcript</span>
+                <span class="act-btn" id="f12-size"><span class="k">[F8]</span> Toggle Sizing</span>
+                <span class="act-btn" id="f12-close"><span class="k">[Esc]</span> Resume</span>
+              </span>
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
+
+    document.getElementById('toggle-sizing').addEventListener('click', () => {
+      state.sizingPolicy = isFollow ? 'desktop-primary' : 'follow-active';
+      state.panX = 0;
+      state.lastEcho = `(terminal-attach #${sel.id} :sizing :${state.sizingPolicy})`;
+      render();
+    });
+    const pl = document.getElementById('pan-l');
+    const pr = document.getElementById('pan-r');
+    if (pl) pl.addEventListener('click', () => { state.panX = Math.max(0, state.panX - 12); render(); });
+    if (pr) pr.addEventListener('click', () => { state.panX = Math.min(40, state.panX + 12); render(); });
+
+    const ti = document.getElementById('term-input');
+    if (ti) {
+      ti.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && ti.value.trim()) {
+          const val = ti.value.trim();
+          sel.terminalLines.push({ col: 'cyan', t: `❯ ${val}` });
+          sel.terminalLines.push({ col: 'dim',  t: `  ⎿  sent via terminal.input (${val.length + 1} bytes -> ${sel.host})` });
+          state.lastEcho = `(terminal-input #${sel.id} "${val}\\r")`;
+          render();
+          const fresh = document.getElementById('term-input');
+          if (fresh) fresh.focus();
+        }
+      });
+    }
+
+    if (state.f12Open) {
+      document.getElementById('f12-desk').addEventListener('click', () => setRoom('desk'));
+      document.getElementById('f12-tx').addEventListener('click', () => setRoom('transcript'));
+      document.getElementById('f12-size').addEventListener('click', () => {
+        state.sizingPolicy = isFollow ? 'desktop-primary' : 'follow-active';
+        state.f12Open = false;
+        render();
+      });
+      document.getElementById('f12-close').addEventListener('click', () => { state.f12Open = false; render(); });
+    }
+  }
+
+  function renderTranscript() {
+    const sel = selectedAgent();
+    const turnsHtml = sel.transcript.map((tr, idx) => {
+      const cls = tr.role.toLowerCase();
+      if (tr.role === 'TOOL') {
+        return `
+          <div class="tx-turn">
+            <div class="tx-turn-rail tool">TOOL</div>
+            <div class="tx-turn-body">
+              <div class="tool-fold" data-fold="${idx}">
+                <span class="jtag">${idx + 1}</span>[${tr.open ? '−' : '+'}] ${esc(tr.summary)}
+              </div>
+              ${tr.open ? `<div class="tool-detail">${esc(tr.detail)}</div>` : ''}
+            </div>
+          </div>
+        `;
+      }
+      return `
+        <div class="tx-turn">
+          <div class="tx-turn-rail ${cls}">${tr.role}</div>
+          <div class="tx-turn-body">${esc(tr.text)}</div>
+        </div>
+      `;
+    }).join('');
+
+    mainArea.innerHTML = `
+      <div class="pane-full">
+        <div class="sec-hdr">
+          <span class="cyan">TRANSCRIPT READER · ${esc(sel.harness)} @ ${esc(sel.host)} :: ${esc(sel.space)}</span>
+          <span class="meta">transcript.tail · clean 128-col reflow · click [+] to expand tools</span>
+        </div>
+        <div class="scroll-body">
+          <div class="tx-reader">
+            ${turnsHtml}
+            ${sel.question ? `
+              <div class="prompt-card" style="margin-top:8px">
+                <div class="ptitle">${esc(sel.question.title)}</div>
+                <div class="pbody">${esc(sel.question.body)}</div>
+                <div class="opt-list" style="margin-top:6px">
+                  ${sel.question.options.map((o, i) => `
+                    <div class="opt-item ${o.rec ? 'rec' : ''}" data-tx-ans="${i}">
+                      <span class="okey">[${o.key}]</span> <span>${esc(o.label)}</span>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
+          </div>
+        </div>
+      </div>
+    `;
+
+    mainArea.querySelectorAll('[data-fold]').forEach(el => {
+      el.addEventListener('click', () => {
+        const i = Number(el.getAttribute('data-fold'));
+        sel.transcript[i].open = !sel.transcript[i].open;
+        render();
+      });
+    });
+    mainArea.querySelectorAll('[data-tx-ans]').forEach(el => {
+      el.addEventListener('click', () => answerQuestion(sel, Number(el.getAttribute('data-tx-ans'))));
+    });
+  }
+
+  function renderListener() {
+    const sel = selectedAgent();
+    const logHtml = state.replLog.map(entry => {
+      if (entry.kind === 'in') {
+        return `<div><span style="color:var(--cyan);font-weight:700">λ&gt; </span><span style="color:var(--fg-strong)">${esc(entry.t)}</span></div>`;
+      }
+      const c = entry.kind === 'fg' ? 'var(--fg)' : `var(--${entry.kind})`;
+      return `<div style="color:${c};padding-left:20px">${esc(entry.t)}</div>`;
+    }).join('');
+
+    const slots = [
+      ['CLASS', 'SIDE2-AGENT'],
+      ['ID', `#${sel.id}`],
+      ['HARNESS', `:${sel.harness.toUpperCase()}`],
+      ['HOST', `"${sel.host}"`],
+      ['SPACE', `"${sel.space}"`],
+      ['STATE', `:${sel.state.toUpperCase()}`],
+      ['PTY-SIZE', `${sel.cols}×${sel.rows}`],
+      ['SIZING', `:${state.sizingPolicy.toUpperCase()}`],
+      ['QUESTION', sel.question ? `#<PROMPT ${sel.question.prompt_id} ep:${sel.question.epoch}>` : 'NIL'],
+      ['SBCL-HEAP', '42 / 96 MiB'],
+    ];
+
+    mainArea.innerHTML = `
+      <div class="repl-wrap">
+        <div class="repl-main">
+          <div class="sec-hdr" style="margin:-8px -12px 6px; padding:5px 12px 4px">
+            <span class="cyan">CADRLET LISTENER (SBCL + glish)</span>
+            <span class="meta" style="cursor:pointer" id="toggle-insp">[${state.inspectorOpen ? 'hide' : 'show'} inspector]</span>
+          </div>
+          <div class="repl-log" id="repl-log">${logHtml}</div>
+          <div class="repl-in">
+            <span style="color:var(--cyan);font-weight:700">λ&gt;</span>
+            <input id="repl-input" placeholder="(blocked-agents), (format-table *agents*), (set-theme :paper), (help)..." autocomplete="off" />
+          </div>
+        </div>
+        ${state.inspectorOpen ? `
+          <div class="inspector-pane">
+            <div class="sec-hdr"><span>INSPECT *CURRENT*</span><span class="meta">CLOS</span></div>
+            <div class="scroll-body" style="padding:4px 0">
+              ${slots.map(([k, v]) => `<div class="slot-row"><span class="slot-k">${k}</span><span class="slot-v">${esc(v)}</span></div>`).join('')}
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `;
+
+    document.getElementById('toggle-insp').addEventListener('click', () => {
+      state.inspectorOpen = !state.inspectorOpen;
+      render();
+    });
+
+    const rlog = document.getElementById('repl-log');
+    if (rlog) rlog.scrollTop = rlog.scrollHeight;
+
+    const ri = document.getElementById('repl-input');
+    if (ri) {
+      ri.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && ri.value.trim()) {
+          const expr = ri.value.trim();
+          state.replLog.push({ kind: 'in', t: expr });
+          const res = evalCommand(expr);
+          if (res !== null) {
+            state.replLog.push({ kind: 'green', t: res });
+          }
+          render();
+          const fresh = document.getElementById('repl-input');
+          if (fresh) fresh.focus();
+        }
+      });
+    }
+  }
+
+  function renderNotebook() {
+    mainArea.innerHTML = `
+      <div class="pane-full">
+        <div class="sec-hdr">
+          <span class="cyan">NOTEBOOK · ~/notes/2026-12-14-eee-pc.md</span>
+          <span class="meta">offline-first · SilverBullet sync: queued · press Alt+A for blocked agent</span>
+        </div>
+        <div class="note-wrap">
+          <textarea class="note-editor" id="note-editor" spellcheck="false">${esc(state.noteText)}</textarea>
+        </div>
+      </div>
+    `;
+    const ne = document.getElementById('note-editor');
+    if (ne) {
+      ne.addEventListener('input', () => { state.noteText = ne.value; });
+    }
+  }
+
+  function asciiBar(pct, width = 20) {
+    const filled = Math.round((pct / 100) * width);
+    return '█'.repeat(filled) + '░'.repeat(Math.max(0, width - filled));
+  }
+
+  function renderField() {
+    const netOk = state.hosts.every(h => h.online);
+    mainArea.innerHTML = `
+      <div class="field-grid">
+        <div class="hw-col">
+          <div class="sec-hdr" style="margin:-10px -14px 4px;padding:5px 14px 4px">
+            <span class="cyan">EEE PC 900A HARDWARE</span>
+            <span class="meta">Alpine x86</span>
+          </div>
+          <div>
+            <div class="hw-kv"><span>CPU</span><span>Atom N270 1.6GHz · 46°C · load 0.12</span></div>
+            <div class="hw-kv"><span>Battery</span><span style="color:var(--green)">78% · 4.1 W · 3h 12m</span></div>
+            <div class="hw-kv"><span></span><span class="bar-ascii">${asciiBar(78)}</span></div>
+          </div>
+          <div>
+            <div class="hw-kv">
+              <span>Backlight</span>
+              <span>
+                <span class="act-btn" id="bl-down"><span class="k">[-]</span></span>
+                <b> ${state.brightness}% </b>
+                <span class="act-btn" id="bl-up"><span class="k">[+]</span></span>
+              </span>
+            </div>
+            <div class="hw-kv"><span></span><span class="bar-ascii">${asciiBar(state.brightness)}</span></div>
+          </div>
+          <div>
+            <div class="hw-kv"><span>RAM (1024 MiB)</span><span>138 MiB used (13%)</span></div>
+            <div class="hw-kv"><span></span><span class="bar-ascii">${asciiBar(14)}</span></div>
+            <div style="color:var(--dim);margin-top:4px;font-size:11.5px">
+              kernel+iwd 48M · kmscon 24M · sbcl 42M · ssh 6M · buf 18M
+            </div>
+          </div>
+          <div>
+            <div class="hw-kv"><span>Wi-Fi (ath5k)</span><span style="color:${netOk ? 'var(--green)' : 'var(--red)'}">${netOk ? 'watson-5g · -54 dBm' : 'LINK DOWN'}</span></div>
+            <div class="hw-kv"><span>Storage (noatime)</span><span>1.4 / 16 GiB · /tmp tmpfs</span></div>
+            <div class="hw-kv"><span>zram swap</span><span>0 / 384 MiB</span></div>
+          </div>
+        </div>
+        <div class="serial-col">
+          <div class="sec-hdr" style="margin:-10px -14px 8px;padding:5px 14px 4px">
+            <span class="amber">USB-SERIAL CONSOLE · /dev/ttyUSB0</span>
+            <span class="meta">115200 8N1 · Sun Ultra 25 OpenBoot</span>
+          </div>
+          <div class="serial-log" id="serial-log">${esc(state.serialLog.join('\n'))}</div>
+          <div class="term-input-row">
+            <span style="color:var(--amber);font-weight:700">ok</span>
+            <input id="serial-input" placeholder="Try: probe-scsi-all, banner, .version ..." autocomplete="off" />
+          </div>
+        </div>
+      </div>
+    `;
+
+    document.getElementById('bl-down').addEventListener('click', () => setBrightness(state.brightness - 10));
+    document.getElementById('bl-up').addEventListener('click', () => setBrightness(state.brightness + 10));
+
+    const si = document.getElementById('serial-input');
+    if (si) {
+      si.addEventListener('keydown', e => {
+        if (e.key === 'Enter' && si.value.trim()) {
+          const cmd = si.value.trim();
+          state.serialLog.push(`ok ${cmd}`);
+          if (cmd === 'banner') {
+            state.serialLog.push('Sun Ultra 25 Workstation · OpenBoot 4.25.9 · 2048 MB · MAC 00:14:4f:e2:bf:2e');
+          } else if (cmd === 'probe-scsi-all') {
+            state.serialLog.push('/pci@1e,600000/pci@0/pci@9/pci@0/scsi@1\nMPT Version 1.05, Firmware Version 1.08.03.00\n(no targets detected)');
+          } else {
+            state.serialLog.push(`${cmd} ?`);
+          }
+          render();
+          const fresh = document.getElementById('serial-input');
+          if (fresh) fresh.focus();
+        }
+      });
+    }
+  }
+
+  function renderBottomBar() {
+    bottomBar.classList.toggle('restart-mode', Boolean(state.restartCondition));
+
+    if (state.restartCondition) {
+      const rc = state.restartCondition;
+      bottomBar.innerHTML = `
+        <span style="color:var(--red);font-weight:700">! ${esc(rc.condition)} (${esc(rc.host)}: ${esc(rc.errno)})</span>
+        <span style="margin-left:auto;display:flex;gap:12px">
+          <span class="restart-btn" data-rst="retry"><b>[r]</b> Retry now</span>
+          <span class="restart-btn" data-rst="backoff"><b>[b]</b> Backoff</span>
+          <span class="restart-btn" data-rst="offline"><b>[o]</b> Work offline</span>
+          <span class="restart-btn" data-rst="inspect"><b>[i]</b> Inspect</span>
+        </span>
+      `;
+      bottomBar.querySelectorAll('[data-rst]').forEach(el => {
+        el.addEventListener('click', () => handleRestartChoice(el.getAttribute('data-rst')));
+      });
+      return;
+    }
+
+    if (state.interactorOpen) {
+      bottomBar.innerHTML = `
+        <span class="prompt-sym">λ&gt;</span>
+        <input id="interactor-input" value="${esc(state.interactorText)}" placeholder="theme paper | theme amber | brightness 60 | (blocked-agents) | restart" autocomplete="off" />
+        <span style="color:var(--dim)">[Enter] eval · [Esc] close</span>
+      `;
+      const inp = document.getElementById('interactor-input');
+      if (inp) {
+        inp.focus();
+        inp.addEventListener('input', () => { state.interactorText = inp.value; });
+        inp.addEventListener('keydown', e => {
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            state.interactorOpen = false;
+            state.interactorText = '';
+            render();
+          } else if (e.key === 'Enter') {
+            e.preventDefault();
+            const out = evalCommand(inp.value);
+            if (out) state.lastEcho = out.split('\n')[0].slice(0, 64);
+            state.interactorOpen = false;
+            state.interactorText = '';
+            render();
+          }
+        });
+      }
+      return;
+    }
+
+    if (state.room === 'terminal') {
+      bottomBar.innerHTML = `
+        <span class="prompt-sym">F2</span>
+        <div class="keybar-hints">
+          <span><b>PASSTHROUGH</b> all keys → side2d (terminal.key)</span>
+          <span><b>F1–F6</b> rooms</span>
+          <span><b>F8</b> sizing</span>
+          <span><b>F9</b> theme</span>
+          <span><b>F12</b> cockpit</span>
+        </div>
+        <span class="echo-lisp">${esc(state.lastEcho)}</span>
+      `;
+      return;
+    }
+
+    bottomBar.innerHTML = `
+      <span class="prompt-sym" id="open-interactor" style="cursor:pointer">λ&gt;</span>
+      <div class="keybar-hints" id="keybar-click" style="cursor:pointer">
+        <span><b>:</b> interactor</span>
+        <span><b>g</b> jump</span>
+        <span><b>a</b> next-blocked</span>
+        <span><b>j/k</b> select</span>
+        <span><b>F9</b> theme</span>
+      </div>
+      <span class="echo-lisp">${esc(state.lastEcho)}</span>
+    `;
+    const oi = document.getElementById('open-interactor');
+    const kc = document.getElementById('keybar-click');
+    const openFn = () => { state.interactorOpen = true; render(); };
+    if (oi) oi.addEventListener('click', openFn);
+    if (kc) kc.addEventListener('click', openFn);
+  }
+
+  function handleRestartChoice(choice) {
+    if (choice === 'retry') {
+      state.restartCondition = null;
+      state.hosts[0].online = true;
+      state.lastEcho = '(invoke-restart \'retry-connect) ; => :ONLINE (3ms)';
+    } else if (choice === 'backoff') {
+      state.restartCondition = null;
+      state.lastEcho = '(invoke-restart \'reconnect-backoff :delay 5)';
+    } else if (choice === 'offline') {
+      state.restartCondition = null;
+      state.lastEcho = '(invoke-restart \'work-offline)';
+      setRoom('notebook');
+      return;
+    } else if (choice === 'inspect') {
+      const cond = state.restartCondition;
+      state.restartCondition = null;
+      state.replLog.push({ kind: 'red', t: `#<SIDE2-DISCONNECTED host="${cond.host}" errno="${cond.errno}">` });
+      setRoom('listener');
+      return;
+    }
+    render();
+  }
+
+  function render() {
+    lcd.classList.toggle('jump-mode', state.jumpMode);
+    lcd.classList.toggle('matte', state.matte);
+    document.getElementById('btn-jump').classList.toggle('active', state.jumpMode);
+    document.getElementById('btn-restart').classList.toggle('active', Boolean(state.restartCondition));
+    document.getElementById('btn-matte').classList.toggle('active', state.matte);
+
+    renderTopBar();
+    if (state.room === 'desk') renderDesk();
+    else if (state.room === 'terminal') renderTerminal();
+    else if (state.room === 'transcript') renderTranscript();
+    else if (state.room === 'listener') renderListener();
+    else if (state.room === 'notebook') renderNotebook();
+    else if (state.room === 'field') renderField();
+    renderBottomBar();
+  }
+
+  /* ---- Global Keyboard Driver ---- */
+  window.addEventListener('keydown', e => {
+    const tag = (document.activeElement && document.activeElement.tagName || '').toLowerCase();
+    const typing = tag === 'input' || tag === 'textarea' || tag === 'select';
+
+    // Hardware function keys work EVERYWHERE (even inside F2 terminal or Notebook!)
+    if (e.key === 'F1') { e.preventDefault(); setRoom('desk'); return; }
+    if (e.key === 'F2') { e.preventDefault(); setRoom('terminal'); return; }
+    if (e.key === 'F3') { e.preventDefault(); setRoom('transcript'); return; }
+    if (e.key === 'F4') { e.preventDefault(); setRoom('listener'); return; }
+    if (e.key === 'F5') { e.preventDefault(); setRoom('notebook'); return; }
+    if (e.key === 'F6') { e.preventDefault(); setRoom('field'); return; }
+    if (e.key === 'F8') {
+      e.preventDefault();
+      state.sizingPolicy = state.sizingPolicy === 'desktop-primary' ? 'follow-active' : 'desktop-primary';
+      state.panX = 0;
+      state.lastEcho = `(set-sizing :${state.sizingPolicy})`;
+      render();
+      return;
+    }
+    if (e.key === 'F9') { e.preventDefault(); cycleTheme(); return; }
+    if (e.key === 'F12' && state.room === 'terminal') {
+      e.preventDefault();
+      state.f12Open = !state.f12Open;
+      render();
+      return;
+    }
+
+    // Interrupt-and-return chords work everywhere
+    if (e.altKey && (e.key === 'a' || e.key === 'A')) {
+      e.preventDefault();
+      jumpNextBlocked();
+      return;
+    }
+    if (e.altKey && e.key === ';') {
+      e.preventDefault();
+      returnFromInterrupt();
+      return;
+    }
+
+    if (typing) return;
+
+    // Restart strip keys
+    if (state.restartCondition) {
+      if (e.key === 'r') { e.preventDefault(); handleRestartChoice('retry'); return; }
+      if (e.key === 'b') { e.preventDefault(); handleRestartChoice('backoff'); return; }
+      if (e.key === 'o') { e.preventDefault(); handleRestartChoice('offline'); return; }
+      if (e.key === 'i') { e.preventDefault(); handleRestartChoice('inspect'); return; }
+    }
+
+    // Jump label dispatch
+    if (state.jumpMode) {
+      e.preventDefault();
+      if (e.key === 'Escape') { state.jumpMode = false; render(); return; }
+      const hit = state.agents.find(a => a.jump === e.key);
+      if (hit && state.room === 'desk') {
+        state.selectedAgentId = hit.id;
+        state.jumpMode = false;
+        state.lastEcho = `(select-agent #${hit.id})`;
+        render();
+        return;
+      }
+      if (state.room === 'desk') {
+        if (e.key === 't') { setRoom('terminal'); return; }
+        if (e.key === 'r') { setRoom('transcript'); return; }
+        if (e.key === 'i') { state.inspectorOpen = true; setRoom('listener'); return; }
+        if (e.key === 'n') { state.newAgentDrawer = true; state.jumpMode = false; render(); return; }
+        const num = parseInt(e.key, 10);
+        if (num >= 1 && num <= 9 && selectedAgent().question) {
+          answerQuestion(selectedAgent(), num - 1);
+          return;
+        }
+      }
+      if (state.room === 'transcript') {
+        const idx = parseInt(e.key, 10) - 1;
+        const sel = selectedAgent();
+        if (sel.transcript[idx] && sel.transcript[idx].role === 'TOOL') {
+          sel.transcript[idx].open = !sel.transcript[idx].open;
+          state.jumpMode = false;
+          render();
+          return;
+        }
+      }
+      state.jumpMode = false;
+      render();
+      return;
+    }
+
+    // Navigation mode keys
+    if (e.key === ':') { e.preventDefault(); state.interactorOpen = true; render(); return; }
+    if (e.key === 'g' && state.room !== 'terminal') { e.preventDefault(); state.jumpMode = true; render(); return; }
+    if (e.key === 'a' && state.room !== 'terminal') { e.preventDefault(); jumpNextBlocked(); return; }
+    if (e.key === 'Escape') {
+      if (state.f12Open) { state.f12Open = false; render(); return; }
+      if (state.newAgentDrawer) { state.newAgentDrawer = false; render(); return; }
+    }
+
+    if (state.room === 'desk') {
+      const idx = state.agents.findIndex(a => a.id === state.selectedAgentId);
+      if (e.key === 'j' || e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.selectedAgentId = state.agents[(idx + 1) % state.agents.length].id;
+        render();
+      } else if (e.key === 'k' || e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.selectedAgentId = state.agents[(idx - 1 + state.agents.length) % state.agents.length].id;
+        render();
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        setRoom('terminal');
+      } else if (e.key === 'v') {
+        e.preventDefault();
+        setRoom('transcript');
+      } else if (e.key === 'i') {
+        e.preventDefault();
+        state.inspectorOpen = true;
+        setRoom('listener');
+      } else if (e.key === 'n') {
+        e.preventDefault();
+        state.newAgentDrawer = !state.newAgentDrawer;
+        render();
+      } else if (e.key >= '1' && e.key <= '9') {
+        const sel = selectedAgent();
+        if (sel.question) {
+          e.preventDefault();
+          answerQuestion(sel, parseInt(e.key, 10) - 1);
+        }
+      }
+    } else if (state.room === 'terminal' && e.shiftKey) {
+      if (e.key === 'ArrowRight') { e.preventDefault(); state.panX = Math.min(40, state.panX + 12); render(); }
+      if (e.key === 'ArrowLeft')  { e.preventDefault(); state.panX = Math.max(0, state.panX - 12); render(); }
+    } else if (state.room === 'field') {
+      if (e.key === '[') { e.preventDefault(); setBrightness(state.brightness - 10); }
+      if (e.key === ']') { e.preventDefault(); setBrightness(state.brightness + 10); }
+    }
+  });
+
+  /* ---- External Toolbar Wiring ---- */
+  document.querySelectorAll('[data-set-theme]').forEach(btn => {
+    btn.addEventListener('click', () => setTheme(btn.getAttribute('data-set-theme')));
+  });
+  document.querySelectorAll('[data-set-density]').forEach(btn => {
+    btn.addEventListener('click', () => setDensity(btn.getAttribute('data-set-density')));
+  });
+  document.getElementById('btn-jump').addEventListener('click', () => {
+    state.jumpMode = !state.jumpMode;
+    render();
+  });
+  document.getElementById('btn-restart').addEventListener('click', triggerRestartDemo);
+  document.getElementById('btn-matte').addEventListener('click', () => {
+    state.matte = !state.matte;
+    render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

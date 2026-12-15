@@ -1,0 +1,8 @@
+# Build outputs & SBCL artifacts
+build/
+*.fasl
+*.lx32fsl
+*.lx64fsl
+*.core
+*~
+.DS_Store
