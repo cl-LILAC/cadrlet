@@ -155,6 +155,31 @@
     (sort-agents! st)
     (check "stable-focus-after-resort"
            (eq (current-agent app) target)))
+  ;; Verify agy + codex JSONL transcript parsers
+  (let ((agy-a (make-instance 'side2-agent :host "h" :session-id 901)))
+    (parse-jsonl-chunk
+     agy-a
+     (format nil "~A~%~A~%~A~%"
+             "{\"type\":\"USER_INPUT\",\"content\":\"<USER_REQUEST>\\nHello Eee PC\\n</USER_REQUEST>\"}"
+             "{\"type\":\"PLANNER_RESPONSE\",\"tool_calls\":[{\"name\":\"read_file\",\"args\":{\"Path\":\"a\"}}]}"
+             "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"All set!\"}"))
+    (check "parse-agy-3-turns"
+           (and (= (length (agent-tx-turns agy-a)) 3)
+                (string= (transcript-turn-role (first (agent-tx-turns agy-a))) "USER")
+                (string= (transcript-turn-summary (first (agent-tx-turns agy-a))) "Hello Eee PC")
+                (string= (transcript-turn-role (second (agent-tx-turns agy-a))) "TOOL")
+                (string= (transcript-turn-role (third (agent-tx-turns agy-a))) "ASST"))))
+  (let ((cdx-a (make-instance 'side2-agent :host "h" :session-id 902)))
+    (parse-jsonl-chunk
+     cdx-a
+     (format nil "~A~%~A~%~A~%"
+             "{\"type\":\"session_meta\",\"payload\":{\"cwd\":\"/tmp\"}}"
+             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Fix bug\"}]}}"
+             "{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"name\":\"exec\",\"arguments\":\"ls\"}}"))
+    (check "parse-codex-2-turns"
+           (and (= (length (agent-tx-turns cdx-a)) 2)
+                (string= (transcript-turn-role (first (agent-tx-turns cdx-a))) "USER")
+                (string= (transcript-turn-role (second (agent-tx-turns cdx-a))) "TOOL"))))
   ;; Overlays: jump-mode, interactor-open, restart-cond, f12-open
   (setf (app-room app) :desk (app-jump-mode app) t (app-interactor-open app) t)
   (check "render-overlays-1" (progn (render-desk app) (render-bottom-bar app) t))

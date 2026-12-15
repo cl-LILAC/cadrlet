@@ -213,8 +213,34 @@
 
 (declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach))
 
+(defun strip-xml-tag (s tag)
+  (let* ((open-t (format nil "<~A>" tag))
+         (close-t (format nil "</~A>" tag))
+         (p1 (search open-t s))
+         (p2 (search close-t s)))
+    (if (and p1 p2 (> p2 p1))
+        (string-trim '(#\Space #\Tab #\Newline #\Return)
+                     (subseq s (+ p1 (length open-t)) p2))
+        s)))
+
+(defun extract-text-parts (content)
+  "Extract readable text from Claude/Codex content (string or vector of blocks)."
+  (cond
+    ((stringp content) content)
+    ((vectorp content)
+     (with-output-to-string (out)
+       (loop for part across content do
+         (when (hash-table-p part)
+           (let ((pt (or (jget part "type") ""))
+                 (tx (jget part "text")))
+             (when (and (stringp tx) (> (length tx) 0)
+                        (member pt '("text" "input_text" "output_text" "") :test #'string=))
+               (write-string tx out)
+               (terpri out)))))))
+    (t "")))
+
 (defun parse-jsonl-chunk (agent chunk-str)
-  "Best-effort parser turning Claude/Codex/Agy JSONL transcript lines into TRANSCRIPT-TURN objects."
+  "Parse Claude Code, Codex, and Antigravity (agy) JSONL transcript lines into TRANSCRIPT-TURN objects."
   (let ((turns nil))
     (with-input-from-string (in chunk-str)
       (loop for line = (read-line in nil nil)
@@ -223,51 +249,109 @@
                 (when (> (length trimmed) 1)
                   (let ((obj (ignore-errors (json-parse trimmed))))
                     (when (hash-table-p obj)
-                      (let* ((role-raw (or (jget obj "role")
-                                           (jget obj "type")
-                                           (and (hash-table-p (jget obj "message"))
-                                                (jget (jget obj "message") "role"))
-                                           ""))
-                             (msg (jget obj "message"))
-                             (content (or (and (hash-table-p msg) (jget msg "content"))
-                                          (jget obj "content")
-                                          (jget obj "text")
-                                          (jget obj "summary"))))
+                      (let ((top-type (or (jget obj "type") "")))
                         (cond
-                          ((stringp content)
-                           (when (> (length content) 0)
-                             (push (make-transcript-turn
-                                    :role (cond ((search "user" role-raw :test #'char-equal) "USER")
-                                                ((search "tool" role-raw :test #'char-equal) "TOOL")
-                                                (t "ASST"))
-                                    :summary content
-                                    :detail content)
-                                   turns)))
-                          ((vectorp content)
-                           (loop for part across content do
-                             (when (hash-table-p part)
-                               (let ((pt (or (jget part "type") "")))
+                          ;; --- Antigravity (agy) ---
+                          ((string= top-type "USER_INPUT")
+                           (let ((tx (strip-xml-tag (or (jget obj "content") "") "USER_REQUEST")))
+                             (when (> (length tx) 0)
+                               (push (make-transcript-turn :role "USER" :summary tx :detail tx) turns))))
+                          ((string= top-type "PLANNER_RESPONSE")
+                           (let ((tx (or (jget obj "content") ""))
+                                 (tcs (jget obj "tool_calls")))
+                             (when (and (stringp tx) (> (length (string-trim '(#\Space #\Newline) tx)) 0))
+                               (push (make-transcript-turn :role "ASST" :summary tx :detail tx) turns))
+                             (when (and (vectorp tcs) (> (length tcs) 0))
+                               (let* ((names (loop for tc across tcs
+                                                   when (hash-table-p tc)
+                                                     collect (or (jget tc "name") "tool")))
+                                      (summary (format nil "~{~A~^, ~}" names))
+                                      (detail (json-stringify tcs)))
+                                 (push (make-transcript-turn
+                                        :role "TOOL"
+                                        :summary summary
+                                        :detail (subseq detail 0 (min 2000 (length detail)))
+                                        :open nil)
+                                       turns)))))
+                          ((member top-type '("SYSTEM_MESSAGE" "GENERIC" "session_meta" "world_state"
+                                              "turn_context" "event_msg" "token_usage_record"
+                                              "file-history-snapshot" "api-request" "api-request-blob")
+                                   :test #'string=)
+                           nil)
+
+                          ;; --- Codex ---
+                          ((string= top-type "response_item")
+                           (let ((pl (jget obj "payload")))
+                             (when (hash-table-p pl)
+                               (let ((pt (or (jget pl "type") ""))
+                                     (role (or (jget pl "role") "")))
                                  (cond
-                                   ((string= pt "text")
-                                    (let ((tx (or (jget part "text") "")))
-                                      (when (> (length tx) 0)
+                                   ((and (string= pt "message")
+                                         (not (string= role "developer")))
+                                    (let ((tx (string-trim '(#\Space #\Tab #\Newline #\Return)
+                                                           (extract-text-parts (jget pl "content")))))
+                                      (when (and (> (length tx) 0)
+                                                 (not (search "<environment_context>" tx))
+                                                 (not (search "# AGENTS" tx)))
                                         (push (make-transcript-turn
-                                               :role (if (search "user" role-raw :test #'char-equal) "USER" "ASST")
+                                               :role (if (string= role "user") "USER" "ASST")
                                                :summary tx :detail tx)
                                               turns))))
-                                   ((or (string= pt "tool_use") (string= pt "tool_result"))
-                                    (let ((nm (or (jget part "name") pt))
-                                          (dt (json-stringify (or (jget part "input") (jget part "content") ""))))
+                                   ((or (string= pt "function_call") (string= pt "custom_tool_call"))
+                                    (let* ((nm (or (jget pl "name") pt))
+                                           (dt (or (jget pl "arguments") (jget pl "input") "")))
                                       (push (make-transcript-turn
                                              :role "TOOL"
-                                             :summary (format nil "~A (~D chars)" nm (length dt))
-                                             :detail dt :open nil)
-                                            turns))))))))))))))))
+                                             :summary (format nil "~A (~D chars)" nm (length (princ-to-string dt)))
+                                             :detail (let ((s (princ-to-string dt)))
+                                                       (subseq s 0 (min 2000 (length s))))
+                                             :open nil)
+                                            turns))))))))
+
+                          ;; --- Claude Code (and generic fallback) ---
+                          ((and (not (truthy-json (jget obj "isSidechain")))
+                                (not (truthy-json (jget obj "isMeta"))))
+                           (let* ((msg (jget obj "message"))
+                                  (role-raw (or (and (hash-table-p msg) (jget msg "role"))
+                                                (jget obj "role")
+                                                top-type))
+                                  (content (or (and (hash-table-p msg) (jget msg "content"))
+                                               (jget obj "content")
+                                               (jget obj "text"))))
+                             (cond
+                               ((stringp content)
+                                (let ((tx (string-trim '(#\Space #\Tab #\Newline #\Return) content)))
+                                  (when (> (length tx) 0)
+                                    (push (make-transcript-turn
+                                           :role (if (search "user" role-raw :test #'char-equal) "USER" "ASST")
+                                           :summary tx :detail tx)
+                                          turns))))
+                               ((vectorp content)
+                                (loop for part across content do
+                                  (when (hash-table-p part)
+                                    (let ((pt (or (jget part "type") "")))
+                                      (cond
+                                        ((string= pt "text")
+                                         (let ((tx (string-trim '(#\Space #\Newline) (or (jget part "text") ""))))
+                                           (when (> (length tx) 0)
+                                             (push (make-transcript-turn
+                                                    :role (if (search "user" role-raw :test #'char-equal) "USER" "ASST")
+                                                    :summary tx :detail tx)
+                                                   turns))))
+                                        ((string= pt "tool_use")
+                                         (let* ((nm (or (jget part "name") "tool"))
+                                                (dt (json-stringify (or (jget part "input") ""))))
+                                           (push (make-transcript-turn
+                                                  :role "TOOL"
+                                                  :summary (format nil "~A (~D chars)" nm (length dt))
+                                                  :detail (subseq dt 0 (min 2000 (length dt)))
+                                                  :open nil)
+                                                 turns)))))))))))))))))))
     (when turns
       (setf (agent-tx-turns agent)
             (let ((all (append (agent-tx-turns agent) (nreverse turns))))
-              (if (> (length all) 120)
-                  (subseq all (- (length all) 120))
+              (if (> (length all) 160)
+                  (subseq all (- (length all) 160))
                   all))))))
 
 (defun handle-side2-message (store msg)
@@ -403,10 +487,14 @@
            ((string= req-name "transcript.tail")
             (when (and ctx (hash-table-p res))
               (let ((data (jget res "data" ""))
-                    (next-off (jget res "next_offset" 0)))
+                    (next-off (jget res "next_offset" 0))
+                    (fsize (jget res "file_size" 0)))
                 (setf (agent-tx-offset ctx) next-off)
                 (when (> (length data) 0)
-                  (parse-jsonl-chunk ctx data)))))
+                  (parse-jsonl-chunk ctx data))
+                ;; Keep catching up automatically if more bytes remain in transcript
+                (when (and (> fsize next-off) (> (length data) 0))
+                  (send-transcript-tail store ctx)))))
            ((string= req-name "inbox.list")
             (let ((host (store-server-host store))
                   (terms (and (hash-table-p res) (jget res "terminals")))

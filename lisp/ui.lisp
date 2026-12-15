@@ -31,6 +31,7 @@
    (pan-x            :initform 0     :accessor app-pan-x)
    (tx-scroll        :initform 0     :accessor app-tx-scroll)
    (tx-selected      :initform 0     :accessor app-tx-selected)
+   (tx-follow        :initform t     :accessor app-tx-follow)
    ;; F4 Listener state
    (repl-input       :initform ""    :accessor app-repl-input)
    (repl-log         :initform nil   :accessor app-repl-log)
@@ -260,6 +261,7 @@
          (setf (app-pan-x app) 0)
          (send-terminal-attach st a (cell-grid-cols g) (max 10 (- (cell-grid-rows g) 3)))))
       (:transcript
+       (setf (app-tx-follow app) t)
        (when (and a (store-ws st) (ws-client-connected (store-ws st)))
          (if (agent-tx-path a)
              (send-transcript-tail st a)
@@ -668,8 +670,43 @@
                         amber (theme-color th :bar) 0 (- cols 27))))))))
 
 ;;; ============================================================================
-;;; Room F3: Reflowed Transcript Reader (128-col clean reading)
+;;; Room F3: Reflowed Transcript Reader (128-col smooth-scrolling reading view)
 ;;; ============================================================================
+
+(defun build-transcript-display-lines (turns body-w)
+  "Flatten TURNS into display rows: (turn-idx kind role-label text)."
+  (let ((rows nil))
+    (loop for tr in turns for ti from 0 do
+      (let ((role (transcript-turn-role tr)))
+        (if (string= role "TOOL")
+            (progn
+              (push (list ti :tool-hdr "TOOL"
+                          (format nil "[~A] ~A"
+                                  (if (transcript-turn-open tr) "-" "+")
+                                  (transcript-turn-summary tr)))
+                    rows)
+              (when (transcript-turn-open tr)
+                (dolist (dln (wrap-text (transcript-turn-detail tr) (max 16 (- body-w 2))))
+                  (push (list ti :tool-body "" dln) rows))))
+            (loop for ln in (wrap-text (transcript-turn-summary tr) body-w) for li from 0 do
+              (push (list ti :msg (if (zerop li) role "") ln) rows))))
+      (push (list ti :blank "" "") rows))
+    (coerce (nreverse rows) 'vector)))
+
+(defun tx-jump-turn (app delta)
+  (let* ((a (current-agent app))
+         (turns (when a (agent-tx-turns a)))
+         (g (app-grid app))
+         (body-w (max 20 (- (cell-grid-cols g) 12))))
+    (when turns
+      (let* ((dlines (build-transcript-display-lines turns body-w))
+             (n (length turns))
+             (next-ti (max 0 (min (1- n) (+ (app-tx-selected app) delta))))
+             (line-pos (position next-ti dlines :key #'first)))
+        (setf (app-tx-selected app) next-ti
+              (app-tx-follow app) nil
+              (app-tx-scroll app) (or line-pos 0)
+              (app-dirty app) t)))))
 
 (defun render-transcript (app)
   (let* ((g (app-grid app))
@@ -685,60 +722,72 @@
          (rule (theme-color th :rule))
          (cyan (theme-color th :cyan))
          (green (theme-color th :green))
-         (a (current-agent app)))
-    (grid-put g 1 2
-              (if a
-                  (format nil "TRANSCRIPT · ~A @ ~A :: ~A"
-                          (agent-harness a) (agent-host a)
-                          (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a)))
-                  "TRANSCRIPT READER")
-              cyan bg +attr-bold+ (- cols 32))
-    (grid-put g 1 (max 30 (- cols 30)) "j/k nav  Space fold  r tail" dim bg)
+         (a (current-agent app))
+         (turns (when a (agent-tx-turns a)))
+         (body-w (max 20 (- cols 12)))
+         (avail (max 1 (- rows 4))))
     (grid-hline g 2 0 cols rule bg)
-    (if (null a)
-        (grid-put g 4 2 "No agent selected." dim bg)
-        (let* ((turns (agent-tx-turns a))
-               (body-w (max 20 (- cols 12))))
-          (if (null turns)
-              (grid-put g 4 2 "No transcript turns loaded yet. Press [r] to request transcript.find/tail." dim bg)
-              (let ((y 3)
-                    (sel-i (max 0 (min (1- (length turns)) (app-tx-selected app)))))
-                (setf (app-tx-selected app) sel-i)
-                (loop for tr in (nthcdr (min (app-tx-scroll app) (max 0 (1- (length turns)))) turns)
-                      for ti from (app-tx-scroll app)
-                      while (< y (1- rows)) do
-                        (let* ((is-sel (= ti sel-i))
-                               (role (transcript-turn-role tr))
-                               (rc (cond ((string= role "USER") green)
-                                         ((string= role "ASST") cyan)
-                                         (t dim)))
-                               (rbg (if is-sel sel-bg bg)))
-                          (if (string= role "TOOL")
-                              (progn
-                                (grid-fill g y 0 cols rbg dim)
-                                (grid-put g y 2 "TOOL" dim rbg +attr-bold+)
-                                (grid-put g y 8 "│" rule rbg)
-                                (grid-put g y 10
-                                          (format nil "[~A] ~A"
-                                                  (if (transcript-turn-open tr) "-" "+")
-                                                  (transcript-turn-summary tr))
-                                          (if is-sel fg-s dim) rbg 0 body-w)
-                                (incf y)
-                                (when (and (transcript-turn-open tr) (< y (1- rows)))
-                                  (dolist (dln (wrap-text (transcript-turn-detail tr) (- body-w 2)))
-                                    (when (< y (1- rows))
-                                      (grid-fill g y 10 (- cols 11) bg2 dim)
-                                      (grid-put g y 11 dln dim bg2 0 (- body-w 2))
-                                      (incf y)))))
-                              (let ((wlines (wrap-text (transcript-turn-summary tr) body-w)))
-                                (loop for ln in wlines for li from 0
-                                      while (< y (1- rows)) do
-                                        (when is-sel (grid-fill g y 0 cols rbg fg))
-                                        (when (zerop li) (grid-put g y 2 role rc rbg +attr-bold+))
-                                        (grid-put g y 8 "│" rule rbg)
-                                        (grid-put g y 10 ln (if is-sel fg-s fg) rbg 0 body-w)
-                                        (incf y))))
-                          (incf y)))))))))
+    (cond
+      ((null a)
+       (grid-put g 1 2 "TRANSCRIPT READER" cyan bg +attr-bold+)
+       (grid-put g 4 2 "No agent selected. Press F1 Desk or / Fuzzy Picker." dim bg))
+      ((null turns)
+       (grid-put g 1 2
+                 (format nil "TRANSCRIPT · ~A @ ~A :: ~A"
+                         (agent-harness a) (agent-host a)
+                         (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a)))
+                 cyan bg +attr-bold+ (- cols 36))
+       (grid-put g 1 (max 30 (- cols 34)) "r retry tail  F2 attach terminal" dim bg)
+       (grid-put g 4 2 "No transcript turns found for this session yet." dim bg)
+       (grid-put g 6 2 "(Plain shells have no agent transcript; for claude/codex/agy press [r] to refresh.)" dim bg 0 (- cols 4)))
+      (t
+       (let* ((dlines (build-transcript-display-lines turns body-w))
+              (total (length dlines))
+              (max-scr (max 0 (- total avail)))
+              (scr (if (app-tx-follow app)
+                       max-scr
+                       (max 0 (min max-scr (app-tx-scroll app)))))
+              (pct (if (zerop max-scr) 100 (round (* 100.0 (/ scr max-scr))))))
+         (setf (app-tx-scroll app) scr)
+         ;; Keep tx-selected in sync with visible viewport when scrolling
+         (when (< scr total)
+           (let ((top-ti (first (aref dlines scr)))
+                 (bot-ti (first (aref dlines (min (1- total) (+ scr avail -1))))))
+             (when (or (< (app-tx-selected app) top-ti) (> (app-tx-selected app) bot-ti))
+               (setf (app-tx-selected app) (if (app-tx-follow app) bot-ti top-ti)))))
+         (let ((hdr (format nil "LOG · ~A@~A :: ~A (~D turns · ~D%~A)"
+                            (agent-harness a) (agent-host a)
+                            (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a))
+                            (length turns) pct (if (app-tx-follow app) " FOLLOW" "")))
+               (hint "j/k scroll  n/p turn  Space fold  G end  r tail"))
+           (grid-put g 1 2 hdr cyan bg +attr-bold+ (max 12 (- cols (length hint) 4)))
+           (grid-put g 1 (max 2 (- cols (length hint) 1)) hint dim bg))
+         (let ((sel-i (app-tx-selected app)))
+           (loop for vy below avail
+                 for li = (+ scr vy)
+                 for y = (+ 3 vy)
+                 while (< li total) do
+                   (destructuring-bind (ti kind rlbl text) (aref dlines li)
+                     (let* ((is-sel (= ti sel-i))
+                            (rbg (cond ((eq kind :tool-body) bg2)
+                                       ((and is-sel (not (eq kind :blank))) sel-bg)
+                                       (t bg)))
+                            (rc (cond ((string= rlbl "USER") green)
+                                      ((string= rlbl "ASST") cyan)
+                                      (t dim))))
+                       (unless (eq kind :blank)
+                         (when (or is-sel (eq kind :tool-body))
+                           (grid-fill g y 0 cols rbg fg))
+                         (when (> (length rlbl) 0)
+                           (grid-put g y 2 rlbl rc rbg +attr-bold+))
+                         (grid-put g y 8 "│" rule rbg)
+                         (grid-put g y (if (eq kind :tool-body) 11 10)
+                                   text
+                                   (cond ((eq kind :tool-body) dim)
+                                         ((eq kind :tool-hdr) (if is-sel fg-s dim))
+                                         (is-sel fg-s)
+                                         (t fg))
+                                   rbg 0 (if (eq kind :tool-body) (- body-w 2) body-w))))))))))))
 
 ;;; ============================================================================
 ;;; Room F4: Live SBCL Listener + CLOS Object Inspector
@@ -1056,17 +1105,19 @@
           "  Press F1-F7 to switch rooms directly, or F12 to pop the escape overlay."))
    (cons "5. F3 Transcript Reader (LOG)"
          (list
-          "F3 LOG streams the agent's structured JSONL transcript via transcript.find"
-          "and transcript.tail, reflowing every paragraph cleanly to your screen width."
-          "Often far more readable on an 8.9\" panel than a wide desktop PTY!"
+          "F3 LOG is your clean reading view of an agent's conversation (claude/codex/agy)."
+          "While F2 TERM shows the raw live PTY, F3 LOG parses the agent's JSONL transcript"
+          "and reflows every reply cleanly to 128 columns — opening pinned to the latest reply."
           ""
           "KEYS IN F3 LOG:"
-          "  j / k      Move between turns (USER / ASST / TOOL)"
+          "  j / k      Scroll smoothly down / up line by line (or Down / Up arrows)"
+          "  PgDn/PgUp  Scroll a full page at a time"
+          "  n / p      Jump to the next / previous conversation turn"
+          "  t / Home   Jump to the top of the loaded transcript"
+          "  G / End    Jump to the bottom (latest reply) and re-enable FOLLOW mode"
           "  Space      Expand [+] or collapse [-] a TOOL turn's details"
-          "  Enter      Same as Space on a TOOL turn"
-          "  r          Fetch new lines via transcript.tail (or retry transcript.find)"
-          "  F2         Switch straight to live attached terminal for this agent"
-          "  F1         Return to Desk"))
+          "  r          Fetch new lines via transcript.tail"
+          "  F2         Jump back to F2 Term to type your reply"))
    (cons "6. F4 Lisp Listener & Interactor"
          (list
           "F4 LISP is a real live SBCL Common Lisp REPL running inside the cockpit."
@@ -1639,14 +1690,31 @@
     ((eq (app-room app) :transcript)
      (let* ((a (current-agent app))
             (turns (when a (agent-tx-turns a)))
-            (n (length turns)))
+            (n (length turns))
+            (page (max 4 (- (cell-grid-rows (app-grid app)) 6))))
        (cond
          ((or (eql key #\j) (eq key :down))
-          (when (> n 0)
-            (setf (app-tx-selected app) (min (1- n) (1+ (app-tx-selected app))) (app-dirty app) t)))
+          (setf (app-tx-follow app) nil
+                (app-tx-scroll app) (1+ (app-tx-scroll app))
+                (app-dirty app) t))
          ((or (eql key #\k) (eq key :up))
-          (when (> n 0)
-            (setf (app-tx-selected app) (max 0 (1- (app-tx-selected app))) (app-dirty app) t)))
+          (setf (app-tx-follow app) nil
+                (app-tx-scroll app) (max 0 (1- (app-tx-scroll app)))
+                (app-dirty app) t))
+         ((eq key :pgdn)
+          (setf (app-tx-follow app) nil
+                (app-tx-scroll app) (+ (app-tx-scroll app) page)
+                (app-dirty app) t))
+         ((eq key :pgup)
+          (setf (app-tx-follow app) nil
+                (app-tx-scroll app) (max 0 (- (app-tx-scroll app) page))
+                (app-dirty app) t))
+         ((or (eql key #\n) (eql key #\])) (tx-jump-turn app 1))
+         ((or (eql key #\p) (eql key #\[)) (tx-jump-turn app -1))
+         ((or (eql key #\t) (eq key :home))
+          (setf (app-tx-follow app) nil (app-tx-scroll app) 0 (app-tx-selected app) 0 (app-dirty app) t))
+         ((or (eql key #\G) (eq key :end))
+          (setf (app-tx-follow app) t (app-dirty app) t))
          ((or (eql key #\Space) (eq key :enter))
           (when (and turns (< (app-tx-selected app) n))
             (let ((tr (nth (app-tx-selected app) turns)))
