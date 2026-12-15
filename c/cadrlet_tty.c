@@ -1,0 +1,264 @@
+#define _POSIX_C_SOURCE 200809L
+
+#include "cadrlet_tty.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <termios.h>
+#include <time.h>
+#include <unistd.h>
+
+static struct termios g_saved_termios;
+static int g_termios_saved = 0;
+static int g_sig_pipe[2] = {-1, -1};
+
+static void sig_handler(int sig) {
+    int saved = errno;
+    uint8_t tag = 0;
+    if (sig == SIGWINCH) tag = CADRLET_SIG_WINCH;
+    else if (sig == SIGINT) tag = CADRLET_SIG_INT;
+    else if (sig == SIGTERM) tag = CADRLET_SIG_TERM;
+    if (tag && g_sig_pipe[1] >= 0) {
+        ssize_t unused = write(g_sig_pipe[1], &tag, 1);
+        (void)unused;
+    }
+    errno = saved;
+}
+
+int cadrlet_isatty(int fd) {
+    return isatty(fd) ? 1 : 0;
+}
+
+int cadrlet_tty_enter_raw(int fd) {
+    struct termios raw;
+    if (tcgetattr(fd, &g_saved_termios) < 0) return -1;
+    g_termios_saved = 1;
+    raw = g_saved_termios;
+    raw.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    raw.c_oflag &= (tcflag_t)~(OPOST);
+    raw.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    raw.c_cflag &= (tcflag_t)~(CSIZE | PARENB);
+    raw.c_cflag |= CS8;
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    if (tcsetattr(fd, TCSAFLUSH, &raw) < 0) return -1;
+    return 0;
+}
+
+int cadrlet_tty_leave_raw(int fd) {
+    if (!g_termios_saved) return 0;
+    g_termios_saved = 0;
+    return tcsetattr(fd, TCSAFLUSH, &g_saved_termios) < 0 ? -1 : 0;
+}
+
+int cadrlet_tty_size(int fd, int *out_rows, int *out_cols) {
+    struct winsize ws;
+    memset(&ws, 0, sizeof(ws));
+    if (ioctl(fd, TIOCGWINSZ, &ws) < 0) return -1;
+    if (out_rows) *out_rows = ws.ws_row > 0 ? (int)ws.ws_row : 37;
+    if (out_cols) *out_cols = ws.ws_col > 0 ? (int)ws.ws_col : 128;
+    return 0;
+}
+
+int cadrlet_signals_init(void) {
+    struct sigaction sa;
+    if (g_sig_pipe[0] >= 0) return 0;
+    if (pipe(g_sig_pipe) < 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        int fl = fcntl(g_sig_pipe[i], F_GETFL, 0);
+        if (fl >= 0) (void)fcntl(g_sig_pipe[i], F_SETFL, fl | O_NONBLOCK);
+        int fdfl = fcntl(g_sig_pipe[i], F_GETFD, 0);
+        if (fdfl >= 0) (void)fcntl(g_sig_pipe[i], F_SETFD, fdfl | FD_CLOEXEC);
+    }
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = sig_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    (void)sigaction(SIGWINCH, &sa, NULL);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)signal(SIGPIPE, SIG_IGN);
+    return 0;
+}
+
+int cadrlet_signal_fd(void) {
+    return g_sig_pipe[0];
+}
+
+int cadrlet_signal_drain(uint8_t *buf, int cap) {
+    if (g_sig_pipe[0] < 0 || cap <= 0) return 0;
+    ssize_t n = read(g_sig_pipe[0], buf, (size_t)cap);
+    if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+    return (int)n;
+}
+
+int cadrlet_set_nonblock(int fd, int enable) {
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0) return -1;
+    if (enable) fl |= O_NONBLOCK;
+    else fl &= ~O_NONBLOCK;
+    return fcntl(fd, F_SETFL, fl) < 0 ? -1 : 0;
+}
+
+int cadrlet_poll_multi(const int *fds, int n, int timeout_ms, uint16_t *revents_out) {
+    struct pollfd pfds[64];
+    if (n <= 0) return 0;
+    if (n > 64) n = 64;
+    for (int i = 0; i < n; i++) {
+        pfds[i].fd = fds[i];
+        pfds[i].events = (fds[i] >= 0) ? POLLIN : 0;
+        pfds[i].revents = 0;
+    }
+    int rc = poll(pfds, (nfds_t)n, timeout_ms);
+    if (rc < 0) {
+        if (errno == EINTR) {
+            for (int i = 0; i < n; i++) revents_out[i] = 0;
+            return 0;
+        }
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        uint16_t m = 0;
+        if (pfds[i].revents & POLLIN) m |= CADRLET_POLL_IN;
+        if (pfds[i].revents & POLLOUT) m |= CADRLET_POLL_OUT;
+        if (pfds[i].revents & (POLLERR | POLLNVAL)) m |= CADRLET_POLL_ERR;
+        if (pfds[i].revents & POLLHUP) m |= CADRLET_POLL_HUP;
+        revents_out[i] = m;
+    }
+    return rc;
+}
+
+int cadrlet_read_fd(int fd, uint8_t *buf, int cap) {
+    if (fd < 0 || cap <= 0) return -1;
+    for (;;) {
+        ssize_t n = read(fd, buf, (size_t)cap);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
+            return -1;
+        }
+        return (int)n;
+    }
+}
+
+int cadrlet_write_all(int fd, const uint8_t *buf, int len) {
+    int off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, (size_t)(len - off));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                struct pollfd p;
+                p.fd = fd;
+                p.events = POLLOUT;
+                p.revents = 0;
+                if (poll(&p, 1, 2000) <= 0) return -1;
+                continue;
+            }
+            return -1;
+        }
+        off += (int)n;
+    }
+    return off;
+}
+
+int cadrlet_close_fd(int fd) {
+    if (fd < 0) return 0;
+    return close(fd);
+}
+
+int cadrlet_tcp_connect(const char *host, int port, int timeout_ms) {
+    struct addrinfo hints, *res = NULL, *rp = NULL;
+    char port_str[16];
+    int sock = -1;
+
+    if (!host || port <= 0 || port > 65535) return -1;
+    snprintf(port_str, sizeof(port_str), "%d", port);
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+
+    if (getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
+
+    for (rp = res; rp != NULL; rp = rp->ai_next) {
+        sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (sock < 0) continue;
+        (void)fcntl(sock, F_SETFD, FD_CLOEXEC);
+        (void)cadrlet_set_nonblock(sock, 1);
+
+        int rc = connect(sock, rp->ai_addr, rp->ai_addrlen);
+        if (rc == 0) {
+            break;
+        }
+        if (errno == EINPROGRESS) {
+            struct pollfd p;
+            p.fd = sock;
+            p.events = POLLOUT;
+            p.revents = 0;
+            int pr = poll(&p, 1, timeout_ms > 0 ? timeout_ms : 3000);
+            if (pr > 0) {
+                int so_err = 0;
+                socklen_t slen = sizeof(so_err);
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                    break;
+                }
+            }
+        }
+        close(sock);
+        sock = -1;
+    }
+    freeaddrinfo(res);
+    return sock;
+}
+
+static speed_t map_baud(int baud) {
+    switch (baud) {
+        case 9600: return B9600;
+        case 19200: return B19200;
+        case 38400: return B38400;
+        case 57600: return B57600;
+        case 115200: return B115200;
+        default: return B115200;
+    }
+}
+
+int cadrlet_open_serial(const char *path, int baud) {
+    struct termios tio;
+    int fd = open(path, O_RDWR | O_NOCTTY | O_NONBLOCK);
+    if (fd < 0) return -1;
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    memset(&tio, 0, sizeof(tio));
+    if (tcgetattr(fd, &tio) < 0) {
+        close(fd);
+        return -1;
+    }
+    speed_t spd = map_baud(baud);
+    cfsetispeed(&tio, spd);
+    cfsetospeed(&tio, spd);
+    tio.c_iflag &= (tcflag_t)~(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON | IXOFF);
+    tio.c_oflag &= (tcflag_t)~OPOST;
+    tio.c_lflag &= (tcflag_t)~(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    tio.c_cflag &= (tcflag_t)~(CSIZE | PARENB | CSTOPB);
+    tio.c_cflag |= (CS8 | CREAD | CLOCAL);
+    tio.c_cc[VMIN] = 0;
+    tio.c_cc[VTIME] = 0;
+    if (tcsetattr(fd, TCSANOW, &tio) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+int64_t cadrlet_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return 0;
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}

@@ -1,0 +1,108 @@
+(in-package #:cadrlet)
+
+(defparameter *cadrlet-version* "0.1.0")
+
+(defun default-config-path ()
+  (let ((home (or (sb-ext:posix-getenv "HOME") "/tmp")))
+    (merge-pathnames ".config/cadrlet/config.lisp" (pathname (concatenate 'string home "/")))))
+
+(defun read-token-file (path)
+  (when (and path (probe-file path))
+    (let ((ln (read-file-line path)))
+      (when ln (string-trim '(#\Space #\Tab #\Return #\Newline) ln)))))
+
+(defun load-config-plist (path)
+  (when (and path (probe-file path))
+    (ignore-errors
+      (with-open-file (in path :direction :input)
+        (let ((*read-eval* nil))
+          (read in nil nil))))))
+
+(defun print-help ()
+  (format t "cadrlet ~A — Console-only Common Lisp cyberdeck & side2d agent cockpit~%~%" *cadrlet-version*)
+  (format t "Usage: cadrlet [OPTIONS]~%~%")
+  (format t "Options:~%")
+  (format t "  --url URL          side2ctl ws-serve URL (e.g. ws://100.96.43.31:8782/v1)~%")
+  (format t "  --token TOKEN      Bearer token (prefer --token-file or config.lisp)~%")
+  (format t "  --token-file PATH  Path to phone_token file (default: ~~/.config/side2/phone_token)~%")
+  (format t "  --theme NAME       Initial theme: amber | paper | slate (default: amber)~%")
+  (format t "  --config PATH      Config plist file (default: ~~/.config/cadrlet/config.lisp)~%")
+  (format t "  --demo             Launch with built-in offline demo data~%")
+  (format t "  --version          Print version and exit~%")
+  (format t "  --help             Show this help~%~%")
+  (format t "Keys: F1 Desk  F2 Term  F3 Transcript  F4 Listener  F5 Notebook  F6 Field~%")
+  (format t "      F8 Sizing  F9 Theme  F12 Escape  Alt+A Blocked  Alt+; Return  : Interactor  g Jump~%"))
+
+(defun parse-theme-arg (s)
+  (cond
+    ((string-equal s "paper") :paper)
+    ((string-equal s "slate") :slate)
+    (t :amber)))
+
+(defun main (&optional (argv (rest sb-ext:*posix-argv*)))
+  (let* ((cfg-path (default-config-path))
+         (url nil)
+         (token nil)
+         (token-file nil)
+         (theme nil)
+         (demo nil))
+    ;; Parse CLI args
+    (loop for rest on argv by #'cdr do
+      (let ((arg (first rest)))
+        (cond
+          ((or (string= arg "--help") (string= arg "-h"))
+           (print-help) (return-from main 0))
+          ((string= arg "--version")
+           (format t "cadrlet ~A (~A ~A ~A)~%"
+                   *cadrlet-version* (lisp-implementation-type)
+                   (lisp-implementation-version) (machine-type))
+           (return-from main 0))
+          ((string= arg "--demo") (setf demo t))
+          ((string= arg "--url")
+           (setf rest (cdr rest) url (first rest)))
+          ((string= arg "--token")
+           (setf rest (cdr rest) token (first rest)))
+          ((string= arg "--token-file")
+           (setf rest (cdr rest) token-file (first rest)))
+          ((string= arg "--theme")
+           (setf rest (cdr rest) theme (parse-theme-arg (or (first rest) "amber"))))
+          ((string= arg "--config")
+           (setf rest (cdr rest) cfg-path (when (first rest) (pathname (first rest))))))))
+    ;; Merge ~/.config/cadrlet/config.lisp defaults
+    (let ((cfg (load-config-plist cfg-path)))
+      (when (listp cfg)
+        (unless url        (setf url (getf cfg :url)))
+        (unless token      (setf token (getf cfg :token)))
+        (unless token-file (setf token-file (getf cfg :token-file)))
+        (unless theme      (setf theme (getf cfg :theme)))))
+    ;; Default token file if not provided
+    (unless (or token token-file)
+      (let* ((home (or (sb-ext:posix-getenv "HOME") "/tmp"))
+             (cand (merge-pathnames ".config/side2/phone_token"
+                                    (pathname (concatenate 'string home "/")))))
+        (when (probe-file cand) (setf token-file (namestring cand)))))
+    (when (and (null token) token-file)
+      (setf token (read-token-file token-file)))
+    (ensure-tty-shim)
+    (multiple-value-bind (rows cols) (tty-size 1)
+      (let* ((store (make-instance 'side2-store))
+             (app (make-instance 'cadrlet-app
+                                 :store store
+                                 :grid (make-grid cols rows)
+                                 :theme (or theme :amber))))
+        (setf (app-repl-log app)
+              (list (cons :out "Try: (blocked-agents)  (format-table *agents*)  (set-theme :paper)  (brightness 70)")))
+        (cond
+          (demo
+           (seed-demo-store store))
+          (url
+           (multiple-value-bind (h p path) (parse-ws-url url)
+             (setf (store-ws store)
+                   (make-ws-client :host h :port p :path path :token (or token "")))))
+          (t
+           (seed-demo-store store)))
+        (run-event-loop app)
+        0))))
+
+(defun toplevel-entry ()
+  (sb-ext:exit :code (or (main) 0)))

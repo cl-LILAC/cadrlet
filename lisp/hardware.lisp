@@ -1,0 +1,154 @@
+(in-package #:cadrlet)
+
+;;; ============================================================================
+;;; Real Linux / Eee PC 900A Hardware Sensors (F6 Field Room & Top Bar)
+;;; ============================================================================
+
+(defstruct hw-snapshot
+  (bat-pct nil)
+  (bat-status "n/a" :type string)
+  (bat-watts nil)
+  (bat-hours nil)
+  (ac-online nil)
+  (backlight-path nil)
+  (backlight-pct nil)
+  (backlight-cur 0 :type fixnum)
+  (backlight-max 0 :type fixnum)
+  (mem-used-mb 0 :type fixnum)
+  (mem-total-mb 0 :type fixnum)
+  (swap-used-mb 0 :type fixnum)
+  (swap-total-mb 0 :type fixnum)
+  (cpu-temp-c nil)
+  (load-1m "0.00" :type string)
+  (wifi-iface "wlan0" :type string)
+  (wifi-up nil)
+  (wifi-dbm nil))
+
+(defun read-file-line (path)
+  (ignore-errors
+    (with-open-file (in path :direction :input :if-does-not-exist nil)
+      (when in
+        (let ((ln (read-line in nil nil)))
+          (when ln (string-trim '(#\Space #\Tab #\Return #\Newline) ln)))))))
+
+(defun read-file-int (path)
+  (let ((s (read-file-line path)))
+    (when s (ignore-errors (parse-integer s :junk-allowed t)))))
+
+(defun find-backlight-dir ()
+  (dolist (p '("/sys/class/backlight/eeepc"
+               "/sys/class/backlight/intel_backlight"
+               "/sys/class/backlight/acpi_video0"))
+    (when (probe-file (concatenate 'string p "/max_brightness"))
+      (return p))))
+
+(declaim (ftype (function (t) t) split-whitespace))
+
+(defun read-hw-snapshot ()
+  (let ((hw (make-hw-snapshot)))
+    ;; Battery (BAT0)
+    (let ((cap (read-file-int "/sys/class/power_supply/BAT0/capacity"))
+          (st  (read-file-line "/sys/class/power_supply/BAT0/status"))
+          (ac  (read-file-int "/sys/class/power_supply/AC0/online"))
+          (cur (read-file-int "/sys/class/power_supply/BAT0/current_now"))
+          (vol (read-file-int "/sys/class/power_supply/BAT0/voltage_now"))
+          (cnow (read-file-int "/sys/class/power_supply/BAT0/charge_now")))
+      (setf (hw-snapshot-bat-pct hw) cap
+            (hw-snapshot-bat-status hw) (or st "AC")
+            (hw-snapshot-ac-online hw) (and ac (= ac 1)))
+      (when (and cur vol (> cur 0) (> vol 0))
+        (let ((watts (/ (* (float cur) (float vol)) 1.0e12)))
+          (setf (hw-snapshot-bat-watts hw) watts)
+          (when (and cnow (> cnow 0) (string-equal (or st "") "Discharging"))
+            (setf (hw-snapshot-bat-hours hw) (/ (float cnow) (float cur)))))))
+    ;; Backlight
+    (let ((bdir (find-backlight-dir)))
+      (when bdir
+        (let ((cur (or (read-file-int (concatenate 'string bdir "/brightness")) 0))
+              (mx  (or (read-file-int (concatenate 'string bdir "/max_brightness")) 1)))
+          (setf (hw-snapshot-backlight-path hw) bdir
+                (hw-snapshot-backlight-cur hw) cur
+                (hw-snapshot-backlight-max hw) mx
+                (hw-snapshot-backlight-pct hw) (round (* 100.0 (/ (float cur) (max 1.0 (float mx)))))))))
+    ;; Memory (/proc/meminfo)
+    (ignore-errors
+      (with-open-file (in "/proc/meminfo" :direction :input :if-does-not-exist nil)
+        (when in
+          (let ((mt 0) (ma 0) (st 0) (sf 0))
+            (loop for ln = (read-line in nil nil) while ln do
+              (cond
+                ((and (>= (length ln) 9) (string= ln "MemTotal:" :end1 9))
+                 (setf mt (or (parse-integer ln :start 9 :junk-allowed t) 0)))
+                ((and (>= (length ln) 13) (string= ln "MemAvailable:" :end1 13))
+                 (setf ma (or (parse-integer ln :start 13 :junk-allowed t) 0)))
+                ((and (>= (length ln) 10) (string= ln "SwapTotal:" :end1 10))
+                 (setf st (or (parse-integer ln :start 10 :junk-allowed t) 0)))
+                ((and (>= (length ln) 9) (string= ln "SwapFree:" :end1 9))
+                 (setf sf (or (parse-integer ln :start 9 :junk-allowed t) 0)))))
+            (setf (hw-snapshot-mem-total-mb hw) (round mt 1024)
+                  (hw-snapshot-mem-used-mb hw) (round (max 0 (- mt ma)) 1024)
+                  (hw-snapshot-swap-total-mb hw) (round st 1024)
+                  (hw-snapshot-swap-used-mb hw) (round (max 0 (- st sf)) 1024))))))
+    ;; Loadavg
+    (let ((ld (read-file-line "/proc/loadavg")))
+      (when ld
+        (let ((sp (position #\Space ld)))
+          (setf (hw-snapshot-load-1m hw) (if sp (subseq ld 0 sp) ld)))))
+    ;; CPU temp
+    (dolist (p '("/sys/class/thermal/thermal_zone0/temp"
+                 "/sys/class/hwmon/hwmon0/temp1_input"
+                 "/sys/class/hwmon/hwmon1/temp1_input"))
+      (let ((mc (read-file-int p)))
+        (when (and mc (> mc 1000))
+          (setf (hw-snapshot-cpu-temp-c hw) (round mc 1000))
+          (return))))
+    ;; Wi-Fi RSSI (/proc/net/wireless)
+    (ignore-errors
+      (with-open-file (in "/proc/net/wireless" :direction :input :if-does-not-exist nil)
+        (when in
+          (read-line in nil nil)
+          (read-line in nil nil)
+          (let ((ln (read-line in nil nil)))
+            (when ln
+              (let ((colon (position #\: ln)))
+                (when colon
+                  (setf (hw-snapshot-wifi-iface hw)
+                        (string-trim '(#\Space #\Tab) (subseq ln 0 colon))
+                        (hw-snapshot-wifi-up hw) t)
+                  (let* ((rest (string-trim '(#\Space #\Tab) (subseq ln (1+ colon))))
+                         (parts (remove-if (lambda (x) (zerop (length x)))
+                                           (split-whitespace rest))))
+                    (when (>= (length parts) 3)
+                      (setf (hw-snapshot-wifi-dbm hw)
+                            (ignore-errors (parse-integer (third parts) :junk-allowed t))))))))))))
+    hw))
+
+(defun split-whitespace (s)
+  (let ((out nil) (start nil))
+    (dotimes (i (length s))
+      (let ((ws (member (char s i) '(#\Space #\Tab))))
+        (cond
+          ((and (not ws) (null start)) (setf start i))
+          ((and ws start) (push (subseq s start i) out) (setf start nil)))))
+    (when start (push (subseq s start) out))
+    (nreverse out)))
+
+(defun set-hardware-brightness (pct)
+  "Write percentage PCT (10..100) to Eee PC / Intel backlight if writable."
+  (let* ((clamped (max 10 (min 100 pct)))
+         (bdir (find-backlight-dir)))
+    (if bdir
+        (let* ((mx (or (read-file-int (concatenate 'string bdir "/max_brightness")) 15))
+               (val (max 1 (round (* mx (/ (float clamped) 100.0)))))
+               (path (concatenate 'string bdir "/brightness")))
+          (handler-case
+              (progn
+                (with-open-file (out path :direction :output :if-exists :overwrite)
+                  (format out "~D~%" val))
+                clamped)
+            (error () nil)))
+        nil)))
+
+(defun find-serial-device ()
+  (dolist (p '("/dev/ttyUSB0" "/dev/ttyUSB1" "/dev/ttyACM0"))
+    (when (probe-file p) (return p))))

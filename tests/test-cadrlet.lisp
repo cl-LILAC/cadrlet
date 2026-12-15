@@ -1,0 +1,136 @@
+(dolist (f '("lisp/package.lisp"
+             "lisp/ffi.lisp"
+             "lisp/json.lisp"
+             "lisp/grid.lisp"
+             "lisp/ws.lisp"
+             "lisp/hardware.lisp"
+             "lisp/side2.lisp"
+             "lisp/ui.lisp"
+             "lisp/main.lisp"))
+  (load f))
+
+(in-package #:cadrlet)
+
+(defvar *pass* 0)
+(defvar *fail* 0)
+
+(defmacro check (name form)
+  `(handler-case
+       (if ,form
+           (incf *pass*)
+           (progn (incf *fail*) (format t "FAIL: ~A~%" ,name)))
+     (error (e)
+       (incf *fail*)
+       (format t "ERROR: ~A -> ~A~%" ,name e))))
+
+;; 1. JSON tests
+(let ((obj (json-parse "{\"a\":1,\"b\":\"hi\\n\\u03BB\",\"c\":[true,false,null,42]}")))
+  (check "json-int" (= (jget obj "a") 1))
+  (check "json-str-unicode" (string= (jget obj "b") (format nil "hi~%~C" #\GREEK_SMALL_LETTER_LAMDA)))
+  (check "json-arr-len" (= (length (jget obj "c")) 4))
+  (check "json-arr-bools" (and (eq (aref (jget obj "c") 0) :true)
+                               (eq (aref (jget obj "c") 1) :false)
+                               (null (aref (jget obj "c") 2))
+                               (= (aref (jget obj "c") 3) 42)))
+  (let* ((s (json-stringify (jhash "type" "ping" "id" 7 "ok" :true)))
+         (rt (json-parse s)))
+    (check "json-roundtrip" (and (string= (jget rt "type") "ping")
+                                 (= (jget rt "id") 7)
+                                 (eq (jget rt "ok") :true)))))
+
+;; 2. RFC 6455 SHA-1 + Base64 official vector
+(check "rfc6455-accept"
+       (string= (ws-expected-accept "dGhlIHNhbXBsZSBub25jZQ==")
+                "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="))
+
+;; 3. WebSocket frame encode/decode (short + extended 16-bit + masked + partial)
+(let* ((msg "hello side2 λ")
+       (bytes (sb-ext:string-to-octets msg :external-format :utf-8))
+       (frame (ws-encode-frame #x1 bytes :mask t)))
+  (multiple-value-bind (fin op payload used) (ws-decode-frame frame)
+    (check "ws-short-masked"
+           (and fin (= op 1) (= used (length frame))
+                (string= (sb-ext:octets-to-string payload :external-format :utf-8) msg))))
+  (multiple-value-bind (fin op payload used) (ws-decode-frame (subseq frame 0 3))
+    (declare (ignore fin op payload))
+    (check "ws-partial" (zerop used))))
+
+(let* ((big (make-string 300 :initial-element #\X))
+       (bytes (sb-ext:string-to-octets big :external-format :utf-8))
+       (frame (ws-encode-frame #x1 bytes :mask nil)))
+  (multiple-value-bind (fin op payload used) (ws-decode-frame frame)
+    (check "ws-ext16"
+           (and fin (= op 1) (= used (length frame)) (= (length payload) 300)))))
+
+;; 4. Key decoder tests
+(check "key-f1" (equal (decode-key-bytes #(27 79 80)) '(:f1)))
+(check "key-f8" (equal (decode-key-bytes #(27 91 49 57 126)) '(:f8)))
+(check "key-f9" (equal (decode-key-bytes #(27 91 50 48 126)) '(:f9)))
+(check "key-f12" (equal (decode-key-bytes #(27 91 50 52 126)) '(:f12)))
+(check "key-alt-a" (equal (decode-key-bytes #(27 97)) '((:alt #\a))))
+(check "key-alt-semi" (equal (decode-key-bytes #(27 59)) '((:alt #\;))))
+(check "key-shift-right" (equal (decode-key-bytes #(27 91 49 59 50 67)) '((:shift :right))))
+(check "key-ctrl-s" (equal (decode-key-bytes #(19)) '((:ctrl #\s))))
+
+;; 5. Cell-grid diff emitter
+(let ((g (make-grid 40 10)))
+  (grid-clear g #xe8c588 #x12100d)
+  (grid-put g 0 0 "CADRLET" #xffb84d #x12100d +attr-bold+)
+  (let ((first-out (grid-diff-ansi g))
+        (second-out (grid-diff-ansi g)))
+    (check "grid-first-nonempty" (> (length first-out) 40))
+    (check "grid-second-minimal" (< (length second-out) 30)))
+  (grid-put g 2 5 "X" #x92cc7e #x12100d)
+  (let ((delta (grid-diff-ansi g)))
+    (check "grid-delta-small" (and (search "X" delta) (< (length delta) 90)))))
+
+;; 6. side2.phone.v1 state machine
+(let ((st (make-instance 'side2-store)))
+  (handle-side2-message
+   st
+   (json-parse
+    "{\"type\":\"welcome\",\"host\":\"steam-machine1\",\"daemon_id\":7,
+      \"spaces\":[{\"space_id\":1,\"name\":\"cadrlet\",\"cwd\":\"/tmp\"}],
+      \"terminals\":[{\"session_id\":42,\"space_id\":1,\"cols\":120,\"rows\":40,\"alive\":true,\"attention\":true,\"harness\":\"claude\",\"agent\":{\"state\":\"blocked\",\"harness\":\"claude\",\"detail\":\"ask\"}}],
+      \"questions\":[{\"prompt_id\":5,\"prompt_epoch\":9,\"session_id\":42,\"question\":\"Proceed?\",\"options\":[\"Yes\",\"No\"]}]}"))
+  (check "side2-welcome-agents" (= (length (store-agents st)) 1))
+  (check "side2-welcome-space" (string= (agent-space-name (first (store-agents st))) "cadrlet"))
+  (check "side2-welcome-question" (= (length (store-questions st)) 1))
+  (handle-side2-message
+   st
+   (json-parse
+    "{\"type\":\"terminal.snapshot\",\"session_id\":42,\"cols\":80,\"rows\":24,\"cursor\":{\"x\":2,\"y\":0,\"visible\":true},
+      \"lines\":[{\"y\":0,\"text\":\"$ hi\",\"runs\":[{\"t\":\"$ \",\"fg\":\"#84c6d1\"},{\"t\":\"hi\",\"fg\":2}]}]}"))
+  (let ((a (first (store-agents st))))
+    (check "side2-snapshot-rows" (and (agent-screen-rows a)
+                                      (= (length (aref (agent-screen-rows a) 0)) 2)))
+    (check "side2-color-hex" (= (parse-side2-color "#84c6d1" 0) #x84c6d1))))
+
+;; 7. Optional live integration check against local side2ctl ws-serve if token exists
+(ensure-tty-shim)
+(let* ((tok-path (merge-pathnames ".config/side2/phone_token"
+                                  (pathname (concatenate 'string (sb-ext:posix-getenv "HOME") "/"))))
+       (tok (read-token-file tok-path)))
+  (when (and tok (> (length tok) 10))
+    (let ((ws (make-ws-client :host "100.96.43.31" :port 8782 :path "/v1" :token tok)))
+      (handler-case
+          (progn
+            (ws-connect ws :timeout-ms 2500)
+            (let ((got-welcome nil)
+                  (st (make-instance 'side2-store :ws ws)))
+              (loop repeat 20 until got-welcome do
+                (poll-fds (list (ws-client-fd ws)) 100)
+                (dolist (raw (ws-poll-messages ws))
+                  (let ((m (json-parse raw)))
+                    (when (string= (jget m "type" "") "welcome")
+                      (handle-side2-message st m)
+                      (setf got-welcome t)))))
+              (ws-close ws)
+              (check "live-ws-welcome" got-welcome)
+              (format t "LIVE side2ctl ws-serve verified: host=~A agents=~D prompts=~D~%"
+                      (store-server-host st) (length (store-agents st)) (length (store-questions st)))))
+        (error (e)
+          (format t "LIVE ws-serve check skipped (~A)~%" e))))))
+
+(format t "CADRLET TESTS: ~D passed, ~D failed~%" *pass* *fail*)
+(sb-ext:exit :code (if (zerop *fail*) 0 1))

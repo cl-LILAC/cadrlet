@@ -1,0 +1,384 @@
+(in-package #:cadrlet)
+
+;;; ============================================================================
+;;; Themes (Amber Phosphor, Warm Paper, Muted Slate)
+;;; ============================================================================
+
+(defparameter *themes*
+  '((:amber . ((:bg        . #x12100d)
+               (:bg2       . #x1b1712)
+               (:bar       . #x221c14)
+               (:sel       . #x30271a)
+               (:fg        . #xe8c588)
+               (:fg-strong . #xf6dfb1)
+               (:dim       . #x8a7352)
+               (:rule      . #x443828)
+               (:amber     . #xffb84d)
+               (:green     . #x92cc7e)
+               (:red       . #xeb6f5c)
+               (:cyan      . #x84c6d1)
+               (:tag-bg    . #xffb84d)
+               (:tag-fg    . #x12100d)
+               (:err-bg    . #x3b1d18)))
+    (:paper . ((:bg        . #xf3efe6)
+               (:bg2       . #xe9e3d6)
+               (:bar       . #xe0d9cb)
+               (:sel       . #xd5cbb8)
+               (:fg        . #x24211d)
+               (:fg-strong . #x12100e)
+               (:dim       . #x756d61)
+               (:rule      . #xc4bcae)
+               (:amber     . #xb86212)
+               (:green     . #x2b7a44)
+               (:red       . #xb5342a)
+               (:cyan      . #x1a6684)
+               (:tag-bg    . #x24211d)
+               (:tag-fg    . #xf3efe6)
+               (:err-bg    . #xf4d8d4)))
+    (:slate . ((:bg        . #x13171d)
+               (:bg2       . #x1a2029)
+               (:bar       . #x1d242f)
+               (:sel       . #x263140)
+               (:fg        . #xd7dde6)
+               (:fg-strong . #xf1f5f9)
+               (:dim       . #x778496)
+               (:rule      . #x343f4f)
+               (:amber     . #xf2b85c)
+               (:green     . #x76d194)
+               (:red       . #xeb6f77)
+               (:cyan      . #x74c7ec)
+               (:tag-bg    . #x74c7ec)
+               (:tag-fg    . #x13171d)
+               (:err-bg    . #x381d23)))))
+
+(defun theme-color (theme key)
+  (let* ((alist (or (cdr (assoc theme *themes*))
+                    (cdr (first *themes*))))
+         (pair (assoc key alist)))
+    (if pair (cdr pair) #xe8c588)))
+
+(defconstant +attr-bold+      1)
+(defconstant +attr-italic+    2)
+(defconstant +attr-inverse+   4)
+(defconstant +attr-strike+    8)
+(defconstant +attr-faint+     16)
+(defconstant +attr-underline+ 32)
+
+;;; ============================================================================
+;;; 2D Virtual Cell Grid (double-buffered for flicker-free diff emission)
+;;; ============================================================================
+
+(defstruct (cell-grid (:constructor %make-cell-grid))
+  (cols 128 :type fixnum)
+  (rows 37  :type fixnum)
+  (chars nil)
+  (fgs   nil)
+  (bgs   nil)
+  (attrs nil)
+  (prev-chars nil)
+  (prev-fgs   nil)
+  (prev-bgs   nil)
+  (prev-attrs nil)
+  (cursor-x 0 :type fixnum)
+  (cursor-y 0 :type fixnum)
+  (cursor-visible nil)
+  (force-full t))
+
+(defun make-grid (cols rows)
+  (let* ((c (max 20 cols))
+         (r (max 8 rows))
+         (n (* c r)))
+    (%make-cell-grid
+     :cols c
+     :rows r
+     :chars      (make-array n :element-type 'character :initial-element #\Space)
+     :fgs        (make-array n :element-type '(unsigned-byte 32) :initial-element #xe8c588)
+     :bgs        (make-array n :element-type '(unsigned-byte 32) :initial-element #x12100d)
+     :attrs      (make-array n :element-type '(unsigned-byte 8)  :initial-element 0)
+     :prev-chars (make-array n :element-type 'character :initial-element #\Null)
+     :prev-fgs   (make-array n :element-type '(unsigned-byte 32) :initial-element 0)
+     :prev-bgs   (make-array n :element-type '(unsigned-byte 32) :initial-element 0)
+     :prev-attrs (make-array n :element-type '(unsigned-byte 8)  :initial-element 255)
+     :force-full t)))
+
+(defun grid-clear (g fg bg)
+  (let ((n (* (cell-grid-cols g) (cell-grid-rows g)))
+        (chars (cell-grid-chars g))
+        (fgs   (cell-grid-fgs g))
+        (bgs   (cell-grid-bgs g))
+        (attrs (cell-grid-attrs g)))
+    (dotimes (i n)
+      (setf (aref chars i) #\Space
+            (aref fgs i)   fg
+            (aref bgs i)   bg
+            (aref attrs i) 0)))
+  (setf (cell-grid-cursor-visible g) nil))
+
+(defun grid-fill (g y x w bg &optional (fg nil))
+  (let ((cols (cell-grid-cols g))
+        (rows (cell-grid-rows g)))
+    (when (and (>= y 0) (< y rows) (> w 0))
+      (let* ((x0 (max 0 x))
+             (x1 (min cols (+ x w)))
+             (base (* y cols))
+             (chars (cell-grid-chars g))
+             (fgs   (cell-grid-fgs g))
+             (bgs   (cell-grid-bgs g))
+             (attrs (cell-grid-attrs g)))
+        (loop for cx from x0 below x1
+              for idx = (+ base cx)
+              do (setf (aref chars idx) #\Space
+                       (aref bgs idx) bg
+                       (aref attrs idx) 0)
+                 (when fg (setf (aref fgs idx) fg)))))))
+
+(defun grid-fill-rect (g y0 x0 h w bg &optional fg)
+  (loop for dy below h do (grid-fill g (+ y0 dy) x0 w bg fg)))
+
+(defun sanitize-cell-char (ch)
+  (let ((code (char-code ch)))
+    (if (or (< code 32) (= code 127)) #\Space ch)))
+
+(defun grid-put (g y x text fg &optional bg (attr 0) max-cols)
+  "Write TEXT onto grid G at (Y, X). Clips cleanly at grid width or MAX-COLS."
+  (let ((cols (cell-grid-cols g))
+        (rows (cell-grid-rows g)))
+    (when (and (stringp text) (>= y 0) (< y rows))
+      (let* ((limit (if max-cols (min cols (+ x max-cols)) cols))
+             (base (* y cols))
+             (chars (cell-grid-chars g))
+             (fgs   (cell-grid-fgs g))
+             (bgs   (cell-grid-bgs g))
+             (attrs (cell-grid-attrs g))
+             (cx x))
+        (loop for i below (length text)
+              while (< cx limit)
+              do (when (>= cx 0)
+                   (let ((idx (+ base cx)))
+                     (setf (aref chars idx) (sanitize-cell-char (char text i))
+                           (aref fgs idx) fg
+                           (aref attrs idx) attr)
+                     (when bg (setf (aref bgs idx) bg))))
+                 (incf cx))
+        cx))))
+
+(defun grid-hline (g y x w color &optional bg)
+  (when (> w 0)
+    (grid-put g y x (make-string w :initial-element #\─) color bg 0 w)))
+
+(defun grid-vline (g x y0 y1 color &optional bg)
+  (loop for y from y0 below y1
+        do (grid-put g y x "│" color bg 0 1)))
+
+(defun emit-sgr (stream fg bg attr)
+  (write-string (format nil "~C[0" #\Escape) stream)
+  (when (logtest attr +attr-bold+)      (write-string ";1" stream))
+  (when (logtest attr +attr-faint+)     (write-string ";2" stream))
+  (when (logtest attr +attr-italic+)    (write-string ";3" stream))
+  (when (logtest attr +attr-underline+) (write-string ";4" stream))
+  (when (logtest attr +attr-inverse+)   (write-string ";7" stream))
+  (when (logtest attr +attr-strike+)    (write-string ";9" stream))
+  (format stream ";38;2;~D;~D;~D;48;2;~D;~D;~Dm"
+          (ldb (byte 8 16) fg) (ldb (byte 8 8) fg) (ldb (byte 8 0) fg)
+          (ldb (byte 8 16) bg) (ldb (byte 8 8) bg) (ldb (byte 8 0) bg)))
+
+(defun grid-diff-ansi (g)
+  "Compute minimal ANSI escape delta between front and back buffers, and swap."
+  (let* ((cols (cell-grid-cols g))
+         (rows (cell-grid-rows g))
+         (chars (cell-grid-chars g))
+         (fgs   (cell-grid-fgs g))
+         (bgs   (cell-grid-bgs g))
+         (attrs (cell-grid-attrs g))
+         (pchars (cell-grid-prev-chars g))
+         (pfgs   (cell-grid-prev-fgs g))
+         (pbgs   (cell-grid-prev-bgs g))
+         (pattrs (cell-grid-prev-attrs g))
+         (full (cell-grid-force-full g))
+         (last-fg -1)
+         (last-bg -1)
+         (last-attr -1)
+         (last-y -1)
+         (last-x -1))
+    (prog1
+        (with-output-to-string (out)
+          ;; Begin synchronized update (foot / modern terminals) + hide cursor
+          (format out "~C[?2026h~C[?25l" #\Escape #\Escape)
+          (dotimes (y rows)
+            (let ((row-base (* y cols)))
+              (dotimes (x cols)
+                (let* ((idx (+ row-base x))
+                       (ch (aref chars idx))
+                       (fg (aref fgs idx))
+                       (bg (aref bgs idx))
+                       (at (aref attrs idx)))
+                  (when (or full
+                            (not (char= ch (aref pchars idx)))
+                            (/= fg (aref pfgs idx))
+                            (/= bg (aref pbgs idx))
+                            (/= at (aref pattrs idx)))
+                    (unless (and (= y last-y) (= x last-x))
+                      (format out "~C[~D;~DH" #\Escape (1+ y) (1+ x)))
+                    (when (or (/= fg last-fg) (/= bg last-bg) (/= at last-attr))
+                      (emit-sgr out fg bg at)
+                      (setf last-fg fg last-bg bg last-attr at))
+                    (write-char ch out)
+                    (setf last-y y last-x (1+ x))
+                    (setf (aref pchars idx) ch
+                          (aref pfgs idx)   fg
+                          (aref pbgs idx)   bg
+                          (aref pattrs idx) at))))))
+          (format out "~C[0m" #\Escape)
+          (when (cell-grid-cursor-visible g)
+            (format out "~C[~D;~DH~C[?25h"
+                    #\Escape
+                    (1+ (max 0 (min (1- rows) (cell-grid-cursor-y g))))
+                    (1+ (max 0 (min (1- cols) (cell-grid-cursor-x g))))
+                    #\Escape))
+          (format out "~C[?2026l" #\Escape))
+      (setf (cell-grid-force-full g) nil))))
+
+;;; ============================================================================
+;;; 256-Color Palette & #rrggbb Color Helpers (for side2 terminal runs)
+;;; ============================================================================
+
+(defparameter *ansi-16-rgb*
+  #(#x1b1712 #xeb6f5c #x92cc7e #xffb84d #x84c6d1 #xc89ec4 #x84c6d1 #xe8c588
+    #x8a7352 #xf28b79 #xa9db98 #xffd080 #x9ed8e2 #xddb8da #x9ed8e2 #xf6dfb1))
+
+(defun palette-index-to-rgb (idx)
+  (cond
+    ((< idx 0) #xe8c588)
+    ((< idx 16) (aref *ansi-16-rgb* idx))
+    ((< idx 232)
+     (let* ((n (- idx 16))
+            (r (floor n 36))
+            (g (floor (mod n 36) 6))
+            (b (mod n 6))
+            (levels #(0 95 135 175 215 255)))
+       (logior (ash (aref levels r) 16)
+               (ash (aref levels g) 8)
+               (aref levels b))))
+    ((< idx 256)
+     (let ((v (+ 8 (* (- idx 232) 10))))
+       (logior (ash v 16) (ash v 8) v)))
+    (t #xe8c588)))
+
+(defun parse-side2-color (val default-rgb)
+  (cond
+    ((null val) default-rgb)
+    ((integerp val) (palette-index-to-rgb val))
+    ((and (stringp val) (= (length val) 7) (char= (char val 0) #\#))
+     (or (ignore-errors (parse-integer val :start 1 :radix 16)) default-rgb))
+    (t default-rgb)))
+
+;;; ============================================================================
+;;; ANSI / VT / Foot Key Decoder
+;;; ============================================================================
+
+(defun decode-csi-sequence (bytes start len)
+  "Decode CSI sequence starting right after ESC [. Returns (values key consumed)."
+  (let ((i start))
+    (loop while (and (< i len) (<= #x30 (aref bytes i) #x3f)) do (incf i))
+    (loop while (and (< i len) (<= #x20 (aref bytes i) #x2f)) do (incf i))
+    (when (>= i len)
+      (return-from decode-csi-sequence (values :esc 1)))
+    (let* ((final (code-char (aref bytes i)))
+           (params-str (map 'string #'code-char (subseq bytes start i)))
+           (consumed (1+ (- i start))))
+      (values
+       (case final
+         (#\A (if (search ";2" params-str) '(:shift :up) :up))
+         (#\B (if (search ";2" params-str) '(:shift :down) :down))
+         (#\C (if (search ";2" params-str) '(:shift :right) :right))
+         (#\D (if (search ";2" params-str) '(:shift :left) :left))
+         (#\H :home)
+         (#\F :end)
+         (#\Z :shift-tab)
+         (#\P :f1) (#\Q :f2) (#\R :f3) (#\S :f4)
+         (#\~
+          (let ((code (or (ignore-errors
+                            (parse-integer params-str :junk-allowed t))
+                          0)))
+            (case code
+              (1 :home) (2 :insert) (3 :delete) (4 :end)
+              (5 :pgup) (6 :pgdn)
+              (11 :f1) (12 :f2) (13 :f3) (14 :f4)
+              (15 :f5) (17 :f6) (18 :f7) (19 :f8)
+              (20 :f9) (21 :f10) (23 :f11) (24 :f12)
+              (t (list :csi params-str final)))))
+         (#\u
+          ;; CSI-u / Kitty keyboard encoding: codepoint;modifiers u
+          (let* ((semi (position #\; params-str))
+                 (cp (or (ignore-errors (parse-integer params-str :end semi)) 0))
+                 (mod (if semi
+                          (or (ignore-errors (parse-integer params-str :start (1+ semi) :junk-allowed t)) 1)
+                          1))
+                 (bits (max 0 (1- mod))))
+            (cond
+              ((= cp 13) :enter)
+              ((= cp 27) :esc)
+              ((= cp 9)  (if (logtest bits 1) :shift-tab :tab))
+              ((= cp 127) :backspace)
+              ((logtest bits 4) (list :ctrl (code-char cp)))
+              ((logtest bits 2) (list :alt (code-char cp)))
+              ((<= 32 cp 126) (code-char cp))
+              (t (list :csi-u cp bits)))))
+         (t (list :csi params-str final)))
+       consumed))))
+
+(defun decode-key-bytes (bytes)
+  "Decode raw stdin byte vector into a list of structured key events."
+  (let ((i 0)
+        (len (length bytes))
+        (out nil))
+    (loop while (< i len) do
+      (let ((b (aref bytes i)))
+        (cond
+          ((= b 27) ; ESC
+           (cond
+             ((= (1+ i) len)
+              (push :esc out) (incf i))
+             ((= (aref bytes (1+ i)) (char-code #\[))
+              (multiple-value-bind (k used)
+                  (decode-csi-sequence bytes (+ i 2) len)
+                (push k out)
+                (incf i (+ 2 used))))
+             ((and (= (aref bytes (1+ i)) (char-code #\O))
+                   (< (+ i 2) len))
+              (let ((ch (code-char (aref bytes (+ i 2)))))
+                (push (case ch
+                        (#\P :f1) (#\Q :f2) (#\R :f3) (#\S :f4)
+                        (#\H :home) (#\F :end)
+                        (t (list :ss3 ch)))
+                      out)
+                (incf i 3)))
+             (t
+              ;; Alt+<char>
+              (push (list :alt (code-char (aref bytes (1+ i)))) out)
+              (incf i 2))))
+          ((or (= b 13) (= b 10)) (push :enter out) (incf i))
+          ((= b 9) (push :tab out) (incf i))
+          ((or (= b 127) (= b 8)) (push :backspace out) (incf i))
+          ((< b 32)
+           (push (list :ctrl (code-char (+ b 96))) out)
+           (incf i))
+          ((< b 128)
+           (push (code-char b) out)
+           (incf i))
+          (t
+           ;; UTF-8 multibyte sequence
+           (let ((seq-len (cond ((= (logand b #xe0) #xc0) 2)
+                                ((= (logand b #xf0) #xe0) 3)
+                                ((= (logand b #xf8) #xf0) 4)
+                                (t 1))))
+             (if (<= (+ i seq-len) len)
+                 (let ((s (ignore-errors
+                            (sb-ext:octets-to-string
+                             (subseq bytes i (+ i seq-len))
+                             :external-format :utf-8))))
+                   (when (and s (> (length s) 0))
+                     (push (char s 0) out))
+                   (incf i seq-len))
+                 (incf i)))))))
+    (nreverse out)))

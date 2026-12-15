@@ -1,0 +1,561 @@
+(in-package #:cadrlet)
+
+;;; ============================================================================
+;;; CLOS Domain Objects for side2.phone.v1
+;;; ============================================================================
+
+(defclass side2-host ()
+  ((id        :initarg :id        :initform "" :accessor host-id)
+   (url       :initarg :url       :initform "" :accessor host-url)
+   (daemon-id :initarg :daemon-id :initform 0  :accessor host-daemon-id)
+   (status    :initarg :status    :initform "online" :accessor host-status)))
+
+(defclass side2-space ()
+  ((host     :initarg :host     :initform "" :accessor space-host)
+   (space-id :initarg :space-id :initform 0  :accessor space-id)
+   (name     :initarg :name     :initform "" :accessor space-name)
+   (cwd      :initarg :cwd      :initform "" :accessor space-cwd)))
+
+(defclass side2-question ()
+  ((host         :initarg :host         :initform ""  :accessor question-host)
+   (prompt-id    :initarg :prompt-id    :initform 0   :accessor question-prompt-id)
+   (prompt-epoch :initarg :prompt-epoch :initform 0   :accessor question-prompt-epoch)
+   (session-id   :initarg :session-id   :initform 0   :accessor question-session-id)
+   (text         :initarg :text         :initform ""  :accessor question-text)
+   (options      :initarg :options      :initform nil :accessor question-options)))
+
+(defclass side2-agent ()
+  ((host         :initarg :host         :initform "" :accessor agent-host)
+   (session-id   :initarg :session-id   :initform 0  :accessor agent-session-id)
+   (space-id     :initarg :space-id     :initform nil :accessor agent-space-id)
+   (space-name   :initarg :space-name   :initform "" :accessor agent-space-name)
+   (tab-id       :initarg :tab-id       :initform nil :accessor agent-tab-id)
+   (title        :initarg :title        :initform "" :accessor agent-title)
+   (harness      :initarg :harness      :initform "shell" :accessor agent-harness)
+   (state        :initarg :state        :initform "idle" :accessor agent-state)
+   (detail       :initarg :detail       :initform "" :accessor agent-detail)
+   (alive        :initarg :alive        :initform t  :accessor agent-alive)
+   (exit-status  :initarg :exit-status  :initform -1 :accessor agent-exit-status)
+   (attention    :initarg :attention    :initform nil :accessor agent-attention)
+   (unread       :initarg :unread       :initform nil :accessor agent-unread)
+   (cols         :initarg :cols         :initform 80 :accessor agent-cols)
+   (rows         :initarg :rows         :initform 24 :accessor agent-rows)
+   (generation   :initarg :generation   :initform 0  :accessor agent-generation)
+   ;; Live Ghostty terminal snapshot rows (vector of run-lists)
+   (cursor-x     :initarg :cursor-x     :initform 0  :accessor agent-cursor-x)
+   (cursor-y     :initarg :cursor-y     :initform 0  :accessor agent-cursor-y)
+   (cursor-vis   :initarg :cursor-vis   :initform t  :accessor agent-cursor-vis)
+   (screen-rows  :initarg :screen-rows  :initform nil :accessor agent-screen-rows)
+   ;; Transcript tail state
+   (tx-path      :initarg :tx-path      :initform nil :accessor agent-tx-path)
+   (tx-offset    :initarg :tx-offset    :initform 0   :accessor agent-tx-offset)
+   (tx-turns     :initarg :tx-turns     :initform nil :accessor agent-tx-turns)))
+
+(defmethod print-object ((a side2-agent) stream)
+  (print-unreadable-object (a stream :type t)
+    (format stream "#~D ~A@~A :~A :~A"
+            (agent-session-id a) (agent-harness a) (agent-host a)
+            (if (> (length (agent-space-name a)) 0) (agent-space-name a) (agent-title a))
+            (string-upcase (agent-state a)))))
+
+(defstruct transcript-turn
+  (role "ASST" :type string)
+  (summary "" :type string)
+  (detail "" :type string)
+  (open nil))
+
+;;; ============================================================================
+;;; Connection & Fleet State Manager
+;;; ============================================================================
+
+(defclass side2-store ()
+  ((ws          :initarg :ws          :initform nil :accessor store-ws)
+   (server-host :initarg :server-host :initform "local" :accessor store-server-host)
+   (is-fleet    :initarg :is-fleet    :initform nil :accessor store-is-fleet)
+   (hosts       :initarg :hosts       :initform nil :accessor store-hosts)
+   (spaces      :initarg :spaces      :initform (make-hash-table :test #'equal) :accessor store-spaces)
+   (agents      :initarg :agents      :initform nil :accessor store-agents)
+   (questions   :initarg :questions   :initform nil :accessor store-questions)
+   (next-req-id :initarg :next-req-id :initform 1   :accessor store-next-req-id)
+   (pending-reqs :initarg :pending-reqs :initform (make-hash-table :test #'eql) :accessor store-pending-reqs)
+   (attached-key :initarg :attached-key :initform nil :accessor store-attached-key)
+   (sizing-policy :initarg :sizing-policy :initform "desktop-primary" :accessor store-sizing-policy)
+   (last-note   :initarg :last-note   :initform "" :accessor store-last-note)))
+
+(defun agent-key (agent)
+  (cons (agent-host agent) (agent-session-id agent)))
+
+(defun find-agent (store host session-id)
+  (find-if (lambda (a)
+             (and (= (agent-session-id a) session-id)
+                  (or (null host) (string= host "")
+                      (string= (agent-host a) host))))
+           (store-agents store)))
+
+(defun agent-question (store agent)
+  (when agent
+    (find-if (lambda (q)
+               (and (= (question-session-id q) (agent-session-id agent))
+                    (or (string= (question-host q) "")
+                        (string= (question-host q) (agent-host agent)))))
+             (store-questions store))))
+
+(defun space-name-for (store host space-id)
+  (when space-id
+    (let ((sp (gethash (cons host space-id) (store-spaces store))))
+      (if sp (space-name sp) ""))))
+
+(defun truthy-json (v)
+  (and v (not (eq v :false))))
+
+(defun parse-agent-from-summary (store obj default-host)
+  (let* ((host (or (jget obj "host") default-host))
+         (sid (jget obj "session_id" 0))
+         (existing (find-agent store host sid))
+         (a (or existing
+                (make-instance 'side2-agent :host host :session-id sid)))
+         (ag (jget obj "agent"))
+         (sp-id (jget obj "space_id")))
+    (when sp-id
+      (setf (agent-space-id a) sp-id)
+      (let ((sn (space-name-for store host sp-id)))
+        (when (> (length sn) 0) (setf (agent-space-name a) sn))))
+    (when (jget obj "tab_id") (setf (agent-tab-id a) (jget obj "tab_id")))
+    (when (jget obj "title")  (setf (agent-title a) (jget obj "title")))
+    (when (jget obj "cols")   (setf (agent-cols a) (jget obj "cols")))
+    (when (jget obj "rows")   (setf (agent-rows a) (jget obj "rows")))
+    (when (jget obj "generation") (setf (agent-generation a) (jget obj "generation")))
+    (multiple-value-bind (v found) (gethash "alive" obj)
+      (when found (setf (agent-alive a) (truthy-json v))))
+    (when (jget obj "exit_status") (setf (agent-exit-status a) (jget obj "exit_status")))
+    (multiple-value-bind (v found) (gethash "attention" obj)
+      (when found (setf (agent-attention a) (truthy-json v))))
+    (multiple-value-bind (v found) (gethash "unread" obj)
+      (when found (setf (agent-unread a) (truthy-json v))))
+    (let ((h (or (and (hash-table-p ag) (jget ag "harness"))
+                 (jget obj "harness"))))
+      (when (and (stringp h) (> (length h) 0))
+        (setf (agent-harness a) h)))
+    (when (hash-table-p ag)
+      (when (jget ag "state")  (setf (agent-state a) (jget ag "state")))
+      (when (jget ag "detail") (setf (agent-detail a) (jget ag "detail"))))
+    (unless (agent-alive a)
+      (setf (agent-state a) "exited"))
+    (when (and (agent-attention a) (string= (agent-state a) "idle"))
+      (setf (agent-state a) "blocked"))
+    (unless existing
+      (setf (store-agents store) (append (store-agents store) (list a))))
+    a))
+
+(defun parse-question (obj default-host)
+  (let* ((opts-vec (jget obj "options"))
+         (opts (if (vectorp opts-vec)
+                   (coerce opts-vec 'list)
+                   nil)))
+    (make-instance 'side2-question
+                   :host (or (jget obj "host") default-host)
+                   :prompt-id (jget obj "prompt_id" 0)
+                   :prompt-epoch (jget obj "prompt_epoch" 0)
+                   :session-id (jget obj "session_id" 0)
+                   :text (or (jget obj "question") "")
+                   :options opts)))
+
+(defun agent-sort-rank (store a)
+  (cond
+    ((agent-question store a) 0)
+    ((or (agent-attention a) (string= (agent-state a) "blocked")) 1)
+    ((string= (agent-state a) "working") 2)
+    ((string= (agent-state a) "idle") 3)
+    (t 4)))
+
+(defun sort-agents! (store)
+  (setf (store-agents store)
+        (stable-sort (copy-list (store-agents store))
+                     (lambda (a b)
+                       (< (agent-sort-rank store a)
+                          (agent-sort-rank store b))))))
+
+(defun apply-terminal-frame! (store msg is-snapshot)
+  (let* ((host (or (jget msg "host") (store-server-host store)))
+         (sid (jget msg "session_id" 0))
+         (a (find-agent store host sid)))
+    (when a
+      (let ((cols (or (jget msg "cols") (agent-cols a)))
+            (rows (or (jget msg "rows") (agent-rows a)))
+            (cur (jget msg "cursor"))
+            (lines (jget msg "lines")))
+        (when (or is-snapshot
+                  (null (agent-screen-rows a))
+                  (/= cols (agent-cols a))
+                  (/= rows (agent-rows a)))
+          (setf (agent-cols a) cols
+                (agent-rows a) rows
+                (agent-screen-rows a) (make-array (max 1 rows) :initial-element nil)))
+        (when (jget msg "generation")
+          (setf (agent-generation a) (jget msg "generation")))
+        (when (hash-table-p cur)
+          (setf (agent-cursor-x a) (or (jget cur "x") 0)
+                (agent-cursor-y a) (or (jget cur "y") 0)
+                (agent-cursor-vis a) (truthy-json (jget cur "visible" :true))))
+        (when (vectorp lines)
+          (let ((grid-rows (agent-screen-rows a))
+                (n (length (agent-screen-rows a))))
+            (loop for line across lines do
+              (let ((y (jget line "y" -1))
+                    (runs (jget line "runs"))
+                    (txt (jget line "text")))
+                (when (and (>= y 0) (< y n))
+                  (setf (aref grid-rows y)
+                        (if (and (vectorp runs) (> (length runs) 0))
+                            (coerce runs 'list)
+                            (when (and (stringp txt) (> (length txt) 0))
+                              (list (jhash "t" txt))))))))))))))
+
+(declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach))
+
+(defun parse-jsonl-chunk (agent chunk-str)
+  "Best-effort parser turning Claude/Codex/Agy JSONL transcript lines into TRANSCRIPT-TURN objects."
+  (let ((turns nil))
+    (with-input-from-string (in chunk-str)
+      (loop for line = (read-line in nil nil)
+            while line do
+              (let ((trimmed (string-trim '(#\Space #\Tab #\Return) line)))
+                (when (> (length trimmed) 1)
+                  (let ((obj (ignore-errors (json-parse trimmed))))
+                    (when (hash-table-p obj)
+                      (let* ((role-raw (or (jget obj "role")
+                                           (jget obj "type")
+                                           (and (hash-table-p (jget obj "message"))
+                                                (jget (jget obj "message") "role"))
+                                           ""))
+                             (msg (jget obj "message"))
+                             (content (or (and (hash-table-p msg) (jget msg "content"))
+                                          (jget obj "content")
+                                          (jget obj "text")
+                                          (jget obj "summary"))))
+                        (cond
+                          ((stringp content)
+                           (when (> (length content) 0)
+                             (push (make-transcript-turn
+                                    :role (cond ((search "user" role-raw :test #'char-equal) "USER")
+                                                ((search "tool" role-raw :test #'char-equal) "TOOL")
+                                                (t "ASST"))
+                                    :summary content
+                                    :detail content)
+                                   turns)))
+                          ((vectorp content)
+                           (loop for part across content do
+                             (when (hash-table-p part)
+                               (let ((pt (or (jget part "type") "")))
+                                 (cond
+                                   ((string= pt "text")
+                                    (let ((tx (or (jget part "text") "")))
+                                      (when (> (length tx) 0)
+                                        (push (make-transcript-turn
+                                               :role (if (search "user" role-raw :test #'char-equal) "USER" "ASST")
+                                               :summary tx :detail tx)
+                                              turns))))
+                                   ((or (string= pt "tool_use") (string= pt "tool_result"))
+                                    (let ((nm (or (jget part "name") pt))
+                                          (dt (json-stringify (or (jget part "input") (jget part "content") ""))))
+                                      (push (make-transcript-turn
+                                             :role "TOOL"
+                                             :summary (format nil "~A (~D chars)" nm (length dt))
+                                             :detail dt :open nil)
+                                            turns))))))))))))))))
+    (when turns
+      (setf (agent-tx-turns agent)
+            (let ((all (append (agent-tx-turns agent) (nreverse turns))))
+              (if (> (length all) 120)
+                  (subseq all (- (length all) 120))
+                  all))))))
+
+(defun handle-side2-message (store msg)
+  "Process one decoded JSON hash-table message from side2ctl ws-serve."
+  (let ((mtype (jget msg "type" "")))
+    (cond
+      ((string= mtype "welcome")
+       (let* ((host (or (jget msg "host") "side2"))
+              (hosts-vec (jget msg "hosts"))
+              (spaces-vec (jget msg "spaces"))
+              (terms-vec (jget msg "terminals"))
+              (qs-vec (jget msg "questions")))
+         (setf (store-server-host store) host
+               (store-is-fleet store) (and (vectorp hosts-vec) (> (length hosts-vec) 0))
+               (store-agents store) nil
+               (store-questions store) nil)
+         (clrhash (store-spaces store))
+         (if (store-is-fleet store)
+             (setf (store-hosts store)
+                   (loop for h across hosts-vec
+                         collect (make-instance 'side2-host
+                                                :id (or (jget h "host") "unknown")
+                                                :daemon-id (or (jget h "daemon_id") 0)
+                                                :status (or (jget h "status") "online"))))
+             (setf (store-hosts store)
+                   (list (make-instance 'side2-host
+                                        :id host
+                                        :url (if (store-ws store)
+                                                 (format nil "ws://~A:~D~A"
+                                                         (ws-client-host (store-ws store))
+                                                         (ws-client-port (store-ws store))
+                                                         (ws-client-path (store-ws store)))
+                                                 "demo")
+                                        :daemon-id (or (jget msg "daemon_id") 0)
+                                        :status "online"))))
+         (when (vectorp spaces-vec)
+           (loop for sp across spaces-vec do
+             (let* ((sh (or (jget sp "host") host))
+                    (sid (jget sp "space_id" 0)))
+               (setf (gethash (cons sh sid) (store-spaces store))
+                     (make-instance 'side2-space
+                                    :host sh :space-id sid
+                                    :name (or (jget sp "name") "")
+                                    :cwd (or (jget sp "cwd") ""))))))
+         (when (vectorp terms-vec)
+           (loop for tm across terms-vec do
+             (parse-agent-from-summary store tm host)))
+         (when (vectorp qs-vec)
+           (setf (store-questions store)
+                 (loop for q across qs-vec collect (parse-question q host))))
+         (sort-agents! store)
+         (setf (store-last-note store)
+               (format nil "connected to ~A (~D agents, ~D prompts)"
+                       host (length (store-agents store)) (length (store-questions store))))))
+
+      ((string= mtype "workspace.updated")
+       (let ((host (or (jget msg "host") (store-server-host store)))
+             (spaces-vec (jget msg "spaces")))
+         (when (vectorp spaces-vec)
+           (loop for sp across spaces-vec do
+             (let* ((sh (or (jget sp "host") host))
+                    (sid (jget sp "space_id" 0)))
+               (setf (gethash (cons sh sid) (store-spaces store))
+                     (make-instance 'side2-space
+                                    :host sh :space-id sid
+                                    :name (or (jget sp "name") "")
+                                    :cwd (or (jget sp "cwd") ""))))))
+         (dolist (a (store-agents store))
+           (when (agent-space-id a)
+             (let ((sn (space-name-for store (agent-host a) (agent-space-id a))))
+               (when (> (length sn) 0) (setf (agent-space-name a) sn)))))))
+
+      ((string= mtype "terminal.summary")
+       (parse-agent-from-summary store msg (store-server-host store))
+       (sort-agents! store))
+
+      ((string= mtype "inbox.event")
+       (let ((ev (jget msg "event" ""))
+             (host (or (jget msg "host") (store-server-host store))))
+         (cond
+           ((string= ev "question.opened")
+            (let ((qobj (jget msg "question")))
+              (when (hash-table-p qobj)
+                (let ((q (parse-question qobj host)))
+                  (setf (store-questions store)
+                        (cons q (remove-if (lambda (x)
+                                             (and (equal (question-prompt-id x) (question-prompt-id q))
+                                                  (string= (question-host x) (question-host q))))
+                                           (store-questions store))))
+                  (let ((a (find-agent store (question-host q) (question-session-id q))))
+                    (when a (setf (agent-attention a) t (agent-state a) "blocked")))
+                  (sort-agents! store)))))
+           ((string= ev "question.resolved")
+            (let ((pid (jget msg "prompt_id")))
+              (setf (store-questions store)
+                    (remove-if (lambda (q)
+                                 (and (equal (question-prompt-id q) pid)
+                                      (or (string= (question-host q) host) (string= host ""))))
+                               (store-questions store)))))
+           ((or (string= ev "notification") (string= ev "bell"))
+            (setf (store-last-note store)
+                  (format nil "~A: ~A" (or (jget msg "title") "bell") (or (jget msg "body") "")))))))
+
+      ((string= mtype "terminal.snapshot")
+       (apply-terminal-frame! store msg t))
+
+      ((string= mtype "terminal.diff")
+       (apply-terminal-frame! store msg nil))
+
+      ((string= mtype "response")
+       (let* ((req-id (jget msg "id"))
+              (ok (truthy-json (jget msg "ok")))
+              (req-name (jget msg "request" ""))
+              (res (jget msg "result"))
+              (ctx (when req-id (gethash req-id (store-pending-reqs store)))))
+         (when req-id (remhash req-id (store-pending-reqs store)))
+         (cond
+           ((not ok)
+            (let ((err (jget msg "error")))
+              (setf (store-last-note store)
+                    (format nil "~A error: ~A"
+                            req-name (if (hash-table-p err) (jget err "message" "failed") "failed")))))
+           ((string= req-name "question.answer")
+            (setf (store-last-note store)
+                  (format nil "answered prompt (~A)" (or (and (hash-table-p res) (jget res "status")) "ok"))))
+           ((string= req-name "transcript.find")
+            (when (and ctx (hash-table-p res) (truthy-json (jget res "found")))
+              (let ((path (jget res "path")))
+                (setf (agent-tx-path ctx) path
+                      (agent-tx-offset ctx) 0
+                      (agent-tx-turns ctx) nil)
+                (send-transcript-tail store ctx))))
+           ((string= req-name "transcript.tail")
+            (when (and ctx (hash-table-p res))
+              (let ((data (jget res "data" ""))
+                    (next-off (jget res "next_offset" 0)))
+                (setf (agent-tx-offset ctx) next-off)
+                (when (> (length data) 0)
+                  (parse-jsonl-chunk ctx data)))))
+           ((string= req-name "inbox.list")
+            (let ((host (store-server-host store))
+                  (terms (and (hash-table-p res) (jget res "terminals")))
+                  (qs (and (hash-table-p res) (jget res "questions"))))
+              (when (vectorp terms)
+                (loop for tm across terms do (parse-agent-from-summary store tm host)))
+              (when (vectorp qs)
+                (setf (store-questions store)
+                      (loop for q across qs collect (parse-question q host))))
+              (sort-agents! store)))))))))
+
+;;; ============================================================================
+;;; Request Emitters
+;;; ============================================================================
+
+(defun send-side2-req (store type fields &optional ctx)
+  (when (and (store-ws store) (ws-client-connected (store-ws store)))
+    (let ((id (store-next-req-id store))
+          (ht (jhash "type" type)))
+      (incf (store-next-req-id store))
+      (setf (gethash "id" ht) id)
+      (loop for (k v) on fields by #'cddr
+            when (not (null v))
+              do (setf (gethash k ht) v))
+      (when ctx (setf (gethash id (store-pending-reqs store)) ctx))
+      (ws-send-text (store-ws store) (json-stringify ht))
+      id)))
+
+(defun send-question-answer (store question option-index)
+  (when question
+    (let ((fields (list "prompt_id" (question-prompt-id question)
+                        "prompt_epoch" (question-prompt-epoch question)
+                        "option_index" option-index)))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (question-host question)))))
+      (send-side2-req store "question.answer" fields question)
+      ;; Optimistically clear local question card
+      (setf (store-questions store) (remove question (store-questions store)))
+      (let ((a (find-agent store (question-host question) (question-session-id question))))
+        (when a
+          (setf (agent-attention a) nil
+                (agent-state a) "working"))))))
+
+(defun send-terminal-attach (store agent cols rows &optional (policy (store-sizing-policy store)))
+  (when agent
+    (let ((prev (store-attached-key store)))
+      (when (and prev (not (equal prev (agent-key agent))))
+        (let ((old (find-agent store (car prev) (cdr prev))))
+          (when old (send-terminal-detach store old)))))
+    (setf (store-attached-key store) (agent-key agent)
+          (store-sizing-policy store) policy)
+    (let ((fields (list "session_id" (agent-session-id agent)
+                        "sizing_policy" policy)))
+      (when (string= policy "follow-active")
+        (setf fields (append fields (list "cols" cols "rows" rows))))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (send-side2-req store "terminal.attach" fields agent))))
+
+(defun send-terminal-detach (store agent)
+  (when agent
+    (let ((fields (list "session_id" (agent-session-id agent))))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (send-side2-req store "terminal.detach" fields))))
+
+(defun send-terminal-input (store agent text)
+  (when (and agent (> (length text) 0))
+    (let ((fields (list "session_id" (agent-session-id agent) "text" text)))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (send-side2-req store "terminal.input" fields))))
+
+(defun send-terminal-key (store agent key-name &optional mods)
+  (when agent
+    (let ((fields (list "session_id" (agent-session-id agent) "key" key-name)))
+      (when mods (setf fields (append fields (list "mods" mods))))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (send-side2-req store "terminal.key" fields))))
+
+(defun send-terminal-resize (store agent cols rows)
+  (when (and agent (string= (store-sizing-policy store) "follow-active"))
+    (let ((fields (list "session_id" (agent-session-id agent) "cols" cols "rows" rows)))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (send-side2-req store "terminal.resize" fields))))
+
+(defun send-transcript-find (store agent)
+  (when agent
+    (let ((fields (list "session_id" (agent-session-id agent))))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (send-side2-req store "transcript.find" fields agent))))
+
+(defun send-transcript-tail (store agent)
+  (when (and agent (agent-tx-path agent))
+    (let ((fields (list "path" (agent-tx-path agent)
+                        "offset" (agent-tx-offset agent)
+                        "max_bytes" 131072)))
+      (when (store-is-fleet store)
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (send-side2-req store "transcript.tail" fields agent))))
+
+(defun send-tab-create (store space-id template &optional host)
+  (let ((fields (list "space_id" space-id "template" template)))
+    (when (and (store-is-fleet store) host)
+      (setf fields (append fields (list "host" host))))
+    (send-side2-req store "tab.create" fields)))
+
+;;; ============================================================================
+;;; Demo / Offline Seed Data (used when launched with --demo)
+;;; ============================================================================
+
+(defun seed-demo-store (store)
+  (setf (store-server-host store) "steam-machine1"
+        (store-hosts store)
+        (list (make-instance 'side2-host :id "steam-machine1" :url "ws://100.96.43.31:8782/v1" :status "online")
+              (make-instance 'side2-host :id "chungus2"       :url "ws://100.64.0.14:8782/v1"  :status "online")))
+  (let ((a1 (make-instance 'side2-agent
+                           :host "steam-machine1" :session-id 101 :space-name "lilac-os"
+                           :title "claude" :harness "claude" :state "blocked" :attention t
+                           :cols 160 :rows 48
+                           :tx-turns (list
+                                      (make-transcript-turn :role "USER" :summary "Verify image/hardware dependencies and build next smoke.")
+                                      (make-transcript-turn :role "TOOL" :summary "make test-unit -> 430/430 PASS (1.84s)" :detail "All unit tests and LDD_MISSING=0 checks green.")
+                                      (make-transcript-turn :role "ASST" :summary "All checks green. Ready for serial smoke or full hardware USB image?"))))
+        (a2 (make-instance 'side2-agent
+                           :host "steam-machine1" :session-id 102 :space-name "cadrlet"
+                           :title "agy" :harness "agy" :state "working" :cols 128 :rows 37
+                           :tx-turns (list
+                                      (make-transcript-turn :role "ASST" :summary "Running Phase 1 pure-CL side2.phone.v1 client on Alpine x86."))))
+        (a3 (make-instance 'side2-agent
+                           :host "chungus2" :session-id 201 :space-name "switchyard"
+                           :title "codex" :harness "codex" :state "idle" :cols 140 :rows 40)))
+    (setf (agent-screen-rows a1)
+          (vector
+           (list (jhash "t" "╭─ claude @ steam-machine1 :: ~/Repos/lilac/lilac-os (main)" "fg" 8))
+           nil
+           (list (jhash "t" "● Bash(make test-unit)" "fg" 6))
+           (list (jhash "t" "  ⎿  430/430 unit tests PASSED · LDD_MISSING=0" "fg" 2))
+           nil
+           (list (jhash "t" "▲ Waiting on side2_ask_user: Run smoke-qemu-serial or full image/hardware?" "fg" 3))))
+    (setf (store-agents store) (list a1 a2 a3)
+          (store-questions store)
+          (list (make-instance 'side2-question
+                               :host "steam-machine1" :prompt-id 9 :prompt-epoch 14 :session-id 101
+                               :text "Ready to run smoke-qemu-serial first or build full image/hardware?"
+                               :options (list "Run smoke-qemu-serial first (Recommended)"
+                                              "Build full image/hardware right now"
+                                              "Skip image build; unit tests only")))
+          (store-last-note store) "demo mode (pass --url ws://HOST:8782/v1 --token-file PATH for live side2d)")))
