@@ -500,8 +500,13 @@
   (let ((gr (make-instance 'greeter-state :username "swatson" :password "secret" :demo t)))
     (check "render-greeter-pass" (progn (render-greeter (app-grid app) gr) t))
     (setf (gr-focus gr) :username (gr-theme gr) :paper)
-    (check "render-greeter-user-paper" (progn (render-greeter (app-grid app) gr) t)))
-  ;; F1 Desk Tree View (Host -> Space -> Tab -> Agent/Shell)
+    (check "render-greeter-user-paper" (progn (render-greeter (app-grid app) gr) t))))
+
+;; 6b. F1 Desk Tree View + Create / Delete (with confirm) Dialogs
+(let* ((st (make-instance 'side2-store))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 35) :theme :amber)))
+  (seed-demo-store st)
+  (sync-globals app)
   (setf (app-room app) :desk (app-desk-view app) :tree)
   (clrhash (app-desk-collapsed app))
   (let ((nodes (build-desk-tree app)))
@@ -529,7 +534,33 @@
     (check "desk-toggle-flat" (eq (app-desk-view app) :flat))
     (check "desk-render-flat" (progn (render-desk app) t))
     (handle-key app :tab)
-    (check "desk-toggle-tree" (eq (app-desk-view app) :tree))))
+    (check "desk-toggle-tree" (eq (app-desk-view app) :tree))
+    ;; Add Space / Tab / Shell dialog + render + cycling
+    (handle-key app #\n)
+    (check "create-dlg-open" (eq (app-dialog-mode app) :create))
+    (check "create-dlg-render" (progn (render-desk-dialog app) t))
+    (handle-key app :right) ; cycle kind
+    (check "create-dlg-render-after-cycle" (progn (render-desk-dialog app) t))
+    (handle-key app :esc)
+    (check "create-dlg-esc" (null (app-dialog-mode app)))
+    ;; Delete Shell / Tab / Space dialog (with safe cancel on Enter & explicit y confirm)
+    (select-agent app (first (store-agents st)))
+    (handle-key app #\d)
+    (check "delete-dlg-open" (and (eq (app-dialog-mode app) :delete)
+                                  (eq (app-dlg-kind app) :shell)))
+    (check "delete-dlg-render-shell" (progn (render-desk-dialog app) t))
+    (handle-key app :right)
+    (check "delete-dlg-cycle-tab" (eq (app-dlg-kind app) :tab))
+    (handle-key app :right)
+    (check "delete-dlg-cycle-space" (eq (app-dlg-kind app) :space))
+    (check "delete-dlg-render-space" (progn (render-desk-dialog app) t))
+    ;; Safe default: Enter cancels instead of deleting!
+    (handle-key app :enter)
+    (check "delete-dlg-enter-safe-cancel" (null (app-dialog-mode app)))
+    ;; Clear bell flag locally via x
+    (setf (agent-attention (first (store-agents st))) t)
+    (handle-key app #\x)
+    (check "clear-bell-key" (not (agent-attention (first (store-agents st)))))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

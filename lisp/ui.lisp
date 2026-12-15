@@ -26,6 +26,20 @@
    (desk-collapsed   :initform (make-hash-table :test #'equal) :accessor app-desk-collapsed)
    (desk-cursor-key  :initform nil   :accessor app-desk-cursor-key)
    (desk-scroll      :initform 0     :accessor app-desk-scroll)
+   ;; F1 Desk Create / Delete (with confirm) modal state
+   (dialog-mode      :initform nil   :accessor app-dialog-mode)      ; nil | :create | :delete
+   (dlg-kind         :initform :tab  :accessor app-dlg-kind)         ; :space | :tab | :shell
+   (dlg-field        :initform 0     :accessor app-dlg-field)
+   (dlg-host         :initform ""    :accessor app-dlg-host)
+   (dlg-space-id     :initform nil   :accessor app-dlg-space-id)
+   (dlg-tab-id       :initform nil   :accessor app-dlg-tab-id)
+   (dlg-session-id   :initform nil   :accessor app-dlg-session-id)
+   (dlg-template     :initform "shell" :accessor app-dlg-template)
+   (dlg-name         :initform ""    :accessor app-dlg-name)
+   (dlg-cwd          :initform ""    :accessor app-dlg-cwd)
+   (dlg-target-label :initform ""    :accessor app-dlg-target-label)
+   (dlg-target-count :initform 0     :accessor app-dlg-target-count)
+   (dlg-target-agent :initform nil   :accessor app-dlg-target-agent)
    (jump-mode        :initform nil   :accessor app-jump-mode)
    (fuzzy-open       :initform nil   :accessor app-fuzzy-open)
    (fuzzy-query      :initform ""    :accessor app-fuzzy-query)
@@ -357,6 +371,69 @@
 (defun reconnect ()
   (when *app*
     (attempt-connect *app*)))
+
+(defun create-space (name &key host cwd (template "shell"))
+  "Create a new side2 Space on HOST (or current host) via space.create."
+  (when *app*
+    (let* ((st (app-store *app*))
+           (h (or host (and (current-agent *app*) (agent-host (current-agent *app*)))
+                  (and (store-hosts st) (host-id (first (store-hosts st))))
+                  (store-server-host st))))
+      (send-space-create st h name :cwd cwd :template template)
+      (setf (app-last-echo *app*) (format nil "(create-space ~S :host ~S)" name h)
+            (app-dirty *app*) t)
+      (list :space.create h name template))))
+
+(defun create-tab (space-id &key (template "shell") host cwd title)
+  "Create a new side2 Tab/Shell/Agent inside SPACE-ID via tab.create."
+  (when *app*
+    (let* ((st (app-store *app*))
+           (h (or host (and (current-agent *app*) (agent-host (current-agent *app*)))
+                  (store-server-host st))))
+      (send-tab-create st space-id template :host h :cwd cwd :title title)
+      (setf (app-last-echo *app*) (format nil "(create-tab ~D ~S)" space-id template)
+            (app-dirty *app*) t)
+      (list :tab.create h space-id template))))
+
+(defun close-terminal (&optional agent)
+  "Close AGENT (or *current*) via terminal.close."
+  (when *app*
+    (let ((a (or agent (current-agent *app*))))
+      (when a
+        (send-terminal-close (app-store *app*) a)
+        (setf (app-last-echo *app*) (format nil "(close-terminal #~D)" (agent-session-id a))
+              (app-dirty *app*) t)
+        a))))
+
+(defun close-tab (tab-id &optional host)
+  "Close TAB-ID via tab.close."
+  (when *app*
+    (let ((h (or host (and (current-agent *app*) (agent-host (current-agent *app*)))
+                 (store-server-host (app-store *app*)))))
+      (send-tab-close (app-store *app*) h tab-id)
+      (setf (app-last-echo *app*) (format nil "(close-tab #~D)" tab-id)
+            (app-dirty *app*) t)
+      (list :tab.close h tab-id))))
+
+(defun delete-space (space-id &optional host)
+  "Delete SPACE-ID via space.delete."
+  (when *app*
+    (let ((h (or host (and (current-agent *app*) (agent-host (current-agent *app*)))
+                 (store-server-host (app-store *app*)))))
+      (send-space-delete (app-store *app*) h space-id)
+      (setf (app-last-echo *app*) (format nil "(delete-space #~D)" space-id)
+            (app-dirty *app*) t)
+      (list :space.delete h space-id))))
+
+(defun clear-bell (&optional agent)
+  "Clear latched attention/unread bell flags on AGENT (or *current*) via terminal.clear_flags."
+  (when *app*
+    (let ((a (or agent (current-agent *app*))))
+      (when a
+        (send-terminal-clear-flags (app-store *app*) a)
+        (setf (app-last-echo *app*) (format nil "(clear-bell #~D)" (agent-session-id a))
+              (app-dirty *app*) t)
+        a))))
 
 (defun rename-terminal (name &optional agent)
   "Rename AGENT (or currently selected agent) via side2.phone.v1 terminal.rename.
@@ -963,7 +1040,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                     (incf ry))))
               (incf ry)))))
     (grid-put g (- rows 2) rx
-              "[Enter/Space] expand/collapse   [h/l] tree   [c] collapse tabs   [Tab] flat view"
+              "[n] new  [d] del  [Enter/Space] fold  [c] tabs  [Tab] flat"
               dim bg 0 rw)))
 
 (defun render-desk (app)
@@ -1188,8 +1265,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
              (let ((ay (- rows 2)))
                (grid-put g ay rx
                          (if q
-                             "[1-9] answer  [Enter] attach  [v] log  [R] rename  [Tab] flat"
-                             "[Enter] attach F2  [v] log F3  [R] rename  [i] inspect  [Tab] flat")
+                             "[1-9] answer  [Enter] F2  [n] new  [d] del  [R] rename"
+                             "[Enter] F2  [v] log  [n] new  [d] del  [R] rename  [x] bell")
                          dim bg 0 rw)))))))))
 
 ;;; ============================================================================
@@ -1780,7 +1857,10 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           "  g <key>    Jump directly to any visible agent by its highlighted tag"
           "  1..9       Answer the selected agent's pending side2_ask_user option"
           "  Enter      On agent: attach F2 Term  |  On group: expand / collapse"
+          "  n / +      Open Add Space / Add Tab / Add Shell dialog"
+          "  d / Del    Open Delete Shell / Delete Tab / Delete Space dialog (confirm)"
           "  R          Rename the selected terminal (opens :rename ; empty clears)"
+          "  x          Clear latched bell/attention flag (terminal.clear_flags)"
           "  v          Open the selected agent's reflowed transcript in F3 Log"
           "  i          Inspect the selected agent CLOS object in F4 Lisp"
           "  r          Refresh inbox.list from side2d"
@@ -2235,6 +2315,404 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
               (when spark
                 (grid-put g fy (max rx (- (+ rx rw) (length spark))) spark cyan bg))))))))
 
+;;; ============================================================================
+;;; F1 Desk Modals: Add Space / Tab / Shell & Delete (with Confirm)
+;;; ============================================================================
+
+(defun spaces-for-host (store host-id)
+  "Return sorted list of SIDE2-SPACE objects belonging to HOST-ID."
+  (let ((acc nil))
+    (maphash (lambda (k sp)
+               (declare (ignore k))
+               (when (or (null host-id) (string= host-id "")
+                         (string= (space-host sp) host-id))
+                 (push sp acc)))
+             (store-spaces store))
+    (sort acc #'< :key #'space-id)))
+
+(defun host-ids-list (store)
+  (let ((ids (mapcar #'host-id (store-hosts store))))
+    (dolist (a (store-agents store))
+      (pushnew (agent-host a) ids :test #'string=))
+    (or ids (list (store-server-host store)))))
+
+(defun desk-focused-node (app)
+  (when (eq (app-desk-view app) :tree)
+    (let ((nodes (build-desk-tree app)))
+      (when (> (length nodes) 0)
+        (aref nodes (desk-cursor-index app nodes))))))
+
+(defun sync-create-dialog-space! (app)
+  (let* ((sps (spaces-for-host (app-store app) (app-dlg-host app)))
+         (cur (app-dlg-space-id app)))
+    (unless (and cur (find cur sps :key #'space-id :test #'eql))
+      (setf (app-dlg-space-id app) (when sps (space-id (first sps)))))))
+
+(defun open-create-dialog (app)
+  "Open the Add Space / Add Tab / Add Shell modal pre-filled from the focused Desk tree node."
+  (let* ((st (app-store app))
+         (nd (desk-focused-node app))
+         (sel (current-agent app))
+         (h (cond
+              ((and nd (eq (desk-node-kind nd) :host)) (second (desk-node-key nd)))
+              ((and nd (member (desk-node-kind nd) '(:space :tab))) (second (desk-node-key nd)))
+              ((and nd (eq (desk-node-kind nd) :agent) (desk-node-agent nd)) (agent-host (desk-node-agent nd)))
+              (sel (agent-host sel))
+              (t (first (host-ids-list st)))))
+         (sp-id (cond
+                  ((and nd (eq (desk-node-kind nd) :space))
+                   (let ((v (third (desk-node-key nd)))) (when (integerp v) v)))
+                  ((and nd (eq (desk-node-kind nd) :tab))
+                   (let ((v (third (desk-node-key nd)))) (when (integerp v) v)))
+                  ((and nd (eq (desk-node-kind nd) :agent) (desk-node-agent nd))
+                   (agent-space-id (desk-node-agent nd)))
+                  (sel (agent-space-id sel))
+                  (t nil)))
+         (kind (cond
+                 ((and nd (eq (desk-node-kind nd) :host)) :space)
+                 ((and nd (eq (desk-node-kind nd) :space)) :tab)
+                 ((and nd (member (desk-node-kind nd) '(:tab :agent))) :shell)
+                 ((null (spaces-for-host st h)) :space)
+                 (t :tab))))
+    (setf (app-dialog-mode app) :create
+          (app-dlg-kind app) kind
+          (app-dlg-field app) 0
+          (app-dlg-host app) (or h (store-server-host st))
+          (app-dlg-space-id app) sp-id
+          (app-dlg-template app) (if (eq kind :shell) "shell" "shell")
+          (app-dlg-name app) ""
+          (app-dlg-cwd app) ""
+          (app-jump-mode app) nil
+          (app-dirty app) t)
+    (sync-create-dialog-space! app)))
+
+(defun sync-delete-dialog-meta! (app)
+  (let* ((st (app-store app))
+         (h (app-dlg-host app))
+         (kind (app-dlg-kind app)))
+    (case kind
+      (:shell
+       (let ((a (or (app-dlg-target-agent app)
+                    (and (app-dlg-session-id app) (find-agent st h (app-dlg-session-id app))))))
+         (setf (app-dlg-target-agent app) a
+               (app-dlg-target-count app) (if a 1 0)
+               (app-dlg-target-label app)
+               (if a
+                   (format nil "~A · ~A (#~D) @ ~A"
+                           (agent-harness a) (agent-display-name a) (agent-session-id a) (agent-host a))
+                   "No shell selected"))))
+      (:tab
+       (let* ((tid (app-dlg-tab-id app))
+              (kids (remove-if-not (lambda (a) (and (string= (agent-host a) h) (equal (agent-tab-id a) tid)))
+                                   (store-agents st)))
+              (tt (or (loop for a in kids when (> (length (agent-tab-title a)) 0) return (agent-tab-title a))
+                      (if tid (format nil "tab-~D" tid) "(no tab)"))))
+         (setf (app-dlg-target-count app) (length kids)
+               (app-dlg-target-label app)
+               (if tid
+                   (format nil "Tab ~A (#~D) @ ~A" tt tid h)
+                   "No tab_id available for this item"))))
+      (:space
+       (let* ((spid (app-dlg-space-id app))
+              (kids (remove-if-not (lambda (a) (and (string= (agent-host a) h) (equal (agent-space-id a) spid)))
+                                   (store-agents st)))
+              (sn (or (space-name-for st h spid) "")))
+         (setf (app-dlg-target-count app) (length kids)
+               (app-dlg-target-label app)
+               (if spid
+                   (format nil "Space ~A (#~D) @ ~A"
+                           (if (> (length sn) 0) sn (format nil "space-~D" spid)) spid h)
+                   "No space_id available for this item")))))))
+
+(defun open-delete-dialog (app)
+  "Open Delete Shell / Delete Tab / Delete Space confirmation modal for the focused Desk item."
+  (let* ((nd (desk-focused-node app))
+         (sel (current-agent app))
+         (kind nil)
+         (h nil)
+         (sp-id nil)
+         (tb-id nil)
+         (sid nil)
+         (ag nil))
+    (cond
+      ((and nd (eq (desk-node-kind nd) :space))
+       (let ((v (third (desk-node-key nd))))
+         (when (integerp v)
+           (setf kind :space h (second (desk-node-key nd)) sp-id v))))
+      ((and nd (eq (desk-node-kind nd) :tab))
+       (let ((sv (third (desk-node-key nd)))
+             (tv (fourth (desk-node-key nd))))
+         (setf h (second (desk-node-key nd))
+               sp-id (when (integerp sv) sv)
+               tb-id (when (integerp tv) tv)
+               kind (cond (tb-id :tab) (sp-id :space) (t nil)))))
+      ((and nd (eq (desk-node-kind nd) :agent) (desk-node-agent nd))
+       (setf ag (desk-node-agent nd)))
+      ((and nd (eq (desk-node-kind nd) :host))
+       (setf (app-last-echo app) "; select a Space, Tab, or Shell to delete"
+             (app-dirty app) t)
+       (return-from open-delete-dialog nil))
+      (sel (setf ag sel)))
+    (when ag
+      (setf kind :shell
+            h (agent-host ag)
+            sp-id (agent-space-id ag)
+            tb-id (agent-tab-id ag)
+            sid (agent-session-id ag)))
+    (unless kind
+      (setf (app-last-echo app) "; nothing deletable selected"
+            (app-dirty app) t)
+      (return-from open-delete-dialog nil))
+    (setf (app-dialog-mode app) :delete
+          (app-dlg-kind app) kind
+          (app-dlg-host app) (or h "")
+          (app-dlg-space-id app) sp-id
+          (app-dlg-tab-id app) tb-id
+          (app-dlg-session-id app) sid
+          (app-dlg-target-agent app) ag
+          (app-jump-mode app) nil
+          (app-dirty app) t)
+    (sync-delete-dialog-meta! app)))
+
+(defun create-dialog-fields (app)
+  (case (app-dlg-kind app)
+    (:space '(:kind :host :template :name :cwd))
+    (:shell '(:kind :host :space :name :cwd))
+    (t      '(:kind :host :space :template :name :cwd))))
+
+(defun render-desk-dialog (app)
+  (let* ((g (app-grid app))
+         (cols (cell-grid-cols g))
+         (rows (cell-grid-rows g))
+         (th (app-theme app))
+         (bg (theme-color th :bg))
+         (bg2 (theme-color th :bg2))
+         (bar-bg (theme-color th :bar))
+         (sel-bg (theme-color th :sel))
+         (err-bg (theme-color th :err-bg))
+         (fg (theme-color th :fg))
+         (fg-s (theme-color th :fg-strong))
+         (dim (theme-color th :dim))
+         (rule (theme-color th :rule))
+         (cyan (theme-color th :cyan))
+         (amber (theme-color th :amber))
+         (green (theme-color th :green))
+         (red (theme-color th :red)))
+    (setf (cell-grid-cursor-visible g) nil)
+    (cond
+      ((eq (app-dialog-mode app) :create)
+       (let* ((fields (create-dialog-fields app))
+              (nf (length fields))
+              (fidx (max 0 (min (1- nf) (app-dlg-field app))))
+              (w (max 54 (min 74 (- cols 8))))
+              (h (+ 7 (* nf 2)))
+              (x0 (floor (- cols w) 2))
+              (y0 (max 2 (floor (- rows h) 2)))
+              (st (app-store app)))
+         (setf (app-dlg-field app) fidx)
+         (grid-fill-rect g y0 x0 h w bg2 fg)
+         (grid-fill g y0 x0 w bar-bg fg-s)
+         (grid-hline g y0 x0 w cyan bar-bg)
+         (grid-put g (1+ y0) (+ x0 2) "ADD SPACE / TAB / SHELL  (side2.phone.v1)" cyan bg2 +attr-bold+ (- w 4))
+         (grid-hline g (+ y0 2) (+ x0 1) (- w 2) rule bg2)
+         (loop for fk in fields for i from 0
+               for ry = (+ y0 4 (* i 2))
+               for foc = (= i fidx)
+               for vbg = (if foc sel-bg bg) do
+                 (let ((lbl (case fk
+                              (:kind     "KIND")
+                              (:host     "HOST")
+                              (:space    "SPACE")
+                              (:template "TEMPLATE")
+                              (:name     (if (eq (app-dlg-kind app) :space) "NAME*" "TITLE"))
+                              (:cwd      "CWD")))
+                       (val (case fk
+                              (:kind
+                               (case (app-dlg-kind app)
+                                 (:space "< Space >")
+                                 (:shell "< Shell (in Tab) >")
+                                 (t      "< Tab / Agent >")))
+                              (:host
+                               (format nil "< ~A >" (app-dlg-host app)))
+                              (:space
+                               (let* ((spid (app-dlg-space-id app))
+                                      (sn (and spid (space-name-for st (app-dlg-host app) spid))))
+                                 (if spid
+                                     (format nil "< ~A (#~D) >" (if (> (length sn) 0) sn "space") spid)
+                                     "< (no spaces — pick KIND=Space) >")))
+                              (:template
+                               (format nil "< ~A >" (app-dlg-template app)))
+                              (:name (app-dlg-name app))
+                              (:cwd  (app-dlg-cwd app)))))
+                   (grid-put g ry (+ x0 2) lbl (if foc cyan dim) bg2 +attr-bold+ 10)
+                   (grid-fill g ry (+ x0 13) (- w 15) vbg fg-s)
+                   (grid-put g ry (+ x0 14) val
+                             (cond ((member fk '(:kind :template)) (if foc amber fg-s))
+                                   (foc fg-s)
+                                   (t fg))
+                             vbg (if foc +attr-bold+ 0) (- w 17))
+                   (when (and foc (member fk '(:name :cwd)))
+                     (setf (cell-grid-cursor-x g) (min (+ x0 w -3) (+ x0 14 (length val)))
+                           (cell-grid-cursor-y g) ry
+                           (cell-grid-cursor-visible g) t))))
+         (let ((fy (+ y0 h -1)))
+           (grid-fill g fy x0 w bar-bg dim)
+           (grid-put g fy (+ x0 2) "[Tab/Up/Dn] field   [Left/Right] cycle   [Enter] create   [Esc] cancel"
+                     dim bar-bg 0 (- w 4)))))
+
+      ((eq (app-dialog-mode app) :delete)
+       (let* ((w (max 56 (min 76 (- cols 8))))
+              (h 12)
+              (x0 (floor (- cols w) 2))
+              (y0 (max 2 (floor (- rows h) 2)))
+              (kind (app-dlg-kind app))
+              (cnt (app-dlg-target-count app))
+              (severe (or (eq kind :space) (> cnt 1)))
+              (hdr (case kind
+                     (:space "CONFIRM DELETE SPACE")
+                     (:tab   "CONFIRM DELETE TAB")
+                     (t      "CONFIRM DELETE SHELL")))
+              (warn-msg (case kind
+                          (:space (format nil "Permanently deletes this space and ~D active terminal~:P!" cnt))
+                          (:tab   (format nil "Closes this tab and ~D terminal session~:P inside it." cnt))
+                          (t      "Closes this terminal session (SIGHUP to remote process)."))))
+         (grid-fill-rect g y0 x0 h w (if severe err-bg bg2) fg-s)
+         (grid-hline g y0 x0 w (if severe red amber) (if severe err-bg bg2))
+         (grid-put g (+ y0 1) (+ x0 2) (format nil "! ~A" hdr) (if severe red amber)
+                   (if severe err-bg bg2) +attr-bold+ (- w 4))
+         (grid-hline g (+ y0 2) (+ x0 1) (- w 2) rule (if severe err-bg bg2))
+         (grid-put g (+ y0 4) (+ x0 3) "TARGET:" dim (if severe err-bg bg2) +attr-bold+)
+         (grid-put g (+ y0 4) (+ x0 12) (app-dlg-target-label app) fg-s (if severe err-bg bg2) +attr-bold+ (- w 14))
+         (grid-put g (+ y0 6) (+ x0 3) warn-msg (if severe red amber) (if severe err-bg bg2) 0 (- w 6))
+         (grid-put g (+ y0 8) (+ x0 3) "Scope: [Left/Right] switch Shell / Tab / Space when available"
+                   dim (if severe err-bg bg2) 0 (- w 6))
+         (let ((fy (+ y0 h -2)))
+           (grid-fill g fy x0 w bar-bg fg-s)
+           (grid-put g fy (+ x0 3) "[y] CONFIRM DELETE" (if severe red amber) bar-bg +attr-bold+)
+           (grid-put g fy (+ x0 26) "[n / Esc] Cancel (safe default)" green bar-bg +attr-bold+ (- w 28))))))))
+
+(defun cycle-list-item (items current delta)
+  (if (null items)
+      current
+      (let ((pos (or (position current items :test #'equal) 0)))
+        (nth (mod (+ pos (length items) delta) (length items)) items))))
+
+(defun submit-create-dialog (app)
+  (let* ((st (app-store app))
+         (kind (app-dlg-kind app))
+         (host (app-dlg-host app))
+         (name (string-trim '(#\Space #\Tab) (app-dlg-name app)))
+         (cwd  (string-trim '(#\Space #\Tab) (app-dlg-cwd app)))
+         (tmpl (if (eq kind :shell) "shell" (app-dlg-template app))))
+    (cond
+      ((eq kind :space)
+       (if (zerop (length name))
+           (setf (app-last-echo app) "; Space name is required" (app-dirty app) t)
+           (progn
+             (send-space-create st host name :cwd cwd :template tmpl)
+             (setf (app-dialog-mode app) nil
+                   (app-last-echo app) (format nil "(space.create ~S @~A ~A)" name host tmpl)
+                   (app-dirty app) t))))
+      (t
+       (let ((spid (app-dlg-space-id app)))
+         (if (null spid)
+             (setf (app-last-echo app) "; No space on this host — pick KIND=Space first" (app-dirty app) t)
+             (progn
+               (send-tab-create st spid tmpl :host host :cwd cwd :title name)
+               (setf (app-dialog-mode app) nil
+                     (app-last-echo app) (format nil "(tab.create space#~D ~A @~A)" spid tmpl host)
+                     (app-dirty app) t))))))))
+
+(defun submit-delete-dialog (app)
+  (let ((st (app-store app))
+        (kind (app-dlg-kind app))
+        (h (app-dlg-host app)))
+    (case kind
+      (:shell
+       (let ((a (app-dlg-target-agent app)))
+         (when a
+           (send-terminal-close st a)
+           (setf (app-last-echo app) (format nil "(terminal.close #~D @~A)" (agent-session-id a) (agent-host a))))))
+      (:tab
+       (when (integerp (app-dlg-tab-id app))
+         (send-tab-close st h (app-dlg-tab-id app))
+         (setf (app-last-echo app) (format nil "(tab.close #~D @~A)" (app-dlg-tab-id app) h))))
+      (:space
+       (when (integerp (app-dlg-space-id app))
+         (send-space-delete st h (app-dlg-space-id app))
+         (setf (app-last-echo app) (format nil "(space.delete #~D @~A)" (app-dlg-space-id app) h)))))
+    (setf (app-dialog-mode app) nil
+          (app-dirty app) t)))
+
+(defun handle-desk-dialog-key (app key)
+  (cond
+    ((eq key :esc)
+     (setf (app-dialog-mode app) nil (app-last-echo app) "; cancelled" (app-dirty app) t))
+    ((eq (app-dialog-mode app) :delete)
+     (cond
+       ((member key '(#\y #\Y))
+        (submit-delete-dialog app))
+       ((or (member key '(#\n #\N)) (eq key :enter))
+        (setf (app-dialog-mode app) nil (app-last-echo app) "; delete cancelled" (app-dirty app) t))
+       ((or (eq key :left) (eq key :right) (eql key #\h) (eql key #\l))
+        (let* ((avail (remove nil
+                              (list (when (app-dlg-target-agent app) :shell)
+                                    (when (integerp (app-dlg-tab-id app)) :tab)
+                                    (when (integerp (app-dlg-space-id app)) :space))))
+               (delta (if (or (eq key :left) (eql key #\h)) -1 1)))
+          (when (> (length avail) 1)
+            (setf (app-dlg-kind app) (cycle-list-item avail (app-dlg-kind app) delta)
+                  (app-dirty app) t)
+            (sync-delete-dialog-meta! app))))))
+    ((eq (app-dialog-mode app) :create)
+     (let* ((fields (create-dialog-fields app))
+            (nf (length fields))
+            (fidx (max 0 (min (1- nf) (app-dlg-field app))))
+            (fk (nth fidx fields))
+            (st (app-store app)))
+       (cond
+         ((or (eq key :tab) (eq key :down))
+          (setf (app-dlg-field app) (mod (1+ fidx) nf) (app-dirty app) t))
+         ((or (eq key :shift-tab) (eq key :up))
+          (setf (app-dlg-field app) (mod (+ fidx nf -1) nf) (app-dirty app) t))
+         ((eq key :enter)
+          (submit-create-dialog app))
+         ((and (member fk '(:kind :host :space :template))
+               (or (eq key :left) (eq key :right) (eql key #\Space)))
+          (let ((delta (if (eq key :left) -1 1)))
+            (case fk
+              (:kind
+               (setf (app-dlg-kind app) (cycle-list-item '(:space :tab :shell) (app-dlg-kind app) delta))
+               (when (eq (app-dlg-kind app) :shell) (setf (app-dlg-template app) "shell"))
+               (sync-create-dialog-space! app))
+              (:host
+               (setf (app-dlg-host app) (cycle-list-item (host-ids-list st) (app-dlg-host app) delta))
+               (sync-create-dialog-space! app))
+              (:space
+               (let ((sp-ids (mapcar #'space-id (spaces-for-host st (app-dlg-host app)))))
+                 (when sp-ids
+                   (setf (app-dlg-space-id app) (cycle-list-item sp-ids (app-dlg-space-id app) delta)))))
+              (:template
+               (let ((tmpls (if (eq (app-dlg-kind app) :space)
+                                '("shell" "claude" "codex" "agy" "none")
+                                '("shell" "claude" "codex" "agy"))))
+                 (setf (app-dlg-template app) (cycle-list-item tmpls (app-dlg-template app) delta))))))
+          (setf (app-dirty app) t))
+         ((eq key :backspace)
+          (case fk
+            (:name (let ((s (app-dlg-name app)))
+                     (when (> (length s) 0) (setf (app-dlg-name app) (subseq s 0 (1- (length s))) (app-dirty app) t))))
+            (:cwd  (let ((s (app-dlg-cwd app)))
+                     (when (> (length s) 0) (setf (app-dlg-cwd app) (subseq s 0 (1- (length s))) (app-dirty app) t))))))
+         ((equal key '(:ctrl #\u))
+          (case fk
+            (:name (setf (app-dlg-name app) "" (app-dirty app) t))
+            (:cwd  (setf (app-dlg-cwd app) "" (app-dirty app) t))))
+         ((characterp key)
+          (case fk
+            (:name (setf (app-dlg-name app) (concatenate 'string (app-dlg-name app) (string key)) (app-dirty app) t))
+            (:cwd  (setf (app-dlg-cwd app)  (concatenate 'string (app-dlg-cwd app)  (string key)) (app-dirty app) t)))))))))
+
 (defun render-app (app)
   (sync-globals app)
   (let* ((g (app-grid app))
@@ -2254,6 +2732,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
             (:docs       (render-docs app))
             (:yard       (render-yard app)))
           (render-bottom-bar app)
+          (when (app-dialog-mode app)
+            (render-desk-dialog app))
           (when (app-fuzzy-open app)
             (render-fuzzy-overlay app))))
     (let ((ansi (grid-diff-ansi g)))
@@ -2412,6 +2892,11 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
      (open-fuzzy-picker app) (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (char= (second key) #\;))
      (return-from-interrupt app) (return-from handle-key)))
+
+  ;; 1a. F1 Desk Create / Delete modal capture
+  (when (app-dialog-mode app)
+    (handle-desk-dialog-key app key)
+    (return-from handle-key))
 
   ;; 1b. Fuzzy picker overlay capture
   (when (app-fuzzy-open app)
@@ -2802,6 +3287,12 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                        (setf (gethash (desk-node-key nd) (app-desk-collapsed app)) t))
                    (setf (app-dirty app) t))))
               (switch-room app :terminal)))
+         ((or (eql key #\n) (eql key #\+))
+          (open-create-dialog app))
+         ((or (eql key #\d) (eq key :delete))
+          (open-delete-dialog app))
+         ((eql key #\x)
+          (clear-bell))
          ((eql key #\v)   (switch-room app :transcript))
          ((eql key #\i)   (setf (app-inspector-open app) t) (switch-room app :listener))
          ((eql key #\R)
@@ -3002,6 +3493,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                        (let ((msg (ignore-errors (json-parse raw))))
                          (when (hash-table-p msg)
                            (handle-side2-message (app-store app) msg)
+                           (when (and (string= (jget msg "type" "") "response")
+                                      (not (truthy-json (jget msg "ok"))))
+                             (setf (app-last-echo app) (format nil "; ~A" (store-last-note (app-store app)))))
                            (setf (app-dirty app) t))))
                    (side2-error (c)
                      (setf (app-restart-cond app) c

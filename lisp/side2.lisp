@@ -249,7 +249,8 @@
                             (when (and (stringp txt) (> (length txt) 0))
                               (list (jhash "t" txt))))))))))))))
 
-(declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach))
+(declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach)
+         (ftype (function (t t t &optional t) t) send-side2-req))
 
 (defun strip-xml-tag (s tag)
   (let* ((open-t (format nil "<~A>" tag))
@@ -600,11 +601,60 @@
                   (terms (and (hash-table-p res) (jget res "terminals")))
                   (qs (and (hash-table-p res) (jget res "questions"))))
               (when (vectorp terms)
-                (loop for tm across terms do (parse-agent-from-summary store tm host)))
+                (let ((seen (make-hash-table :test #'equal)))
+                  (loop for tm across terms do
+                    (let ((a (parse-agent-from-summary store tm host)))
+                      (when a (setf (gethash (agent-key a) seen) t))))
+                  ;; Drop agents that no longer exist on the server
+                  (setf (store-agents store)
+                        (remove-if-not (lambda (a) (gethash (agent-key a) seen))
+                                       (store-agents store)))))
               (when (vectorp qs)
                 (setf (store-questions store)
                       (loop for q across qs collect (parse-question q host))))
-              (sort-agents! store)))))))))
+              (sort-agents! store)))
+           ((string= req-name "space.create")
+            (let* ((sp (and (hash-table-p res) (jget res "space")))
+                   (sp-host (or (and (hash-table-p sp) (jget sp "host"))
+                                (and (hash-table-p res) (jget res "host"))
+                                (store-server-host store)))
+                   (sp-id (and (hash-table-p sp) (jget sp "space_id")))
+                   (sp-name (or (and (hash-table-p sp) (jget sp "name")) "")))
+              (when (integerp sp-id)
+                (setf (gethash (cons sp-host sp-id) (store-spaces store))
+                      (make-instance 'side2-space
+                                     :host sp-host :space-id sp-id :name sp-name
+                                     :cwd (or (and (hash-table-p sp) (jget sp "cwd")) ""))))
+              (setf (store-last-note store) (format nil "created space ~A @ ~A" sp-name sp-host))
+              (send-side2-req store "inbox.list" nil)))
+           ((string= req-name "tab.create")
+            (let* ((sid (and (hash-table-p res) (jget res "session_id")))
+                   (thost (or (and (hash-table-p res) (jget res "host")) (store-server-host store))))
+              (setf (store-last-note store) (format nil "created tab/shell #~A @ ~A" (or sid "?") thost))
+              (send-side2-req store "inbox.list" nil)))
+           ((string= req-name "terminal.close")
+            (when (typep ctx 'side2-agent)
+              (setf (store-agents store) (remove ctx (store-agents store))
+                    (store-last-note store) (format nil "closed #~D @ ~A" (agent-session-id ctx) (agent-host ctx)))))
+           ((string= req-name "tab.close")
+            (when (consp ctx)
+              (destructuring-bind (thost . tid) ctx
+                (setf (store-agents store)
+                      (remove-if (lambda (a) (and (string= (agent-host a) thost) (equal (agent-tab-id a) tid)))
+                                 (store-agents store))
+                      (store-last-note store) (format nil "closed tab #~A @ ~A" tid thost)))))
+           ((string= req-name "space.delete")
+            (when (consp ctx)
+              (destructuring-bind (shost . sid) ctx
+                (remhash (cons shost sid) (store-spaces store))
+                (setf (store-agents store)
+                      (remove-if (lambda (a) (and (string= (agent-host a) shost) (equal (agent-space-id a) sid)))
+                                 (store-agents store))
+                      (store-last-note store) (format nil "deleted space #~A @ ~A" sid shost)))))
+           ((string= req-name "terminal.clear_flags")
+            (when (typep ctx 'side2-agent)
+              (setf (agent-attention ctx) nil (agent-unread ctx) nil
+                    (store-last-note store) (format nil "cleared bell on #~D" (agent-session-id ctx)))))))))))
 
 ;;; ============================================================================
 ;;; Request Emitters
@@ -699,11 +749,65 @@
         (setf fields (append fields (list "host" (agent-host agent)))))
       (send-side2-req store "transcript.tail" fields agent))))
 
-(defun send-tab-create (store space-id template &optional host)
-  (let ((fields (list "space_id" space-id "template" template)))
-    (when (and (store-is-fleet store) host)
+(defun send-space-create (store host name &key cwd (template "shell"))
+  "Create a new Space on HOST via side2.phone.v1 space.create."
+  (let* ((clean-name (string-trim '(#\Space #\Tab #\Return #\Newline) (or name "")))
+         (clean-cwd  (string-trim '(#\Space #\Tab #\Return #\Newline) (or cwd "")))
+         (fields (list "name" clean-name)))
+    (when (and (> (length clean-name) 0))
+      (when (> (length clean-cwd) 0)
+        (setf fields (append fields (list "cwd" clean-cwd))))
+      (when (and (stringp template) (> (length template) 0))
+        (setf fields (append fields (list "template" template))))
+      (when (and (store-is-fleet store) host (> (length host) 0))
+        (setf fields (append fields (list "host" host))))
+      (send-side2-req store "space.create" fields))))
+
+(defun send-tab-create (store space-id template &key host cwd title)
+  "Create a new Tab / Shell / Agent inside SPACE-ID via side2.phone.v1 tab.create."
+  (let* ((clean-cwd   (string-trim '(#\Space #\Tab #\Return #\Newline) (or cwd "")))
+         (clean-title (string-trim '(#\Space #\Tab #\Return #\Newline) (or title "")))
+         (fields (list "space_id" space-id "template" (or template "shell"))))
+    (when (> (length clean-cwd) 0)
+      (setf fields (append fields (list "cwd" clean-cwd))))
+    (when (> (length clean-title) 0)
+      (setf fields (append fields (list "title" clean-title))))
+    (when (and (store-is-fleet store) host (> (length host) 0))
       (setf fields (append fields (list "host" host))))
     (send-side2-req store "tab.create" fields)))
+
+(defun send-terminal-close (store agent)
+  "Close a terminal session via side2.phone.v1 terminal.close."
+  (when agent
+    (let ((fields (list "session_id" (agent-session-id agent))))
+      (when (and (store-is-fleet store) (> (length (agent-host agent)) 0))
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (send-side2-req store "terminal.close" fields agent))))
+
+(defun send-tab-close (store host tab-id)
+  "Close a tab via side2.phone.v1 tab.close."
+  (when (integerp tab-id)
+    (let ((fields (list "tab_id" tab-id)))
+      (when (and (store-is-fleet store) host (> (length host) 0))
+        (setf fields (append fields (list "host" host))))
+      (send-side2-req store "tab.close" fields (cons (or host (store-server-host store)) tab-id)))))
+
+(defun send-space-delete (store host space-id)
+  "Delete a space via side2.phone.v1 space.delete."
+  (when (integerp space-id)
+    (let ((fields (list "space_id" space-id)))
+      (when (and (store-is-fleet store) host (> (length host) 0))
+        (setf fields (append fields (list "host" host))))
+      (send-side2-req store "space.delete" fields (cons (or host (store-server-host store)) space-id)))))
+
+(defun send-terminal-clear-flags (store agent)
+  "Clear latched attention/unread flags on AGENT via side2.phone.v1 terminal.clear_flags."
+  (when agent
+    (let ((fields (list "session_id" (agent-session-id agent))))
+      (when (and (store-is-fleet store) (> (length (agent-host agent)) 0))
+        (setf fields (append fields (list "host" (agent-host agent)))))
+      (setf (agent-attention agent) nil (agent-unread agent) nil)
+      (send-side2-req store "terminal.clear_flags" fields agent))))
 
 (defun side2-rename-terminal (store agent new-name)
   "Send terminal.rename for AGENT over side2.phone.v1 (empty string or :clear clears custom name)."
@@ -738,7 +842,7 @@
         (list (make-instance 'side2-host :id "steam-machine1" :url "ws://100.96.43.31:8782/v1" :status "online")
               (make-instance 'side2-host :id "chungus2"       :url "ws://100.64.0.14:8782/v1"  :status "online")))
   (let ((a1 (make-instance 'side2-agent
-                           :host "steam-machine1" :session-id 101 :space-name "lilac-os"
+                           :host "steam-machine1" :session-id 101 :space-id 1 :tab-id 11 :space-name "lilac-os"
                            :title "claude" :tab-title "claude" :harness "claude" :state "blocked" :attention t
                            :cols 160 :rows 48
                            :tx-turns (list
@@ -746,13 +850,19 @@
                                       (make-transcript-turn :role "TOOL" :summary "make test-unit -> 430/430 PASS (1.84s)" :detail "All unit tests and LDD_MISSING=0 checks green.")
                                       (make-transcript-turn :role "ASST" :summary "All checks green. Ready for serial smoke or full hardware USB image?"))))
         (a2 (make-instance 'side2-agent
-                           :host "steam-machine1" :session-id 102 :space-name "cadrlet"
+                           :host "steam-machine1" :session-id 102 :space-id 2 :tab-id 12 :space-name "cadrlet"
                            :title "agy" :tab-title "agy" :harness "agy" :state "working" :cols 128 :rows 37
                            :tx-turns (list
                                       (make-transcript-turn :role "ASST" :summary "Running Phase 1 pure-CL side2.phone.v1 client on Alpine x86."))))
         (a3 (make-instance 'side2-agent
-                           :host "chungus2" :session-id 201 :space-name "switchyard"
+                           :host "chungus2" :session-id 201 :space-id 3 :tab-id 21 :space-name "switchyard"
                            :title "codex" :tab-title "codex" :harness "codex" :state "idle" :cols 140 :rows 40)))
+    (setf (gethash '("steam-machine1" . 1) (store-spaces store))
+          (make-instance 'side2-space :host "steam-machine1" :space-id 1 :name "lilac-os" :cwd "~/Repos/lilac/lilac-os")
+          (gethash '("steam-machine1" . 2) (store-spaces store))
+          (make-instance 'side2-space :host "steam-machine1" :space-id 2 :name "cadrlet" :cwd "~/Repos/lilac/cadrlet")
+          (gethash '("chungus2" . 3) (store-spaces store))
+          (make-instance 'side2-space :host "chungus2" :space-id 3 :name "switchyard" :cwd "~/Repos/switchyard-public"))
     (setf (agent-screen-rows a1)
           (vector
            (list (jhash "t" "╭─ claude @ steam-machine1 :: ~/Repos/lilac/lilac-os (main)" "fg" 8))

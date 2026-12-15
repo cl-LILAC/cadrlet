@@ -24,6 +24,12 @@
    #:new-agent
    #:reconnect
    #:rename-terminal
+   #:create-space
+   #:create-tab
+   #:close-terminal
+   #:close-tab
+   #:delete-space
+   #:clear-bell
    ;; Switchyard API (fleet + direct Switchyard Notes)
    #:sy-refresh
    #:sy-hosts
