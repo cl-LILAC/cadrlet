@@ -717,7 +717,20 @@
           (app-desk-view app) :flat
           (app-selected-key app) (agent-key a))
     (check "tui-blocked-in-blocked-agents" (member a (blocked-agents)))
-    (check "tui-blocked-renders-card" (progn (render-desk app) (render-top-bar app) t))))
+    (check "tui-blocked-renders-card" (progn (render-desk app) (render-top-bar app) t)))
+  ;; Switchyard AI Quota parsing + F6 HW / Top Bar rendering
+  (let* ((sy (app-sy app))
+         (payload (json-parse
+                   "{\"lowest_pct\":44.9,\"providers\":[{\"id\":\"claude\",\"name\":\"Claude\",\"bar_pct\":72.0,\"bar_text\":\"72%\",\"is_stale\":false,\"last_seen_text\":\"10m ago\",\"items\":[{\"label\":\"Claude 7d\",\"kind\":\"percent\",\"available\":true,\"remaining_pct\":72.0,\"display_value\":\"72%\",\"resets_in_text\":\"resets in 2d 9h\"}]},{\"id\":\"agy\",\"name\":\"Antigravity\",\"bar_pct\":45.0,\"bar_text\":\"45%\",\"is_stale\":false,\"items\":[{\"label\":\"Agy Gemini 5h\",\"kind\":\"percent\",\"available\":true,\"remaining_pct\":97.0,\"display_value\":\"97%\",\"resets_in_text\":\"resets in 4h 32m\"},{\"label\":\"Agy Gemini 7d\",\"kind\":\"percent\",\"available\":true,\"remaining_pct\":45.0,\"display_value\":\"45%\",\"resets_in_text\":\"resets in 3h 33m\"}]},{\"id\":\"codex\",\"name\":\"Codex\",\"bar_pct\":100.0,\"bar_text\":\"100%\",\"credits_compact\":\"1.7k\",\"is_stale\":false,\"items\":[{\"label\":\"Codex 7d\",\"kind\":\"percent\",\"available\":true,\"remaining_pct\":100.0,\"display_value\":\"100%\",\"resets_in_text\":\"resets in 6d 23h\"}]}]}")))
+    (setf (sy-store-url sy) "https://switchyard.test:8712")
+    (parse-sy-quota! sy payload)
+    (check "sy-quota-count" (= (length (sy-store-quotas sy)) 3))
+    (check "sy-quota-lowest" (< (abs (- (sy-store-quota-lowest-pct sy) 44.9)) 0.1))
+    (check "sy-quota-compact-reset" (string= (sy-q-reset-text (first (sy-store-quotas sy))) "2d 9h"))
+    (check "sy-quota-sub-summary" (search "Gemini 7d:45%" (sy-q-sub-summary (second (sy-store-quotas sy)))))
+    (check "sy-quota-credits" (string= (sy-q-credits (third (sy-store-quotas sy))) "1.7k"))
+    (setf (app-room app) :field)
+    (check "sy-quota-renders-in-f6" (progn (render-field app) (render-top-bar app) t))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

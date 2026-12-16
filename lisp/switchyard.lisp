@@ -69,6 +69,23 @@
     (format stream "~A (~S rev:~A)"
             (sy-note-id n) (sy-note-title n) (sy-note-revision n))))
 
+(defclass sy-quota-provider ()
+  ((id          :initarg :id          :initform ""  :accessor sy-q-id)
+   (name        :initarg :name        :initform ""  :accessor sy-q-name)
+   (short       :initarg :short       :initform ""  :accessor sy-q-short)
+   (bar-pct     :initarg :bar-pct     :initform nil :accessor sy-q-bar-pct)
+   (bar-text    :initarg :bar-text    :initform "—" :accessor sy-q-bar-text)
+   (last-seen   :initarg :last-seen   :initform ""  :accessor sy-q-last-seen)
+   (stale       :initarg :stale       :initform nil :accessor sy-q-stale)
+   (credits     :initarg :credits     :initform nil :accessor sy-q-credits)
+   (reset-text  :initarg :reset-text  :initform ""  :accessor sy-q-reset-text)
+   (sub-summary :initarg :sub-summary :initform ""  :accessor sy-q-sub-summary)))
+
+(defmethod print-object ((q sy-quota-provider) stream)
+  (print-unreadable-object (q stream :type t)
+    (format stream "~A ~A~@[ (~A)~]" (sy-q-name q) (sy-q-bar-text q)
+            (when (> (length (sy-q-reset-text q)) 0) (sy-q-reset-text q)))))
+
 (defclass sy-store ()
   ((url        :initarg :url        :initform nil :accessor sy-store-url)
    (token      :initarg :token      :initform nil :accessor sy-store-token)
@@ -78,6 +95,10 @@
    (locks      :initarg :locks      :initform nil :accessor sy-store-locks)
    (notes      :initarg :notes      :initform nil :accessor sy-store-notes)
    (notes-dir  :initarg :notes-dir  :initform nil :accessor sy-store-notes-dir)
+   (quotas     :initarg :quotas     :initform nil :accessor sy-store-quotas)
+   (quota-lowest-pct :initarg :quota-lowest-pct :initform nil :accessor sy-store-quota-lowest-pct)
+   (quota-sync :initarg :quota-sync :initform nil :accessor sy-store-quota-sync)
+   (quota-error :initarg :quota-error :initform nil :accessor sy-store-quota-error)
    (last-sync  :initarg :last-sync  :initform nil :accessor sy-store-last-sync)
    (last-error :initarg :last-error :initform nil :accessor sy-store-last-error)))
 
@@ -292,6 +313,92 @@
           (parse-sy-notes! sy obj)
           (values (sy-store-notes sy) nil)))))
 
+(defun compact-reset-text (s)
+  (if (and (stringp s) (> (length s) 0))
+      (let* ((trimmed (string-trim '(#\Space #\Tab) s))
+             (low (string-downcase trimmed)))
+        (if (and (>= (length low) 10) (string= low "resets in " :end1 10))
+            (subseq trimmed 10)
+            trimmed))
+      ""))
+
+(defun compact-bucket-label (label provider-name)
+  (let* ((s (string-trim '(#\Space #\Tab) (or label "")))
+         (low (string-downcase s))
+         (plow (string-downcase (or provider-name ""))))
+    (cond
+      ((and (> (length plow) 0) (>= (length low) (1+ (length plow)))
+            (string= low plow :end1 (length plow))
+            (char= (char low (length plow)) #\Space))
+       (string-trim '(#\Space) (subseq s (1+ (length plow)))))
+      ((and (>= (length low) 4) (string= low "agy " :end1 4))
+       (subseq s 4))
+      (t s))))
+
+(defun parse-sy-quota! (sy obj)
+  "Parse Switchyard GET /api/ai-quota payload into SY-QUOTA-PROVIDER objects."
+  (let ((provs nil)
+        (pvec (and (hash-table-p obj) (jget obj "providers")))
+        (low (and (hash-table-p obj) (jget obj "lowest_pct"))))
+    (when (vectorp pvec)
+      (loop for p across pvec when (hash-table-p p) do
+        (let* ((pname (or (jget p "name") (jget p "id") "?"))
+               (bpct (jget p "bar_pct"))
+               (btxt (or (jget p "bar_text")
+                         (if (numberp bpct) (format nil "~D%" (round bpct)) "—")))
+               (items (jget p "items"))
+               (best-reset "")
+               (best-pct nil)
+               (sub-parts nil))
+          (when (vectorp items)
+            (loop for it across items when (and (hash-table-p it) (truthy-json (jget it "available"))) do
+              (let ((kind (or (jget it "kind") ""))
+                    (rpct (jget it "remaining_pct"))
+                    (rtxt (compact-reset-text (jget it "resets_in_text")))
+                    (lbl (compact-bucket-label (jget it "label") pname))
+                    (dval (or (jget it "display_value") "")))
+                (when (string= kind "percent")
+                  (when (and (> (length rtxt) 0)
+                             (or (zerop (length best-reset))
+                                 (and (numberp rpct) (or (null best-pct) (< rpct best-pct)))))
+                    (setf best-reset rtxt
+                          best-pct rpct))
+                  (when (> (length dval) 0)
+                    (push (format nil "~A:~A" lbl dval) sub-parts))))))
+          (setf sub-parts (nreverse sub-parts))
+          (push (make-instance 'sy-quota-provider
+                               :id (or (jget p "id") "")
+                               :name pname
+                               :short (or (jget p "short") "")
+                               :bar-pct (when (numberp bpct) (float bpct))
+                               :bar-text btxt
+                               :last-seen (or (jget p "last_seen_text") "")
+                               :stale (truthy-json (jget p "is_stale"))
+                               :credits (let ((c (jget p "credits_compact")))
+                                          (when (and (stringp c) (> (length c) 0)) c))
+                               :reset-text best-reset
+                               :sub-summary (if (> (length sub-parts) 1)
+                                                (format nil "~{~A~^ · ~}" sub-parts)
+                                                ""))
+                provs))))
+    (setf (sy-store-quotas sy) (nreverse provs)
+          (sy-store-quota-lowest-pct sy) (when (numberp low) (float low))
+          (sy-store-quota-error sy) nil
+          (sy-store-quota-sync sy) (current-hhmm))
+    (sy-store-quotas sy)))
+
+(defun sy-quota-refresh-store (sy)
+  "Fetch live AI provider quota data from Switchyard GET /api/ai-quota."
+  (unless (sy-configured-p sy)
+    (setf (sy-store-quota-error sy) "Switchyard not configured")
+    (return-from sy-quota-refresh-store (values nil "Switchyard not configured")))
+  (multiple-value-bind (obj err) (sy-http-get sy "/api/ai-quota")
+    (if err
+        (progn
+          (setf (sy-store-quota-error sy) err)
+          (values nil err))
+        (values (parse-sy-quota! sy obj) nil))))
+
 (defun sy-note-fetch (sy id)
   "Fetch a single Switchyard note (with full content and CAS revision) directly via GET /api/notes/{id}."
   (multiple-value-bind (obj err) (sy-http-get sy (format nil "/api/notes/~A" id))
@@ -351,6 +458,7 @@
     (when (and locks (null err))
       (parse-sy-locks! sy locks)))
   (sy-notes-refresh-store sy)
+  (sy-quota-refresh-store sy)
   (setf (sy-store-last-error sy) nil
         (sy-store-last-sync sy) (current-hhmm))
   t)

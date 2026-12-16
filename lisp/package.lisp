@@ -38,6 +38,7 @@
    #:sy-hosts
    #:sy-workloads
    #:sy-locks
+   #:sy-quota
    #:sy-table
    #:sy-notes
    #:sy-note-open
