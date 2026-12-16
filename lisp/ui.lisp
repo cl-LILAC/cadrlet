@@ -28,7 +28,7 @@
    (desk-cursor-key  :initform nil   :accessor app-desk-cursor-key)
    (desk-scroll      :initform 0     :accessor app-desk-scroll)
    ;; F1 Desk Create / Delete (with confirm) modal state
-   (dialog-mode      :initform nil   :accessor app-dialog-mode)      ; nil | :create | :delete
+   (dialog-mode      :initform nil   :accessor app-dialog-mode)      ; nil | :create | :delete | :rename
    (dlg-kind         :initform :tab  :accessor app-dlg-kind)         ; :space | :tab | :shell
    (dlg-field        :initform 0     :accessor app-dlg-field)
    (dlg-host         :initform ""    :accessor app-dlg-host)
@@ -468,6 +468,26 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
             (if (> (length clean) 0)
                 (list :renamed (agent-session-id a) clean)
                 (list :cleared (agent-session-id a))))))))
+
+(defun rename-tab (tab-id new-title &key host)
+  "Rename side2 Tab TAB-ID to NEW-TITLE via tab.rename."
+  (when *app*
+    (let* ((st (app-store *app*))
+           (h (or host (and (current-agent *app*) (agent-host (current-agent *app*))) (store-server-host st))))
+      (side2-rename-tab st h tab-id new-title)
+      (setf (app-last-echo *app*) (format nil "(rename-tab #~D ~S)" tab-id new-title)
+            (app-dirty *app*) t)
+      (list :tab.rename h tab-id new-title))))
+
+(defun rename-space (space-id new-name &key host)
+  "Rename side2 Space SPACE-ID to NEW-NAME via space.rename."
+  (when *app*
+    (let* ((st (app-store *app*))
+           (h (or host (and (current-agent *app*) (agent-host (current-agent *app*))) (store-server-host st))))
+      (side2-rename-space st h space-id new-name)
+      (setf (app-last-echo *app*) (format nil "(rename-space #~D ~S)" space-id new-name)
+            (app-dirty *app*) t)
+      (list :space.rename h space-id new-name))))
 
 (defun format-table (items &optional (cols '(:id :host :space :state)))
   (let ((rows (loop for a in items
@@ -1098,7 +1118,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                     (incf ry))))
               (incf ry)))))
     (grid-put g (- rows 2) rx
-              "[n] new  [d] del  [Enter/Space] fold  [c] tabs  [Tab] flat"
+              "[n] new  [R] rename  [d] del  [Enter/Space] fold  [c] tabs  [Tab] flat"
               dim bg 0 rw)))
 
 (defun render-desk (app)
@@ -2000,7 +2020,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           "  Enter      On agent: attach F2 Term  |  On group: expand / collapse"
           "  n / +      Open Add Space / Add Tab / Add Shell dialog"
           "  d / Del    Open Delete Shell / Delete Tab / Delete Space dialog (confirm)"
-          "  R          Rename the selected terminal (opens :rename ; empty clears)"
+          "  R          Rename focused Shell, Tab, or Space (pre-filled modal; blank clears shell)"
           "  x          Clear latched bell/attention flag (terminal.clear_flags)"
           "  v          Open the selected agent's reflowed transcript in F3 Log"
           "  i          Inspect the selected agent CLOS object in F4 Lisp"
@@ -2071,6 +2091,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           "  (brightness 60)              Set Eee PC backlight percentage"
           "  (attach) / (reconnect)       Attach current agent / reconnect WS"
           "  (rename-terminal \"name\")     Rename current terminal (\"\" or :clear resets)"
+          "  (rename-tab id \"title\")      Rename side2 Tab title (e.g. \"Shell\" -> \"glish\")"
+          "  (rename-space id \"name\")     Rename side2 Space name"
           "  (sy-refresh) / (sy-table)    Refresh & inspect Switchyard fleet (*sy*)"
           "  (sy-notes) / (sy-note-open id) / (sy-note-new \"Title\")  Direct Switchyard Notes"
           "  (gx-status) / (gx-windows)   Query remote Generix desktop (*gx*)"
@@ -2620,6 +2642,97 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (app-dirty app) t)
     (sync-delete-dialog-meta! app)))
 
+(defun sync-rename-dialog-meta! (app &optional (prefill-name t))
+  (let* ((st (app-store app))
+         (h (app-dlg-host app))
+         (kind (app-dlg-kind app)))
+    (case kind
+      (:shell
+       (let ((a (or (app-dlg-target-agent app)
+                    (and (app-dlg-session-id app) (find-agent st h (app-dlg-session-id app))))))
+         (setf (app-dlg-target-agent app) a
+               (app-dlg-target-label app)
+               (if a
+                   (format nil "Shell #~D (~A) @ ~A" (agent-session-id a) (agent-harness a) h)
+                   "No shell selected"))
+         (when prefill-name
+           (setf (app-dlg-name app) (if a (or (agent-pane-name a) "") "")))))
+      (:tab
+       (let* ((tid (app-dlg-tab-id app))
+              (kids (remove-if-not (lambda (a) (and (string= (agent-host a) h) (equal (agent-tab-id a) tid)))
+                                   (store-agents st)))
+              (tt (or (loop for a in kids when (> (length (agent-tab-title a)) 0) return (agent-tab-title a))
+                      "")))
+         (setf (app-dlg-target-label app)
+               (if tid
+                   (format nil "Tab #~D (~A) @ ~A" tid (if (> (length tt) 0) tt "untitled") h)
+                   "No tab selected"))
+         (when prefill-name
+           (setf (app-dlg-name app) tt))))
+      (:space
+       (let* ((spid (app-dlg-space-id app))
+              (sn (or (and spid (space-name-for st h spid)) "")))
+         (setf (app-dlg-target-label app)
+               (if spid
+                   (format nil "Space #~D (~A) @ ~A" spid (if (> (length sn) 0) sn "unnamed") h)
+                   "No space selected"))
+         (when prefill-name
+           (setf (app-dlg-name app) sn)))))))
+
+(defun open-rename-dialog (app)
+  "Open context-aware Rename Shell / Tab / Space modal pre-filled from the focused Desk node."
+  (let* ((nd (desk-focused-node app))
+         (sel (current-agent app))
+         (kind nil)
+         (h nil)
+         (sp-id nil)
+         (tb-id nil)
+         (sid nil)
+         (ag nil))
+    (cond
+      ((and nd (eq (desk-node-kind nd) :space))
+       (let ((v (third (desk-node-key nd))))
+         (when (integerp v)
+           (setf kind :space h (second (desk-node-key nd)) sp-id v))))
+      ((and nd (eq (desk-node-kind nd) :tab))
+       (let* ((sv (third (desk-node-key nd)))
+              (tv (fourth (desk-node-key nd)))
+              (first-ag (first (desk-node-agents nd))))
+         (setf h (second (desk-node-key nd))
+               sp-id (when (integerp sv) sv)
+               tb-id (when (integerp tv) tv)
+               ag first-ag
+               sid (when first-ag (agent-session-id first-ag))
+               kind (cond (tb-id :tab) (first-ag :shell) (sp-id :space) (t nil)))))
+      ((and nd (eq (desk-node-kind nd) :agent) (desk-node-agent nd))
+       (setf ag (desk-node-agent nd)))
+      ((and nd (member (desk-node-kind nd) '(:host :unread)))
+       (setf (app-last-echo app) "; select a Space, Tab, or Shell to rename"
+             (app-dirty app) t)
+       (return-from open-rename-dialog nil))
+      (sel (setf ag sel)))
+    (when (and ag (null kind))
+      (setf kind :shell
+            h (agent-host ag)
+            sp-id (agent-space-id ag)
+            tb-id (agent-tab-id ag)
+            sid (agent-session-id ag)))
+    (unless kind
+      (setf (app-last-echo app) "; nothing renamable selected"
+            (app-dirty app) t)
+      (return-from open-rename-dialog nil))
+    (setf (app-dialog-mode app) :rename
+          (app-dlg-kind app) kind
+          (app-dlg-field app) 1
+          (app-dlg-host app) (or h "")
+          (app-dlg-space-id app) sp-id
+          (app-dlg-tab-id app) tb-id
+          (app-dlg-session-id app) sid
+          (app-dlg-target-agent app) ag
+          (app-jump-mode app) nil
+          (app-dirty app) t)
+    (sync-rename-dialog-meta! app t)))
+
 (defun create-dialog-fields (app)
   (case (app-dlg-kind app)
     (:space '(:kind :host :template :name :cwd))
@@ -2735,7 +2848,49 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (let ((fy (+ y0 h -2)))
            (grid-fill g fy x0 w bar-bg fg-s)
            (grid-put g fy (+ x0 3) "[y] CONFIRM DELETE" (if severe red amber) bar-bg +attr-bold+)
-           (grid-put g fy (+ x0 26) "[n / Esc] Cancel (safe default)" green bar-bg +attr-bold+ (- w 28))))))))
+           (grid-put g fy (+ x0 26) "[n / Esc] Cancel (safe default)" green bar-bg +attr-bold+ (- w 28)))))
+
+      ((eq (app-dialog-mode app) :rename)
+       (let* ((w (max 58 (min 76 (- cols 8))))
+              (h 11)
+              (x0 (floor (- cols w) 2))
+              (y0 (max 2 (floor (- rows h) 2)))
+              (fidx (if (= (app-dlg-field app) 0) 0 1))
+              (kind (app-dlg-kind app))
+              (kind-str (case kind
+                          (:space "< Space Name >")
+                          (:tab   "< Tab Title >")
+                          (t      "< Shell / Pane Name >")))
+              (val (app-dlg-name app)))
+         (grid-fill-rect g y0 x0 h w bg2 fg)
+         (grid-fill g y0 x0 w bar-bg fg-s)
+         (grid-hline g y0 x0 w cyan bar-bg)
+         (grid-put g (1+ y0) (+ x0 2) "RENAME SHELL / TAB / SPACE  (side2.phone.v1)" cyan bg2 +attr-bold+ (- w 4))
+         (grid-hline g (+ y0 2) (+ x0 1) (- w 2) rule bg2)
+         (let ((vbg (if (= fidx 0) sel-bg bg)))
+           (grid-put g (+ y0 4) (+ x0 2) "SCOPE" (if (= fidx 0) cyan dim) bg2 +attr-bold+ 9)
+           (grid-fill g (+ y0 4) (+ x0 12) (- w 14) vbg fg-s)
+           (grid-put g (+ y0 4) (+ x0 13)
+                     (format nil "~A  ~A" kind-str (app-dlg-target-label app))
+                     (if (= fidx 0) amber fg-s) vbg (if (= fidx 0) +attr-bold+ 0) (- w 16)))
+         (let ((vbg (if (= fidx 1) sel-bg bg)))
+           (grid-put g (+ y0 6) (+ x0 2) (if (eq kind :tab) "TITLE" "NAME")
+                     (if (= fidx 1) cyan dim) bg2 +attr-bold+ 9)
+           (grid-fill g (+ y0 6) (+ x0 12) (- w 14) vbg fg-s)
+           (grid-put g (+ y0 6) (+ x0 13) val fg-s vbg (if (= fidx 1) +attr-bold+ 0) (- w 16))
+           (when (= fidx 1)
+             (setf (cell-grid-cursor-x g) (min (+ x0 w -3) (+ x0 13 (length val)))
+                   (cell-grid-cursor-y g) (+ y0 6)
+                   (cell-grid-cursor-visible g) t)))
+         (grid-put g (+ y0 8) (+ x0 3)
+                   (if (eq kind :shell)
+                       "Tip: Ctrl+U clears input; empty resets custom shell name."
+                       "Tip: Ctrl+U clears input; Tab/Up switches Scope (Shell/Tab/Space).")
+                   dim bg2 0 (- w 6))
+         (let ((fy (+ y0 h -1)))
+           (grid-fill g fy x0 w bar-bg dim)
+           (grid-put g fy (+ x0 2) "[Enter] rename   [Ctrl+U] clear   [Tab/Up] scope   [Esc] cancel"
+                     dim bar-bg 0 (- w 4))))))))
 
 (defun cycle-list-item (items current delta)
   (if (null items)
@@ -2790,6 +2945,44 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
     (setf (app-dialog-mode app) nil
           (app-dirty app) t)))
 
+(defun submit-rename-dialog (app)
+  (let* ((st (app-store app))
+         (kind (app-dlg-kind app))
+         (h (app-dlg-host app))
+         (clean (string-trim '(#\Space #\Tab #\Return #\Newline) (or (app-dlg-name app) ""))))
+    (case kind
+      (:shell
+       (let ((a (app-dlg-target-agent app)))
+         (when a
+           (side2-rename-terminal st a clean)
+           (setf (app-dialog-mode app) nil
+                 (app-last-echo app) (if (> (length clean) 0)
+                                         (format nil "(rename-terminal #~D ~S)" (agent-session-id a) clean)
+                                         (format nil "(rename-terminal #~D :clear)" (agent-session-id a)))
+                 (app-dirty app) t))))
+      (:tab
+       (cond
+         ((not (integerp (app-dlg-tab-id app)))
+          (setf (app-last-echo app) "; no tab_id for this item" (app-dirty app) t))
+         ((zerop (length clean))
+          (setf (app-last-echo app) "; Tab title is required" (app-dirty app) t))
+         (t
+          (side2-rename-tab st h (app-dlg-tab-id app) clean)
+          (setf (app-dialog-mode app) nil
+                (app-last-echo app) (format nil "(rename-tab #~D ~S)" (app-dlg-tab-id app) clean)
+                (app-dirty app) t))))
+      (:space
+       (cond
+         ((not (integerp (app-dlg-space-id app)))
+          (setf (app-last-echo app) "; no space_id for this item" (app-dirty app) t))
+         ((zerop (length clean))
+          (setf (app-last-echo app) "; Space name is required" (app-dirty app) t))
+         (t
+          (side2-rename-space st h (app-dlg-space-id app) clean)
+          (setf (app-dialog-mode app) nil
+                (app-last-echo app) (format nil "(rename-space #~D ~S)" (app-dlg-space-id app) clean)
+                (app-dirty app) t)))))))
+
 (defun handle-desk-dialog-key (app key)
   (cond
     ((eq key :esc)
@@ -2810,6 +3003,35 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
             (setf (app-dlg-kind app) (cycle-list-item avail (app-dlg-kind app) delta)
                   (app-dirty app) t)
             (sync-delete-dialog-meta! app))))))
+    ((eq (app-dialog-mode app) :rename)
+     (let ((fidx (if (= (app-dlg-field app) 0) 0 1)))
+       (cond
+         ((or (eq key :tab) (eq key :shift-tab) (eq key :up) (eq key :down))
+          (setf (app-dlg-field app) (if (= fidx 0) 1 0) (app-dirty app) t))
+         ((eq key :enter)
+          (submit-rename-dialog app))
+         ((and (= fidx 0) (or (eq key :left) (eq key :right) (eql key #\h) (eql key #\l) (eql key #\Space)))
+          (let* ((avail (remove nil
+                                (list (when (app-dlg-target-agent app) :shell)
+                                      (when (integerp (app-dlg-tab-id app)) :tab)
+                                      (when (integerp (app-dlg-space-id app)) :space))))
+                 (delta (if (or (eq key :left) (eql key #\h)) -1 1)))
+            (when (> (length avail) 1)
+              (setf (app-dlg-kind app) (cycle-list-item avail (app-dlg-kind app) delta)
+                    (app-dirty app) t)
+              (sync-rename-dialog-meta! app t))))
+         ((eq key :backspace)
+          (let ((s (app-dlg-name app)))
+            (when (> (length s) 0)
+              (setf (app-dlg-field app) 1
+                    (app-dlg-name app) (subseq s 0 (1- (length s)))
+                    (app-dirty app) t))))
+         ((equal key '(:ctrl #\u))
+          (setf (app-dlg-field app) 1 (app-dlg-name app) "" (app-dirty app) t))
+         ((characterp key)
+          (setf (app-dlg-field app) 1
+                (app-dlg-name app) (concatenate 'string (app-dlg-name app) (string key))
+                (app-dirty app) t)))))
     ((eq (app-dialog-mode app) :create)
      (let* ((fields (create-dialog-fields app))
             (nf (length fields))
@@ -3537,12 +3759,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ((eql key #\v)   (switch-room app :transcript))
          ((eql key #\i)   (setf (app-inspector-open app) t) (switch-room app :listener))
          ((eql key #\R)
-          (if (current-agent app)
-              (setf (app-interactor-open app) t
-                    (app-interactor-buf app) ":rename "
-                    (app-dirty app) t)
-              (setf (app-last-echo app) "; no agent selected"
-                    (app-dirty app) t)))
+          (open-rename-dialog app))
          ((eql key #\r)   (send-side2-req (app-store app) "inbox.list" nil))
          ((and (characterp key) (char<= #\1 key #\9))
           (answer (- (char-code key) (char-code #\1)))))))

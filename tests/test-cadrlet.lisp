@@ -279,12 +279,12 @@
                              (string= (agent-pane-name a20) "")
                              (string= (agent-title a20) "claude")
                              (string= (jget (json-parse (first sent)) "name") ""))))
-               ;; Desk R key opens bottom interactor pre-filled with ":rename "
-               (setf (app-room app) :desk (app-interactor-open app) nil (app-interactor-buf app) "")
+               ;; Desk R key opens context-aware :rename modal
+               (setf (app-room app) :desk (app-dialog-mode app) nil)
                (handle-key app #\R)
-               (check "desk-shift-r-prefills-interactor"
-                      (and (app-interactor-open app)
-                           (string= (app-interactor-buf app) ":rename ")))
+               (check "desk-shift-r-opens-rename-modal"
+                      (eq (app-dialog-mode app) :rename))
+               (handle-key app :esc)
                ;; Interactor :rename <name> and empty :rename clear
                (setf sent nil)
                (run-interactor-command app ":rename Interactor Tab")
@@ -650,6 +650,53 @@
     (handle-key app '(:shift :right))
     (handle-key app '(:shift :left))
     (check "shift-lr-passthrough-no-pan" (= (app-pan-x app) 0))))
+
+;; 6d. Context-aware Rename modal (Shell / Tab / Space) & tab.rename / space.rename
+(let* ((st (make-instance 'side2-store))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 100 24))))
+  (setf *app* app
+        (app-room app) :desk
+        (app-desk-view app) :tree)
+  (seed-demo-store st)
+  (let* ((nodes (build-desk-tree app))
+         (tab-node (find :tab nodes :key #'desk-node-kind))
+         (ag-node (find :agent nodes :key #'desk-node-kind))
+         (sp-node (find :space nodes :key #'desk-node-kind)))
+    ;; Focus Tab node -> press R -> defaults to :tab, pre-filled with tab title
+    (desk-set-cursor-node! app tab-node)
+    (handle-key app #\R)
+    (check "rename-modal-opens-on-tab" (and (eq (app-dialog-mode app) :rename)
+                                            (eq (app-dlg-kind app) :tab)
+                                            (= (app-dlg-field app) 1)))
+    (check "rename-modal-renders" (progn (render-desk-dialog app) t))
+    (handle-key app '(:ctrl #\u))
+    (dolist (ch '(#\g #\l #\i #\s #\h)) (handle-key app ch))
+    (handle-key app :enter)
+    (check "rename-tab-submits-and-closes" (null (app-dialog-mode app)))
+    (check "rename-tab-updates-agents"
+           (string= (agent-tab-title (first (desk-node-agents tab-node))) "glish"))
+    ;; Focus Agent leaf -> press R -> defaults to :shell -> switch scope to :space -> rename space
+    (desk-set-cursor-node! app ag-node)
+    (handle-key app #\R)
+    (check "rename-modal-opens-on-shell" (eq (app-dlg-kind app) :shell))
+    (handle-key app :up)
+    (handle-key app :right)
+    (check "rename-modal-cycles-to-tab" (eq (app-dlg-kind app) :tab))
+    (handle-key app :right)
+    (check "rename-modal-cycles-to-space" (eq (app-dlg-kind app) :space))
+    (handle-key app '(:ctrl #\u))
+    (dolist (ch '(#\L #\I #\L #\A #\C)) (handle-key app ch))
+    (handle-key app :enter)
+    (check "rename-space-updates-store"
+           (string= (space-name-for st (agent-host (desk-node-agent ag-node))
+                                    (agent-space-id (desk-node-agent ag-node)))
+                    "LILAC"))
+    ;; Focus Space node -> press R -> defaults to :space -> Esc cancels
+    (desk-set-cursor-node! app sp-node)
+    (handle-key app #\R)
+    (check "rename-modal-opens-on-space" (eq (app-dlg-kind app) :space))
+    (handle-key app :esc)
+    (check "rename-modal-esc-cancels" (null (app-dialog-mode app)))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

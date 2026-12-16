@@ -25,6 +25,8 @@
    #:new-agent
    #:reconnect
    #:rename-terminal
+   #:rename-tab
+   #:rename-space
    #:create-space
    #:create-tab
    #:close-terminal
