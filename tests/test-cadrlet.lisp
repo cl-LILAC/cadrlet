@@ -730,7 +730,30 @@
     (check "sy-quota-sub-summary" (search "Gemini 7d:45%" (sy-q-sub-summary (second (sy-store-quotas sy)))))
     (check "sy-quota-credits" (string= (sy-q-credits (third (sy-store-quotas sy))) "1.7k"))
     (setf (app-room app) :field)
-    (check "sy-quota-renders-in-f6" (progn (render-field app) (render-top-bar app) t))))
+    (check "sy-quota-renders-in-f6" (progn (render-field app) (render-top-bar app) t)))
+  ;; F1 Desk Recently Active dynamic filter ([f])
+  (let* ((ags (store-agents st))
+         (a-hot (first ags))
+         (a-old (second ags)))
+    (dolist (a ags)
+      (setf (agent-state a) "idle" (agent-attention a) nil (agent-unread a) nil
+            (agent-last-active-ms a) 0))
+    (setf (store-questions st) nil
+          (app-room app) :desk
+          (app-desk-view app) :tree
+          (app-desk-recent-only app) nil)
+    (touch-agent-activity! a-hot (safe-now-ms))
+    (handle-key app #\f)
+    (check "desk-recent-toggle-on" (app-desk-recent-only app))
+    (check "desk-recent-includes-hot" (member a-hot (visible-desk-agents app)))
+    (check "desk-recent-excludes-quiet" (not (member a-old (visible-desk-agents app))))
+    (check "fuzzy-still-searches-all" (member a-old (fuzzy-matches app)))
+    (check "desk-recent-renders" (progn (render-desk app) t))
+    ;; Live activity on a-old dynamically brings it into Recent view
+    (touch-agent-activity! a-old (safe-now-ms))
+    (check "desk-recent-dynamic-entry" (member a-old (visible-desk-agents app)))
+    (handle-key app #\f)
+    (check "desk-recent-toggle-off" (not (app-desk-recent-only app)))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

@@ -24,6 +24,8 @@
    (selected-key     :initform nil   :accessor app-selected-key)
    (desk-view        :initform :tree :accessor app-desk-view)
    (desk-show-exited :initform nil   :accessor app-desk-show-exited)
+   (desk-recent-only :initform nil   :accessor app-desk-recent-only)
+   (desk-recent-secs :initform 1200  :accessor app-desk-recent-secs)
    (desk-collapsed   :initform (make-hash-table :test #'equal) :accessor app-desk-collapsed)
    (desk-cursor-key  :initform nil   :accessor app-desk-cursor-key)
    (desk-scroll      :initform 0     :accessor app-desk-scroll)
@@ -943,12 +945,24 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                            (theme-color th :green) +attr-bold+))
       (t           (values (format nil "~D" (length agents)) (theme-color th :dim) 0)))))
 
-(defun visible-desk-agents (app)
-  "Return agents visible in Desk / Fuzzy Picker (hiding alive=NIL exited tombstones unless desk-show-exited)."
-  (let ((ags (store-agents (app-store app))))
-    (if (app-desk-show-exited app)
-        ags
-        (remove-if-not #'agent-alive ags))))
+(defun visible-desk-agents (app &key include-quiet)
+  "Return agents visible in Desk (respecting desk-show-exited and desk-recent-only unless INCLUDE-QUIET)."
+  (let* ((st (app-store app))
+         (ags (if (app-desk-show-exited app)
+                  (store-agents st)
+                  (remove-if-not #'agent-alive (store-agents st)))))
+    (if (and (app-desk-recent-only app) (not include-quiet))
+        (let* ((now (safe-now-ms))
+               (win (app-desk-recent-secs app))
+               (rec (remove-if-not (lambda (a) (agent-recent-active-p st a now win)) ags)))
+          (stable-sort (copy-list rec)
+                       (lambda (a b)
+                         (let ((ra (agent-sort-rank st a))
+                               (rb (agent-sort-rank st b)))
+                           (if (/= ra rb)
+                               (< ra rb)
+                               (> (agent-last-active-ms a) (agent-last-active-ms b)))))))
+        ags)))
 
 (defun build-desk-tree (app)
   "Build visible [Unread] + Host -> Space -> Tab -> Agent/Shell tree nodes respecting collapsed & show-exited state."
@@ -987,66 +1001,67 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
       (let* ((h-ags (remove-if-not (lambda (a) (string= (agent-host a) hid)) ags))
              (h-key (desk-host-key hid))
              (h-col (not (null (gethash h-key collapsed)))))
-        (push (make-desk-node :kind :host :key h-key :parent-key nil :depth 0
-                              :label hid :agents h-ags :host-obj (gethash hid host-map)
-                              :collapsed h-col)
-              nodes)
-        (unless h-col
-          ;; Group by space-id (preserving numeric order, unassigned last)
-          (let ((sp-ids nil))
-            (dolist (a h-ags)
-              (pushnew (or (agent-space-id a) :none) sp-ids :test #'equal))
-            (setf sp-ids
-                  (sort sp-ids
-                        (lambda (x y)
-                          (cond ((eq x :none) nil)
-                                ((eq y :none) t)
-                                ((and (numberp x) (numberp y)) (< x y))
-                                (t (string< (princ-to-string x) (princ-to-string y)))))))
-            (dolist (spid sp-ids)
-              (let* ((sp-ags (remove-if-not (lambda (a) (equal (or (agent-space-id a) :none) spid)) h-ags))
-                     (sp-key (desk-space-key hid spid))
-                     (sp-col (not (null (gethash sp-key collapsed))))
-                     (sp-lbl (let ((sn (and sp-ags (agent-space-name (first sp-ags)))))
-                               (cond ((and (stringp sn) (> (length sn) 0)) sn)
-                                     ((numberp spid) (format nil "space-~D" spid))
-                                     (t "(unassigned)")))))
-                (push (make-desk-node :kind :space :key sp-key :parent-key h-key :depth 1
-                                      :label sp-lbl :agents sp-ags :collapsed sp-col)
-                      nodes)
-                (unless sp-col
-                  ;; Group by tab-id inside space
-                  (let ((tb-ids nil))
-                    (dolist (a sp-ags)
-                      (pushnew (or (agent-tab-id a) :none) tb-ids :test #'equal))
-                    (setf tb-ids
-                          (sort tb-ids
-                                (lambda (x y)
-                                  (cond ((eq x :none) nil)
-                                        ((eq y :none) t)
-                                        ((and (numberp x) (numberp y)) (< x y))
-                                        (t (string< (princ-to-string x) (princ-to-string y)))))))
-                    (dolist (tbid tb-ids)
-                      (let* ((tb-ags (sort (remove-if-not (lambda (a) (equal (or (agent-tab-id a) :none) tbid)) sp-ags)
-                                           #'< :key #'agent-session-id))
-                             (tb-key (desk-tab-key hid spid tbid))
-                             (tb-col (not (null (gethash tb-key collapsed))))
-                             (tb-lbl (let ((tt (loop for a in tb-ags
-                                                     when (> (length (agent-tab-title a)) 0)
-                                                       return (agent-tab-title a))))
-                                       (cond ((and tt (> (length tt) 0)) tt)
-                                             ((numberp tbid) (format nil "tab-~D" tbid))
-                                             (t "(standalone)")))))
-                        (push (make-desk-node :kind :tab :key tb-key :parent-key sp-key :depth 2
-                                              :label tb-lbl :agents tb-ags :collapsed tb-col)
-                              nodes)
-                        (unless tb-col
-                          (dolist (a tb-ags)
-                            (push (make-desk-node :kind :agent :key (desk-agent-key a)
-                                                  :parent-key tb-key :depth 3
-                                                  :label (desk-agent-leaf-label a)
-                                                  :agent a :agents (list a))
-                                  nodes)))))))))))))
+        (when (or (not (app-desk-recent-only app)) h-ags)
+          (push (make-desk-node :kind :host :key h-key :parent-key nil :depth 0
+                                :label hid :agents h-ags :host-obj (gethash hid host-map)
+                                :collapsed h-col)
+                nodes)
+          (unless h-col
+            ;; Group by space-id (preserving numeric order, unassigned last)
+            (let ((sp-ids nil))
+              (dolist (a h-ags)
+                (pushnew (or (agent-space-id a) :none) sp-ids :test #'equal))
+              (setf sp-ids
+                    (sort sp-ids
+                          (lambda (x y)
+                            (cond ((eq x :none) nil)
+                                  ((eq y :none) t)
+                                  ((and (numberp x) (numberp y)) (< x y))
+                                  (t (string< (princ-to-string x) (princ-to-string y)))))))
+              (dolist (spid sp-ids)
+                (let* ((sp-ags (remove-if-not (lambda (a) (equal (or (agent-space-id a) :none) spid)) h-ags))
+                       (sp-key (desk-space-key hid spid))
+                       (sp-col (not (null (gethash sp-key collapsed))))
+                       (sp-lbl (let ((sn (and sp-ags (agent-space-name (first sp-ags)))))
+                                 (cond ((and (stringp sn) (> (length sn) 0)) sn)
+                                       ((numberp spid) (format nil "space-~D" spid))
+                                       (t "(unassigned)")))))
+                  (push (make-desk-node :kind :space :key sp-key :parent-key h-key :depth 1
+                                        :label sp-lbl :agents sp-ags :collapsed sp-col)
+                        nodes)
+                  (unless sp-col
+                    ;; Group by tab-id inside space
+                    (let ((tb-ids nil))
+                      (dolist (a sp-ags)
+                        (pushnew (or (agent-tab-id a) :none) tb-ids :test #'equal))
+                      (setf tb-ids
+                            (sort tb-ids
+                                  (lambda (x y)
+                                    (cond ((eq x :none) nil)
+                                          ((eq y :none) t)
+                                          ((and (numberp x) (numberp y)) (< x y))
+                                          (t (string< (princ-to-string x) (princ-to-string y)))))))
+                      (dolist (tbid tb-ids)
+                        (let* ((tb-ags (sort (remove-if-not (lambda (a) (equal (or (agent-tab-id a) :none) tbid)) sp-ags)
+                                             #'< :key #'agent-session-id))
+                               (tb-key (desk-tab-key hid spid tbid))
+                               (tb-col (not (null (gethash tb-key collapsed))))
+                               (tb-lbl (let ((tt (loop for a in tb-ags
+                                                       when (> (length (agent-tab-title a)) 0)
+                                                         return (agent-tab-title a))))
+                                         (cond ((and tt (> (length tt) 0)) tt)
+                                               ((numberp tbid) (format nil "tab-~D" tbid))
+                                               (t "(standalone)")))))
+                          (push (make-desk-node :kind :tab :key tb-key :parent-key sp-key :depth 2
+                                                :label tb-lbl :agents tb-ags :collapsed tb-col)
+                                nodes)
+                          (unless tb-col
+                            (dolist (a tb-ags)
+                              (push (make-desk-node :kind :agent :key (desk-agent-key a)
+                                                    :parent-key tb-key :depth 3
+                                                    :label (desk-agent-leaf-label a)
+                                                    :agent a :agents (list a))
+                                    nodes))))))))))))))
     (coerce (nreverse nodes) 'vector)))
 
 (defun desk-cursor-index (app nodes)
@@ -1187,19 +1202,26 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (when (> total 0)
             (setf focused-node (aref nodes cidx)))
           (grid-put g 1 2
-                    (if (app-desk-show-exited app)
-                        "FLEET TREE [e hide exit]"
-                        (if (> hidden-exited 0)
-                            (format nil "FLEET TREE [+~D exit:e]" hidden-exited)
-                            "FLEET TREE [Tab flat]"))
-                    dim bg +attr-bold+ (- split 12))
+                    (cond
+                      ((app-desk-recent-only app)
+                       (format nil "RECENT ACTIVE (~D/~D) [f all]" (length ags) (length (visible-desk-agents app :include-quiet t))))
+                      ((app-desk-show-exited app)
+                       "FLEET TREE [e hide exit]")
+                      ((> hidden-exited 0)
+                       (format nil "FLEET TREE [+~D exit:e · f rec]" hidden-exited))
+                      (t "FLEET TREE [f rec · Tab flat]"))
+                    (if (app-desk-recent-only app) amber dim) bg +attr-bold+ (- split 10))
           (let ((cnt (if (> total 0)
                          (format nil "~D/~D" (1+ cidx) total)
                          "0/0")))
             (grid-put g 1 (max 20 (- split (length cnt) 1)) cnt dim bg))
           (grid-hline g 2 1 (1- split) rule bg)
           (if (zerop total)
-              (grid-put g 4 2 "No active side2 terminals yet." dim bg)
+              (grid-put g 4 2
+                        (if (app-desk-recent-only app)
+                            "No recently active threads — press [f] for all."
+                            "No active side2 terminals yet.")
+                        dim bg 0 (- split 4))
               (let ((jump-idx 0))
                 (loop for vy below avail
                       for ni = (+ scr vy)
@@ -1265,7 +1287,11 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
         ;; Flat urgency list mode (Tab toggles back to Tree)
         (let* ((hosts-h (min 6 (+ 2 (max 1 (length (store-hosts st))))))
                (hosts-y (- rows 1 hosts-h)))
-          (grid-put g 1 2 "ATTENTION & FLEET [Tab tree]" dim bg +attr-bold+ (- split 12))
+          (grid-put g 1 2
+                    (if (app-desk-recent-only app)
+                        (format nil "RECENT ACTIVE (~D) [f all]" (length ags))
+                        "ATTENTION & FLEET [f rec · Tab tree]")
+                    (if (app-desk-recent-only app) amber dim) bg +attr-bold+ (- split 12))
           (let ((cnt (format nil "~Dh·~Da" (length (store-hosts st)) (length ags))))
             (grid-put g 1 (max 20 (- split (length cnt) 1)) cnt dim bg))
           (grid-hline g 2 1 (1- split) rule bg)
@@ -2113,6 +2139,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           "  PgUp/PgDn  Scroll page-by-page through the Fleet Tree"
           "  Space/h/l  Collapse / expand Host, Space, or Tab (h jumps up to parent)"
           "  c          Toggle collapse all tabs / expand full tree"
+          "  f          Toggle Recently Active filter (urgent/working/unread or active <20m)"
           "  e          Toggle showing exited / dead sessions (hidden by default)"
           "  Tab        Switch between Tree View and Flat Urgency List"
           "  g <key>    Jump directly to any visible agent by its highlighted tag"
@@ -2351,7 +2378,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 
 (defun fuzzy-matches (app)
   (let* ((q (string-trim '(#\Space #\Tab) (app-fuzzy-query app)))
-         (ags (visible-desk-agents app)))
+         (ags (visible-desk-agents app :include-quiet t)))
     (if (zerop (length q))
         ags
         (let ((scored nil))
@@ -3776,6 +3803,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ((eql key #\e)
           (setf (app-desk-show-exited app) (not (app-desk-show-exited app))
                 (app-last-echo app) (format nil "(show-exited ~A)" (if (app-desk-show-exited app) "on" "off"))
+                (app-dirty app) t))
+         ((eql key #\f)
+          (setf (app-desk-recent-only app) (not (app-desk-recent-only app))
+                (app-desk-scroll app) 0
+                (app-last-echo app) (format nil "(desk-recent ~A)" (if (app-desk-recent-only app) ":on" ":off"))
                 (app-dirty app) t))
          ((or (eql key #\j) (eq key :down))
           (if tree-mode

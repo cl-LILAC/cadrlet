@@ -43,6 +43,7 @@
    (cols         :initarg :cols         :initform 80 :accessor agent-cols)
    (rows         :initarg :rows         :initform 24 :accessor agent-rows)
    (generation   :initarg :generation   :initform 0  :accessor agent-generation)
+   (last-active-ms :initarg :last-active-ms :initform 0 :accessor agent-last-active-ms)
    ;; Live Ghostty terminal snapshot rows (vector of run-lists)
    (cursor-x     :initarg :cursor-x     :initform 0  :accessor agent-cursor-x)
    (cursor-y     :initarg :cursor-y     :initform 0  :accessor agent-cursor-y)
@@ -144,11 +145,34 @@
        (not (string= (agent-state a) "working"))
        (not (string= (agent-state a) "blocked"))))
 
+(defun safe-now-ms ()
+  "Pure-Lisp monotonic milliseconds (no C shim required)."
+  (round (* 1000 (get-internal-real-time)) internal-time-units-per-second))
+
+(defun touch-agent-activity! (a &optional (now (safe-now-ms)))
+  "Stamp AGENT with current monotonic activity time for the Desk Recently Active filter."
+  (when a
+    (setf (agent-last-active-ms a) now)))
+
+(defun agent-recent-active-p (store a &optional (now (safe-now-ms)) (window-secs 1200))
+  "True when A is currently active/urgent OR had activity within WINDOW-SECS."
+  (and a
+       (or (agent-question store a)
+           (string= (agent-state a) "blocked")
+           (string= (agent-state a) "working")
+           (agent-attention a)
+           (agent-done-unread-p store a)
+           (and (> (agent-last-active-ms a) 0)
+                (<= (- now (agent-last-active-ms a)) (* 1000 window-secs))))))
+
 (defun parse-agent-from-summary (store obj default-host)
   (let* ((host (or (jget obj "host") default-host))
          (sid (jget obj "session_id" 0))
          (existing (find-agent store host sid))
          (prev-state (when existing (agent-state existing)))
+         (prev-gen (if existing (agent-generation existing) 0))
+         (prev-att (when existing (agent-attention existing)))
+         (prev-unr (when existing (agent-unread existing)))
          (a (or existing
                 (make-instance 'side2-agent :host host :session-id sid)))
          (ag (jget obj "agent"))
@@ -206,6 +230,17 @@
             (string= prev-state "working")
             (member (agent-state a) '("idle" "unknown" "exited") :test #'string=))
        (setf (agent-unread a) t)))
+    ;; Stamp activity recency on active/urgent states or live updates after initial welcome
+    (when (or (string= (agent-state a) "working")
+              (string= (agent-state a) "blocked")
+              (agent-attention a)
+              (agent-unread a)
+              (and existing
+                   (or (> (agent-generation a) prev-gen)
+                       (not (string= (agent-state a) (or prev-state "")))
+                       (not (eq (agent-attention a) prev-att))
+                       (not (eq (agent-unread a) prev-unr)))))
+      (touch-agent-activity! a))
     (unless existing
       (setf (store-agents store) (append (store-agents store) (list a))))
     a))
@@ -257,6 +292,8 @@
                 (agent-screen-rows a) (make-array (max 1 rows) :initial-element nil)))
         (when (jget msg "generation")
           (setf (agent-generation a) (jget msg "generation")))
+        (unless is-snapshot
+          (touch-agent-activity! a))
         (when (integerp (jget msg "active_screen"))
           (setf (agent-active-screen a) (jget msg "active_screen")))
         ;; When sitting at live tail, invalidate cached scrollback so next scroll fetches fresh history
@@ -799,6 +836,7 @@
           (agent-sb-offset agent) 0
           (agent-sb-rows agent) nil
           (agent-sb-pending agent) nil)
+    (touch-agent-activity! agent)
     (let ((fields (list "session_id" (agent-session-id agent)
                         "sizing_policy" policy)))
       (when (string= policy "follow-active")
@@ -829,6 +867,7 @@
 
 (defun send-terminal-input (store agent text)
   (when (and agent (> (length text) 0))
+    (touch-agent-activity! agent)
     (let ((fields (list "session_id" (agent-session-id agent) "text" text)))
       (when (store-is-fleet store)
         (setf fields (append fields (list "host" (agent-host agent)))))
@@ -836,6 +875,7 @@
 
 (defun send-terminal-key (store agent key-name &optional mods)
   (when agent
+    (touch-agent-activity! agent)
     (let ((fields (list "session_id" (agent-session-id agent) "key" key-name)))
       (when mods (setf fields (append fields (list "mods" mods))))
       (when (store-is-fleet store)
