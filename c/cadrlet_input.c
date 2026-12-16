@@ -111,7 +111,7 @@ static void parse_conf_file(void) {
     while (fgets(line, sizeof(line), fp)) {
         if (strncmp(line, "speed=", 6) == 0) {
             double v = strtod(line + 6, NULL);
-            if (v >= 0.25 && v <= 3.50) speed = v;
+            if (v >= 0.25 && v <= 8.00) speed = v;
         } else if (strncmp(line, "tap=", 4) == 0) {
             int tv = atoi(line + 4);
             tap = tv ? 1 : 0;

@@ -895,9 +895,9 @@
     (multiple-value-bind (rs rt) (read-pointer-config tmp-ptr)
       (check "pointer-read-speed" (< (abs (- rs 1.65)) 0.01))
       (check "pointer-read-tap-off" (null rt)))
-    (multiple-value-bind (cs ct) (write-pointer-config 9.99 t tmp-ptr)
+    (multiple-value-bind (cs ct) (write-pointer-config 15.0 t tmp-ptr)
       (declare (ignore ct))
-      (check "pointer-clamps-max-3.0" (< (abs (- cs 3.0)) 0.01)))
+      (check "pointer-clamps-max-8.0" (< (abs (- cs 8.0)) 0.01)))
     (ignore-errors (delete-file tmp-ptr)))
   ;; 3. Transition style cycling & grid snap/restore
   (check "transition-default-wipe" (eq (app-transition-style app) :wipe))

@@ -218,14 +218,14 @@
               (cond
                 ((and (>= (length s) 6) (string= s "speed=" :end1 6))
                  (let ((v (parse-float-simple (subseq s 6) 1.0)))
-                   (setf speed (max 0.30 (min 3.00 v)))))
+                   (setf speed (max 0.30 (min 8.00 v)))))
                 ((and (>= (length s) 4) (string= s "tap=" :end1 4))
                  (setf tap (not (string= (subseq s 4) "0"))))))))))
     (values speed tap)))
 
 (defun write-pointer-config (speed tap &optional (path (default-pointer-config-path)))
   "Atomically write pointer sensitivity & tap-to-click config for libcadrlet_input.so."
-  (let* ((clamped (/ (round (* (max 0.30 (min 3.00 (float speed))) 100.0)) 100.0))
+  (let* ((clamped (/ (round (* (max 0.30 (min 8.00 (float speed))) 100.0)) 100.0))
          (tap-i (if tap 1 0))
          (tmp (concatenate 'string path ".tmp")))
     (handler-case
