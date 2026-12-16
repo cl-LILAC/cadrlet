@@ -20,6 +20,8 @@
    #:set-theme
    #:brightness
    #:power-profile
+   #:tty-shell
+   #:glish-available-p
    #:goto-room
    #:attach
    #:format-table

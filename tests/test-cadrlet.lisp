@@ -7,6 +7,7 @@
              "lisp/side2.lisp"
              "lisp/switchyard.lisp"
              "lisp/generix.lisp"
+             "lisp/glish-bridge.lisp"
              "lisp/ui.lisp"
              "lisp/juice.lisp"
              "lisp/greeter.lisp"
@@ -761,7 +762,34 @@
               (eq (next-power-profile :turbo) :cool)))
   (setf (hw-snapshot-power-profile (app-hw app)) :cool
         (app-room app) :field)
-  (check "power-profile-renders-in-f6" (progn (render-field app) t)))
+  (check "power-profile-renders-in-f6" (progn (render-field app) t))
+  ;; F4 GLISH embedded shell + pure Lisp + history + Ctrl+O full-TTY escape
+  (setf (app-room app) :listener
+        (app-repl-log app) nil
+        (app-repl-history app) nil
+        (app-repl-hist-idx app) -1
+        (app-want-tty-shell app) nil)
+  (check "glish-loaded-in-image" (glish-available-p))
+  (check "pure-lisp-detect-lisp" (pure-lisp-form-p "(+ 40 2)"))
+  (check "pure-lisp-detect-shell" (not (pure-lisp-form-p "ls -la /tmp")))
+  (check "pure-lisp-detect-subshell" (not (pure-lisp-form-p "(cd /tmp && pwd)")))
+  (eval-lisp-string app "echo hello-glish | tr a-z A-Z")
+  (check "glish-posix-pipeline" (search "HELLO-GLISH" (cdr (first (app-repl-log app)))))
+  (eval-lisp-string app "echo ,(+ 40 2)")
+  (check "glish-inline-lisp" (string= (cdr (first (app-repl-log app))) "42"))
+  (eval-lisp-string app "echo ,(length (agents))")
+  (check "glish-cadrlet-symbols" (string= (cdr (first (app-repl-log app)))
+                                          (format nil "~D" (length (agents)))))
+  (eval-lisp-string app "(+ 10 5)")
+  (check "f4-bare-lisp-still-works" (string= (cdr (first (app-repl-log app))) "15"))
+  ;; History Up/Down & Ctrl+O & Ctrl+L
+  (handle-key app :up)
+  (check "f4-history-up" (string= (app-repl-input app) "(+ 10 5)"))
+  (handle-key app '(:ctrl #\o))
+  (check "f4-ctrl-o-sets-tty-shell" (app-want-tty-shell app))
+  (check "f4-glish-renders" (progn (render-listener app) t))
+  (handle-key app '(:ctrl #\l))
+  (check "f4-ctrl-l-clears" (null (app-repl-log app))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

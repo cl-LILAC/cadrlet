@@ -57,10 +57,13 @@
    (tx-scroll        :initform 0     :accessor app-tx-scroll)
    (tx-selected      :initform 0     :accessor app-tx-selected)
    (tx-follow        :initform t     :accessor app-tx-follow)
-   ;; F4 Listener state
+   ;; F4 Glish / Listener state
    (repl-input       :initform ""    :accessor app-repl-input)
    (repl-log         :initform nil   :accessor app-repl-log)
+   (repl-history     :initform nil   :accessor app-repl-history)
+   (repl-hist-idx    :initform -1    :accessor app-repl-hist-idx)
    (repl-scroll      :initform 0     :accessor app-repl-scroll)
+   (want-tty-shell   :initform nil   :accessor app-want-tty-shell)
    (inspector-open   :initform t     :accessor app-inspector-open)
    ;; F5 Notebook state (direct Switchyard Notes + offline local fallback)
    (note-path        :initform nil   :accessor app-note-path)
@@ -390,6 +393,13 @@
                     "; power-tune unavailable on this host")
                 (app-dirty *app*) t))
         res)))
+
+(defun tty-shell ()
+  "Suspend cadrlet alt-screen temporarily and launch interactive glish/bash on the real TTY."
+  (when *app*
+    (setf (app-want-tty-shell *app*) t
+          (app-dirty *app*) t))
+  :tty-shell)
 
 (defun answer (option-index &optional question)
   (when *app*
@@ -780,7 +790,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
   '((:desk       "F1"  "DESK")
     (:terminal   "F2"  "TERM")
     (:transcript "F3"  "LOG")
-    (:listener   "F4"  "LISP")
+    (:listener   "F4"  "GLISH")
     (:notebook   "F5"  "NOTE")
     (:field      "F6"  "HW")
     (:docs       "F7"  "DOCS")
@@ -1719,27 +1729,60 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                                    rbg 0 (if (eq kind :tool-body) (- body-w 2) body-w))))))))))))
 
 ;;; ============================================================================
-;;; Room F4: Live SBCL Listener + CLOS Object Inspector
+;;; Room F4: Embedded Glish Shell + Live SBCL Listener + CLOS Object Inspector
 ;;; ============================================================================
 
 (defun eval-lisp-string (app expr-str)
+  "Evaluate EXPR-STR in F4 GLISH: pure Common Lisp forms run in :CADRLET, while
+shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process via glish."
   (sync-globals app)
   (let ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) expr-str)))
     (when (zerop (length trimmed)) (return-from eval-lisp-string nil))
-    (push (cons :in trimmed) (app-repl-log app))
-    (handler-case
-        (let* ((*package* (find-package :cadrlet))
-               (form (read-from-string trimmed))
-               (vals (multiple-value-list (eval form)))
-               (out (if (and (= (length vals) 1) (stringp (first vals)))
-                        (first vals)
-                        (format nil "~{~S~^, ~}" vals))))
-          (push (cons :out out) (app-repl-log app))
-          (setf (app-last-echo app) (format nil "=> ~A" (subseq out 0 (min 40 (length out))))))
-      (error (e)
-        (push (cons :err (format nil "ERROR: ~A" e)) (app-repl-log app))))
-    (when (> (length (app-repl-log app)) 120)
-      (setf (app-repl-log app) (subseq (app-repl-log app) 0 120)))
+    ;; Record history (deduped against most recent entry)
+    (unless (and (app-repl-history app) (string= (first (app-repl-history app)) trimmed))
+      (push trimmed (app-repl-history app))
+      (when (> (length (app-repl-history app)) 100)
+        (setf (app-repl-history app) (subseq (app-repl-history app) 0 100))))
+    (setf (app-repl-hist-idx app) -1)
+    (cond
+      ((string-equal trimmed "clear")
+       (setf (app-repl-log app) nil
+             (app-repl-scroll app) 0
+             (app-last-echo app) "; cleared"
+             (app-dirty app) t)
+       (return-from eval-lisp-string nil))
+      ((or (string-equal trimmed "tty-shell") (string-equal trimmed "sh!"))
+       (setf (app-want-tty-shell app) t
+             (app-dirty app) t)
+       (return-from eval-lisp-string :tty-shell)))
+    (push (cons :in (format nil "~A λ> ~A" (glish-cwd-short 16) trimmed)) (app-repl-log app))
+    (if (pure-lisp-form-p trimmed)
+        (handler-case
+            (let* ((*package* (find-package :cadrlet))
+                   (form (read-from-string trimmed))
+                   (vals (multiple-value-list (eval form)))
+                   (out (if (and (= (length vals) 1) (stringp (first vals)))
+                            (first vals)
+                            (format nil "~{~S~^, ~}" vals))))
+              (push (cons :out out) (app-repl-log app))
+              (setf (app-last-echo app) (format nil "=> ~A" (subseq out 0 (min 40 (length out))))))
+          (error (e)
+            (push (cons :err (format nil "ERROR: ~A" e)) (app-repl-log app))))
+        (multiple-value-bind (rc stdout stderr) (run-glish-command trimmed)
+          (let ((out-clean (string-right-trim '(#\Newline #\Return) (or stdout "")))
+                (err-clean (string-right-trim '(#\Newline #\Return) (or stderr ""))))
+            (when (> (length out-clean) 0)
+              (push (cons :sh out-clean) (app-repl-log app)))
+            (when (> (length err-clean) 0)
+              (push (cons :err err-clean) (app-repl-log app)))
+            (when (and (/= rc 0) (zerop (length err-clean)))
+              (push (cons :err (format nil "[exit ~D]" rc)) (app-repl-log app)))
+            (setf (app-last-echo app)
+                  (if (zerop rc)
+                      (format nil "; ok (~A)" (glish-cwd-short 18))
+                      (format nil "; exit ~D" rc))))))
+    (when (> (length (app-repl-log app)) 160)
+      (setf (app-repl-log app) (subseq (app-repl-log app) 0 160)))
     (setf (app-repl-scroll app) 0
           (app-dirty app) t)))
 
@@ -1763,10 +1806,11 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
     (let ((disp nil))
       (dolist (entry (reverse (app-repl-log app)))
         (destructuring-bind (kind . txt) entry
-          (let ((col (case kind (:in fg-s) (:err red) (t green)))
-                (pfx (if (eq kind :in) "λ> " "   ")))
-            (loop for ln in (wrap-text txt (- main-w 6)) for li from 0 do
-              (push (list (if (and (eq kind :in) (zerop li)) "λ> " pfx) col ln (eq kind :in)) disp)))))
+          (let ((col (case kind (:in fg-s) (:err red) (:sh fg) (t green)))
+                (pfx (if (eq kind :in) "" "  ")))
+            (loop for raw-ln in (split-lines-lf txt) do
+              (loop for ln in (if (zerop (length raw-ln)) (list "") (wrap-text raw-ln (max 10 (- main-w 5)))) do
+                (push (list pfx col ln (eq kind :in)) disp))))))
       (let* ((avail (max 1 (- rows 6)))
              (max-scr (max 0 (- (length disp) avail)))
              (scr (max 0 (min max-scr (app-repl-scroll app))))
@@ -1774,23 +1818,28 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
              (y 3))
         (setf (app-repl-scroll app) scr)
         (grid-put g 1 2
-                  (format nil "CADRLET LISTENER · ~A ~A~A"
-                          (lisp-implementation-type) (lisp-implementation-version)
-                          (if (> scr 0) (format nil "  [+~D PgUp/Dn]" scr) "  [PgUp/Dn scroll]"))
+                  (format nil "~A · Ctrl+O:tty · Up/Dn:hist~A"
+                          (if (glish-available-p) "F4 GLISH (Shell + SBCL)" "F4 LISTENER (SBCL)")
+                          (if (> scr 0) (format nil " [+~D]" scr) ""))
                   cyan bg +attr-bold+ (- main-w 4))
         (grid-hline g 2 0 main-w rule bg)
         (dolist (item lines)
           (destructuring-bind (pfx col ln is-in) item
-            (grid-put g y 2 pfx (if is-in cyan dim) bg (if is-in +attr-bold+ 0))
-            (grid-put g y 5 ln col bg 0 (- main-w 6))
+            (if is-in
+                (grid-put g y 2 ln cyan bg +attr-bold+ (- main-w 3))
+                (progn
+                  (grid-put g y 2 pfx dim bg)
+                  (grid-put g y 4 ln col bg 0 (- main-w 5))))
             (incf y)))))
-    ;; Input line
-    (let ((iy (- rows 2)))
+    ;; Input line with persistent glish cwd prompt
+    (let* ((iy (- rows 2))
+           (prompt (format nil "~A λ> " (glish-cwd-short 18)))
+           (plen (length prompt)))
       (grid-hline g (1- iy) 0 main-w rule bg)
-      (grid-put g iy 2 "λ>" cyan bg +attr-bold+)
-      (grid-put g iy 5 (app-repl-input app) fg-s bg 0 (- main-w 6))
+      (grid-put g iy 2 prompt cyan bg +attr-bold+)
+      (grid-put g iy (+ 2 plen) (app-repl-input app) fg-s bg 0 (max 4 (- main-w plen 3)))
       (unless (app-interactor-open app)
-        (setf (cell-grid-cursor-x g) (min (1- main-w) (+ 5 (length (app-repl-input app))))
+        (setf (cell-grid-cursor-x g) (min (1- main-w) (+ 2 plen (length (app-repl-input app))))
               (cell-grid-cursor-y g) iy
               (cell-grid-cursor-visible g) t)))
     ;; Right CLOS Inspector
@@ -3640,7 +3689,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                                                   (agent-session-id (nth target (store-agents (app-store app))))))))))))
     (return-from handle-key))
 
-  ;; 6. F4 Listener typing & PgUp/PgDn output scroll
+  ;; 6. F4 Glish Shell / Listener typing, history, Ctrl+O full-TTY escape & PgUp/PgDn scroll
   (when (eq (app-room app) :listener)
     (let ((page (max 4 (- (cell-grid-rows (app-grid app)) 8))))
       (cond
@@ -3652,6 +3701,26 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (setf (app-repl-scroll app) (max 0 (- (app-repl-scroll app) page)) (app-dirty app) t))
         ((eq key :end)
          (setf (app-repl-scroll app) 0 (app-dirty app) t))
+        ((eq key :up)
+         (let ((hist (app-repl-history app)))
+           (when hist
+             (let ((next (min (1- (length hist)) (1+ (app-repl-hist-idx app)))))
+               (setf (app-repl-hist-idx app) next
+                     (app-repl-input app) (nth next hist)
+                     (app-dirty app) t)))))
+        ((eq key :down)
+         (let ((hist (app-repl-history app))
+               (cur (app-repl-hist-idx app)))
+           (cond
+             ((> cur 0)
+              (let ((next (1- cur)))
+                (setf (app-repl-hist-idx app) next
+                      (app-repl-input app) (nth next hist)
+                      (app-dirty app) t)))
+             ((= cur 0)
+              (setf (app-repl-hist-idx app) -1
+                    (app-repl-input app) ""
+                    (app-dirty app) t)))))
         ((eq key :enter)
          (let ((s (app-repl-input app)))
            (setf (app-repl-input app) "" (app-repl-scroll app) 0)
@@ -3661,8 +3730,12 @@ on primary-screen sessions (agy, claude, codex, bash)."
            (when (> (length s) 0)
              (setf (app-repl-input app) (subseq s 0 (1- (length s)))
                    (app-repl-scroll app) 0 (app-dirty app) t))))
-        ((equal key '(:ctrl #\c))
-         (setf (app-repl-input app) "" (app-repl-scroll app) 0 (app-dirty app) t))
+        ((equal key '(:ctrl #\o))
+         (setf (app-want-tty-shell app) t (app-dirty app) t))
+        ((equal key '(:ctrl #\l))
+         (setf (app-repl-log app) nil (app-repl-scroll app) 0 (app-dirty app) t))
+        ((or (equal key '(:ctrl #\c)) (equal key '(:ctrl #\u)))
+         (setf (app-repl-input app) "" (app-repl-hist-idx app) -1 (app-repl-scroll app) 0 (app-dirty app) t))
         ((equal key '(:ctrl #\d))
          (setf (app-running app) nil))
         ((characterp key)
@@ -4120,6 +4193,24 @@ on primary-screen sessions (agy, claude, codex, bash)."
            (when (store-ws (app-store app))
              (attempt-connect app))
            (loop while (app-running app) do
+             ;; Ctrl+O full-TTY interactive shell escape (for vim, htop, doas, ssh)
+             (when (app-want-tty-shell app)
+               (setf (app-want-tty-shell app) nil)
+               (fd-write-string 1 (format nil "~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape))
+               (when raw-ok (%cadrlet-tty-leave-raw 0))
+               (let ((sh (find-interactive-shell-bin)))
+                 (fd-write-string 1 (format nil "~%[cadrlet suspended -> ~A; type 'exit' to return]~%" sh))
+                 (ignore-errors
+                   (sb-ext:run-program sh '("-l") :input t :output t :error t :wait t)))
+               (setf raw-ok (zerop (%cadrlet-tty-enter-raw 0)))
+               (fd-write-string 1 (format nil "~C[?1049h~C[2J" #\Escape #\Escape))
+               (multiple-value-bind (r c) (tty-size 1)
+                 (setf (app-grid app) (make-grid c r)))
+               (glish-sync-cwd!)
+               (setf (app-last-wall-sec app) (get-universal-time)
+                     (cell-grid-force-full (app-grid app)) t
+                     (app-last-echo app) "; returned from interactive shell"
+                     (app-dirty app) t))
              (when (app-dirty app)
                (render-app app))
              (let* ((ws (store-ws (app-store app)))
