@@ -171,11 +171,10 @@ Returns (values ok-p message)."
           (loop for ln in *cadrlet-banner* for i from 0 do
             (grid-put g (+ y0 i) bx ln (if (< i 3) amber fg) bg +attr-bold+ (- cols bx 1)))))
 
-      ;; Login card
+      ;; Login card (double-line cyberdeck frame + shadow)
       (let ((cy (+ y0 banner-h)))
         (grid-fill-rect g cy cx card-h card-w bg2 fg)
-        (grid-hline g cy cx card-w amber bg2)
-        (grid-hline g (+ cy card-h -1) cx card-w rule bg2)
+        (grid-draw-box g cy cx card-h card-w amber bg2 :double t :shadow-bg bg)
         (grid-put g (+ cy 1) (+ cx 3)
                   (if (gr-demo gr)
                       "OPERATOR LOGIN  [DEMO MODE · ANY PASSWORD]"
@@ -271,9 +270,9 @@ Returns (values ok-p message)."
                          (setf dirty t)
                          (cond
                            ((eq k :f9)
-                            (let* ((order '(:amber :paper :slate))
+                            (let* ((order '(:amber :matrix :paper :slate))
                                    (from (gr-theme gr))
-                                   (to (nth (mod (1+ (or (position from order) 0)) 3) order)))
+                                   (to (nth (mod (1+ (or (position from order) 0)) (length order)) order)))
                               (dolist (a '(0.33 0.66))
                                 (setf (gr-theme gr) (lerp-theme-alist from to a)
                                       (cell-grid-force-full grid) t)

@@ -791,6 +791,87 @@
   (handle-key app '(:ctrl #\l))
   (check "f4-ctrl-l-clears" (null (app-repl-log app))))
 
+;; 6h. Perf optimizations + Matrix/Cyberdeck Juice pass
+(let* ((st (make-instance 'side2-store))
+       (g (make-grid 128 35))
+       (app (make-instance 'cadrlet-app :store st :grid g)))
+  (setf *app* app)
+  (seed-demo-store st)
+  ;; 1. Empty-diff short-circuit emits "" (0 bytes -> 0 foot/cage wakeups)
+  (grid-clear g (theme-color :matrix :fg) (theme-color :matrix :bg))
+  (grid-put g 2 4 "PHOSPHOR ONLINE" (theme-color :matrix :green) (theme-color :matrix :bg) +attr-bold+)
+  (let ((first-ansi (grid-diff-ansi g))
+        (second-ansi (grid-diff-ansi g)))
+    (check "grid-diff-first-nonempty" (> (length first-ansi) 20))
+    (check "grid-diff-unchanged-is-empty" (zerop (length second-ansi))))
+  ;; 2. Double-line cyberdeck box helper
+  (grid-draw-box g 5 10 8 30 (theme-color :matrix :cyan) (theme-color :matrix :bg2)
+                 :double t :shadow-bg (theme-color :matrix :bg))
+  (check "draw-box-top-left" (char= (aref (cell-grid-chars g) (+ (* 5 128) 10)) #\╔))
+  (check "draw-box-bot-right" (char= (aref (cell-grid-chars g) (+ (* 12 128) 39)) #\╝))
+  ;; 3. :matrix theme in cycle-theme, interactor, and parse-theme-arg
+  (check "matrix-theme-defined" (not (null (assoc :matrix *themes*))))
+  (check "parse-theme-matrix" (eq (parse-theme-arg "matrix") :matrix))
+  (setf (app-theme app) :amber)
+  (cycle-theme app)
+  (check "cycle-amber-to-matrix" (eq (app-theme app) :matrix))
+  (cycle-theme app)
+  (check "cycle-matrix-to-paper" (eq (app-theme app) :paper))
+  (run-interactor-command app "theme matrix")
+  (check "interactor-theme-matrix" (eq (app-theme app) :matrix))
+  ;; 4. Matrix Digital Rain screensaver + in-place [m] and [F9] toggles
+  (screensaver t)
+  (check "saver-default-matrix" (eq (app-saver-mode app) :matrix))
+  (render-screensaver app)
+  (handle-key app #\m)
+  (check "saver-m-toggles-constellation" (and (app-screensaver-on app) (eq (app-saver-mode app) :constellation)))
+  (render-screensaver app)
+  (handle-key app #\m)
+  (check "saver-m-toggles-back-matrix" (and (app-screensaver-on app) (eq (app-saver-mode app) :matrix)))
+  (handle-key app :f9)
+  (check "saver-f9-keeps-saver-on" (and (app-screensaver-on app) (eq (app-theme app) :paper)))
+  (handle-key app #\Space)
+  (check "saver-other-key-wakes" (not (app-screensaver-on app)))
+  ;; 5. Zero-alloc counters & adaptive poll-fds timeout
+  (check "count-blocked-matches" (= (count-blocked-agents st) (length (blocked-agents))))
+  (check "any-working-matches" (not (null (any-working-agent-p st))))
+  ;; Idle on :field with no blocked/flash -> 2000ms deep sleep
+  (setf (app-room app) :field
+        (app-prev-blocked app) 0
+        (app-next-reconnect-ms app) 0
+        (app-rx-flash-ms app) 0
+        (app-tx-flash-ms app) 0
+        (app-action-flash-ms app) 0)
+  (check "adaptive-poll-deep-sleep-2000" (= (compute-poll-timeout-ms app 1000) 2000))
+  ;; Working agent visible on :desk -> 220ms
+  (setf (app-room app) :desk)
+  (check "adaptive-poll-desk-working-220" (= (compute-poll-timeout-ms app 1000) 220))
+  ;; TX/RX LED flash on :field -> 220ms until expiry
+  (setf (app-room app) :field)
+  (pulse-rx-led app 300)
+  (check "adaptive-poll-rx-flash-220" (= (compute-poll-timeout-ms app) 220))
+  ;; 6. Double-line cyberdeck modals render cleanly
+  (open-fuzzy-picker app)
+  (check "fuzzy-double-box-renders" (progn (render-fuzzy-overlay app) t))
+  (setf (app-fuzzy-open app) nil)
+  (setf (app-dialog-mode app) :rename (app-dlg-kind app) :tab (app-dlg-name app) "matrix-ui")
+  (check "rename-double-box-renders" (progn (render-desk-dialog app) t))
+  (setf (app-dialog-mode app) nil)
+  ;; 7. 100-frame Eee PC 128x35 F2 TERM run-painting + grid-diff micro-benchmark
+  (let* ((sample-runs (list (jhash "t" "swatson@cadrlet:~/Repos/lilac/cadrlet$ " "fg" "#2DE2A6" "a" 1)
+                            (jhash "t" "sbcl --eval '(format t \"~A\" :matrix)'  ;; zero-alloc run paint" "fg" "#E8F5EC")))
+         (t0 (safe-now-ms)))
+    (dotimes (frame 100)
+      (loop for gy from 2 below 34 do
+        (paint-terminal-runs g gy sample-runs 0 128 #xE8F5EC #x06100A))
+      ;; Modify 1 cell per frame like a blinking cursor/spinner
+      (grid-put g 2 0 (if (evenp frame) "▸" "◂") #x49FF8A #x06100A +attr-bold+ 1)
+      (grid-diff-ansi g))
+    (let ((elapsed (max 0 (- (safe-now-ms) t0))))
+      (format t "PERF BENCH (100x 128x35 F2 TERM run-paint + diff): ~D ms (~,2F ms/frame)~%"
+              elapsed (/ elapsed 100.0))
+      (check "perf-bench-100-frames-fast" (< elapsed 2000)))))
+
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)
 (let* ((tok-path (merge-pathnames ".config/side2/phone_token"

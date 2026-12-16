@@ -25,7 +25,7 @@
   (format t "  --url URL          side2ctl ws-serve URL (e.g. ws://100.96.43.31:8782/v1)~%")
   (format t "  --token TOKEN      Bearer token (prefer --token-file or config.lisp)~%")
   (format t "  --token-file PATH  Path to phone_token file (default: ~~/.config/side2/phone_token)~%")
-  (format t "  --theme NAME       Initial theme: amber | paper | slate (default: amber)~%")
+  (format t "  --theme NAME       Initial theme: amber | matrix | paper | slate (default: amber)~%")
   (format t "  --config PATH      Config plist file (default: ~~/.config/cadrlet/config.lisp)~%")
   (format t "  --sy-url URL       Switchyard HTTPS URL (e.g. https://cachyos-chungus2.tail1bffd0.ts.net:8712)~%")
   (format t "  --sy-token PATH    Switchyard bearer token file~%")
@@ -43,6 +43,7 @@
 
 (defun parse-theme-arg (s)
   (cond
+    ((string-equal s "matrix") :matrix)
     ((string-equal s "paper") :paper)
     ((string-equal s "slate") :slate)
     (t :amber)))

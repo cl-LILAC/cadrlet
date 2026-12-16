@@ -153,21 +153,34 @@
         (when (crt-sleep-or-key 55) (return-from play-crt-boot-intro :skipped))))
     :done))
 
-;;; ---- Room-Switch Hairline Sweep (2 frames, ~40ms) --------------------------
+;;; ---- Room-Switch Phosphor Decode Sweep (3 frames, ~50ms, row 1-2 only) ----
 
-(defun play-room-sweep (grid theme)
+(defparameter *decode-hex-glyphs* "0123456789ABCDEFλ◈░▒▓")
+
+(defun play-room-sweep (grid theme &optional room-label)
   (let* ((cols (cell-grid-cols grid))
          (bg (theme-color theme :bg))
+         (cyan (theme-color theme :cyan))
          (amber (theme-color theme :amber))
-         (fg-s (theme-color theme :fg-strong)))
-    (dolist (frac '(0.45 1.0))
-      (let ((w (max 4 (round (* cols frac)))))
-        (grid-hline grid 2 0 w amber bg)
-        (when (< w cols)
-          (grid-put grid 2 (max 0 (- w 2)) "━━" fg-s bg +attr-bold+))
-        (let ((ansi (grid-diff-ansi grid)))
-          (when (> (length ansi) 0) (fd-write-string 1 ansi)))
-        (poll-fds '(0) 18)))))
+         (green (theme-color theme :green))
+         (fg-s (theme-color theme :fg-strong))
+         (lbl (or room-label "LINK")))
+    (loop for step from 0 below 3
+          for frac in '(0.38 0.78 1.0) do
+            (let ((w (max 6 (round (* cols frac)))))
+              (grid-hline grid 2 0 w (if (= step 2) cyan amber) bg)
+              (when (< w cols)
+                (grid-put grid 2 (max 0 (- w 3)) "━━━" fg-s bg +attr-bold+))
+              ;; Crisp phosphor hex-decode shimmer on row 1 (resolves cleanly on final render)
+              (let ((tag (case step
+                           (0 (format nil "0x~2,'0X·SYNC·~A" (mod (+ 17 (length lbl) cols) 255) lbl))
+                           (1 (format nil "◈ ~A · LOCK" lbl))
+                           (t (format nil "● ~A" lbl)))))
+                (grid-fill grid 1 0 (min cols (+ 6 (length tag))) bg)
+                (grid-put grid 1 2 tag (if (= step 0) green cyan) bg +attr-bold+ (- cols 4)))
+              (let ((ansi (grid-diff-ansi grid)))
+                (when (> (length ansi) 0) (fd-write-string 1 ansi)))
+              (poll-fds '(0) 16)))))
 
 ;;; ---- Big 5-Row Block Digit Font & Idle Fleet Constellation Saver -----------
 
@@ -193,8 +206,40 @@
           (grid-put grid (+ y dy) cx row fg bg +attr-bold+))
         (incf cx 7)))))
 
+(defparameter *matrix-rain-glyphs*
+  "0123456789ABCDEFλΩΣΨｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎ")
+
+(defun draw-matrix-rain-bg (grid theme tick)
+  "Draw sparse, low-CPU Matrix digital rain streams behind the screensaver HUD."
+  (let* ((cols (cell-grid-cols grid))
+         (rows (cell-grid-rows grid))
+         (bg (theme-color theme :bg))
+         (head-col (theme-color theme :fg-strong))
+         (mid-col  (theme-color theme :green))
+         (tail-col (theme-color theme :dim))
+         (fade-col (theme-color theme :rule))
+         (gstr *matrix-rain-glyphs*)
+         (glen (length gstr))
+         (step (max 5 (floor cols 18))))
+    (loop for x from 2 below (- cols 2) by step
+          for col-i from 0 do
+            (let* ((speed (if (zerop (mod col-i 3)) 2 1))
+                   (phase (mod (+ (* col-i 13) (* tick speed)) (+ rows 14)))
+                   (trail (+ 5 (mod (* col-i 7) 5))))
+              (loop for d from 0 below trail
+                    for y = (- phase d)
+                    when (and (>= y 0) (< y rows)) do
+                      (let* ((gi (mod (+ (* x 31) (* y 17) (if (zerop d) tick (floor tick 3))) glen))
+                             (ch (string (char gstr gi)))
+                             (col (cond ((zerop d) head-col)
+                                        ((<= d 2) mid-col)
+                                        ((<= d 4) tail-col)
+                                        (t fade-col)))
+                             (attr (if (zerop d) +attr-bold+ 0)))
+                        (grid-put grid y x ch col bg attr 1)))))))
+
 (defun render-screensaver (app)
-  "Calm LispM phosphor screensaver: big block clock + live fleet constellation + blocked alert."
+  "Cyberdeck phosphor screensaver: Matrix digital rain [m] + big block clock + live fleet constellation."
   (let* ((g (app-grid app))
          (cols (cell-grid-cols g))
          (rows (cell-grid-rows g))
@@ -202,7 +247,6 @@
          (bg (theme-color th :bg))
          (bg2 (theme-color th :bg2))
          (fg (theme-color th :fg))
-         (fg-s (theme-color th :fg-strong))
          (dim (theme-color th :dim))
          (rule (theme-color th :rule))
          (amber (theme-color th :amber))
@@ -212,41 +256,52 @@
          (st (app-store app))
          (ags (store-agents st))
          (bl (blocked-agents))
-         (hw (app-hw app)))
+         (hw (app-hw app))
+         (rain-p (not (eq (app-saver-mode app) :constellation))))
     (grid-clear g fg bg)
     (setf (cell-grid-cursor-visible g) nil)
+    (when rain-p
+      (draw-matrix-rain-bg g th tick))
     (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
       (let* ((time-str (format nil "~2,'0D:~2,'0D:~2,'0D" hr min sec))
              (clock-w (* (length time-str) 7))
-             ;; Gentle slow drift (+-4 cols, +-2 rows over time) for phosphor burn-in aesthetics
-             (drift-x (round (* 4 (sin (* tick 0.04)))))
-             (drift-y (round (* 1.5 (cos (* tick 0.03)))))
-             (cx (max 2 (min (- cols clock-w 2) (+ (floor (- cols clock-w) 2) drift-x))))
-             (cy (max 3 (min (- rows 16) (+ (floor (- rows 12) 2) drift-y))))
-             (date-str (format nil "~4,'0D-~2,'0D-~2,'0D  ·  CADRLET CYBERDECK  ·  ~A"
+             ;; Gentle slow drift (+-3 cols, +-1 row over time) for phosphor aesthetics
+             (drift-x (round (* 3 (sin (* tick 0.04)))))
+             (drift-y (round (* 1 (cos (* tick 0.03)))))
+             (panel-w (min 76 (- cols 6)))
+             (panel-h (if bl 16 14))
+             (px (max 2 (min (- cols panel-w 2) (+ (floor (- cols panel-w) 2) drift-x))))
+             (py (max 2 (min (- rows panel-h 3) (+ (floor (- rows panel-h) 2) drift-y))))
+             (cx (max (+ px 2) (+ px (floor (- panel-w clock-w) 2))))
+             (cy (+ py 2))
+             (qlow (sy-store-quota-lowest-pct (app-sy app)))
+             (date-str (format nil "~4,'0D-~2,'0D-~2,'0D · CADRLET · ~A~A"
                                yr mon day
                                (if (hw-snapshot-bat-pct hw)
                                    (format nil "BAT ~D% (~A)" (hw-snapshot-bat-pct hw) (hw-snapshot-bat-status hw))
-                                   (format nil "MEM ~DM" (hw-snapshot-mem-used-mb hw))))))
-        (draw-big-clock g cy cx time-str (if bl (whisper-pulse-color th tick) amber) bg)
-        (grid-put g (+ cy 6) (max 2 (floor (- cols (length date-str)) 2)) date-str dim bg)
+                                   (format nil "MEM ~DM" (hw-snapshot-mem-used-mb hw)))
+                               (if (numberp qlow) (format nil " · Q:~D%" (round qlow)) ""))))
+        ;; Floating cyberdeck HUD card over Matrix rain
+        (grid-fill-rect g py px panel-h panel-w bg2 fg)
+        (grid-draw-box g py px panel-h panel-w (if bl (whisper-pulse-color th tick) cyan) bg2 :double t :shadow-bg bg)
+        (draw-big-clock g cy cx time-str (if bl (whisper-pulse-color th tick) amber) bg2)
+        (grid-put g (+ cy 6) (max (+ px 2) (+ px (floor (- panel-w (length date-str)) 2)))
+                  date-str dim bg2 0 (- panel-w 4))
 
         ;; Live Fleet Constellation strip
-        (let* ((const-y (+ cy 8))
-               (panel-w (min 76 (- cols 8)))
-               (px (floor (- cols panel-w) 2)))
-          (when (< (+ const-y 5) rows)
-            (grid-hline g const-y px panel-w rule bg)
-            (let ((hdr (format nil "FLEET CONSTELLATION · ~D AGENTS · ~D HOSTS"
+        (let ((const-y (+ cy 8)))
+          (when (< (+ const-y 3) (+ py panel-h -1))
+            (grid-hline g const-y (+ px 2) (- panel-w 4) rule bg2)
+            (let ((hdr (format nil "FLEET · ~D AGENTS · ~D HOSTS"
                                (length ags) (length (sy-store-hosts (app-sy app))))))
-              (grid-put g (+ const-y 1) (max 2 (floor (- cols (length hdr)) 2)) hdr dim bg))
+              (grid-put g (+ const-y 1) (max (+ px 2) (+ px (floor (- panel-w (length hdr)) 2))) hdr dim bg2))
             ;; Plot each side2 agent as a live phosphor glyph
-            (let ((dx (+ px 2))
-                  (dy (+ const-y 3)))
+            (let ((dx (+ px 3))
+                  (dy (+ const-y 2)))
               (if (null ags)
-                  (grid-put g dy (max 2 (floor (- cols 20) 2)) "○ No active sessions" dim bg)
+                  (grid-put g dy (+ px (floor (- panel-w 20) 2)) "○ No active sessions" dim bg2)
                   (dolist (a ags)
-                    (when (< dx (+ px panel-w -3))
+                    (when (< dx (+ px panel-w -4))
                       (let* ((is-bl (or (agent-question st a) (string= (agent-state a) "blocked")))
                              (is-unr (agent-done-unread-p st a))
                              (is-run (string= (agent-state a) "working"))
@@ -259,20 +314,18 @@
                                         ((or is-unr is-run) green)
                                         ((agent-attention a) cyan)
                                         (t dim))))
-                        (grid-put g dy dx glyph col bg (if (or is-bl is-unr is-run) +attr-bold+ 0))
+                        (grid-put g dy dx glyph col bg2 (if (or is-bl is-unr is-run) +attr-bold+ 0))
                         (incf dx 2))))))
             ;; Blocked alert banner if any agent needs attention
-            (when bl
+            (when (and bl (< (+ const-y 4) (+ py panel-h -1)))
               (let* ((a (first bl))
-                     (msg (format nil "▲ ~D AGENT~P NEEDING ATTENTION: ~A@~A :: ~A — PRESS ANY KEY"
-                                  (length bl) (length bl) (agent-harness a) (agent-host a)
+                     (msg (format nil "▲ ~D NEEDING ATTENTION: ~A@~A :: ~A"
+                                  (length bl) (agent-harness a) (agent-host a)
                                   (if (> (length (agent-space-name a)) 0)
                                       (agent-space-name a) (agent-title a))))
-                     (by (+ const-y 5)))
-                (when (< by (1- rows))
-                  (grid-fill g by px panel-w bg2 fg-s)
-                  (grid-put g by (max px (floor (- cols (min panel-w (length msg))) 2))
-                            msg (whisper-pulse-color th tick) bg2 +attr-bold+ panel-w))))))
+                     (by (+ const-y 4)))
+                (grid-put g by (+ px 3) msg (whisper-pulse-color th tick) bg2 +attr-bold+ (- panel-w 6))))))
 
-        (let ((foot "ANY KEY TO WAKE · ALT+A BLOCKED · F9 THEME"))
+        (let ((foot (format nil "ANY KEY WAKE · [m] ~A · [F9] THEME · [Alt+A] BLOCKED"
+                            (if rain-p "STARFIELD" "MATRIX RAIN"))))
           (grid-put g (- rows 2) (max 2 (floor (- cols (length foot)) 2)) foot dim bg))))))

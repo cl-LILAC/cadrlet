@@ -110,6 +110,10 @@
    (bell-enabled     :initarg :bell-enabled :initform nil :accessor app-bell-enabled)
    (prev-blocked     :initform 0     :accessor app-prev-blocked)
    (screensaver-on   :initform nil   :accessor app-screensaver-on)
+   (saver-mode       :initform :matrix :accessor app-saver-mode)
+   (rx-flash-ms      :initform 0     :accessor app-rx-flash-ms)
+   (tx-flash-ms      :initform 0     :accessor app-tx-flash-ms)
+   (action-flash-ms  :initform 0     :accessor app-action-flash-ms)
    (tty-active       :initform nil   :accessor app-tty-active)
    (hw-watts-hist    :initform nil   :accessor app-hw-watts-hist)
    (hw-load-hist     :initform nil   :accessor app-hw-load-hist)
@@ -185,11 +189,54 @@
 (declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook render-screensaver)
          (ftype (function (t t &key (:remember-return t)) t) switch-room)
          (ftype (function (t) string) braille-spinner-char)
-         (ftype (function (t t) t) whisper-pulse-color play-room-sweep)
+         (ftype (function (t t) t) whisper-pulse-color)
+         (ftype (function (t t &optional t) t) play-room-sweep)
          (ftype (function (t &optional t) string) sparkline-string)
          (ftype (function (t t &optional t) list) push-ring)
          (ftype (function (t t t) list) lerp-theme-alist)
          (ftype (function (t t &key (:subtitle t) (:checks t)) t) play-crt-boot-intro))
+
+(defun count-blocked-agents (st)
+  "Zero-alloc count of blocked / pending-question agents."
+  (let ((n 0))
+    (declare (type fixnum n))
+    (dolist (a (store-agents st) n)
+      (when (or (agent-question st a)
+                (string= (agent-state a) "blocked"))
+        (incf n)))))
+
+(defun any-working-agent-p (st)
+  "Zero-alloc check whether any agent is currently working."
+  (dolist (a (store-agents st) nil)
+    (when (string= (agent-state a) "working")
+      (return t))))
+
+(defun trigger-action-flash (app &optional (dur-ms 360))
+  "Briefly highlight the bottom cyberdeck echo bar on user actions."
+  (when app
+    (setf (app-action-flash-ms app) (+ (safe-now-ms) dur-ms)
+          (app-dirty app) t)))
+
+(defun pulse-tx-led (app &optional (dur-ms 240))
+  (when app
+    (setf (app-tx-flash-ms app) (+ (safe-now-ms) dur-ms))))
+
+(defun pulse-rx-led (app &optional (dur-ms 240))
+  (when app
+    (setf (app-rx-flash-ms app) (+ (safe-now-ms) dur-ms))))
+
+(defun compute-poll-timeout-ms (app &optional (now-ms (safe-now-ms)))
+  "Adaptive poll-fds timeout: 220ms only when visibly animating/flashing/reconnecting, else 2000ms deep sleep."
+  (let ((st (app-store app)))
+    (if (or (app-screensaver-on app)
+            (> (app-prev-blocked app) 0)
+            (and (eq (app-room app) :desk) (any-working-agent-p st))
+            (> (app-next-reconnect-ms app) 0)
+            (< now-ms (app-rx-flash-ms app))
+            (< now-ms (app-tx-flash-ms app))
+            (< now-ms (app-action-flash-ms app)))
+        220
+        2000)))
 
 (defun screensaver (&optional (on t))
   "Activate (or dismiss) the ambient phosphor Fleet Constellation screensaver."
@@ -228,7 +275,7 @@
 (defun agents () (when *app* (store-agents (app-store *app*))))
 
 (defun set-theme (theme)
-  (when (and *app* (member theme '(:amber :paper :slate)))
+  (when (and *app* (member theme '(:amber :matrix :paper :slate)))
     (setf (app-theme *app*) theme
           (cell-grid-force-full (app-grid *app*)) t
           (app-dirty *app*) t))
@@ -618,6 +665,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                       (app-note-status app) (format nil "saved -> Switchyard rev:~A" (sy-note-revision note))
                       (app-last-echo app) (format nil "(sy-note-save ~S)" (sy-note-id note))
                       (app-dirty app) t)
+                (trigger-action-flash app)
                 note))))
       (let ((path (or (app-note-path app) (default-note-path))))
         (ensure-directories-exist path)
@@ -628,6 +676,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
               (app-note-status app) "saved locally"
               (app-last-echo app) (format nil "(save-notebook ~S)" (namestring path))
               (app-dirty app) t)
+        (trigger-action-flash app)
         path)))
 
 ;;; ============================================================================
@@ -679,7 +728,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (app-screensaver-on app) nil
           (app-dirty app) t)
     (when (and changed (app-tty-active app))
-      (play-room-sweep (app-grid app) (app-theme app))))
+      (play-room-sweep (app-grid app) (app-theme app) (symbol-name target))))
   (let* ((st (app-store app))
          (a (current-agent app))
          (g (app-grid app)))
@@ -824,7 +873,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                     (grid-put g 0 (1+ x) fkey dim bar-bg)
                     (grid-put g 0 (+ x 2 (length fkey)) label dim bar-bg)))
               (incf x (1+ w))))))
-      ;; Right side: optional Q:% pill + clock + battery + whisper pill (never overlaps tabs)
+      ;; Right side: optional TX/RX bus LED + Q:% pill + clock + battery + whisper pill (never overlaps tabs)
       (let* ((bat-str (if (hw-snapshot-bat-pct hw)
                           (format nil "BAT ~D%" (hw-snapshot-bat-pct hw))
                           (format nil "MEM ~DM" (hw-snapshot-mem-used-mb hw))))
@@ -840,6 +889,18 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                             (t dim))))
             (grid-put g 0 qx qstr qcol bar-bg (if (< qlow 50.0) +attr-bold+ 0))
             (setf sx qx)))
+        ;; Live side2d WS TX/RX cyberdeck bus LED (▸ TX amber, ◂ RX green)
+        (let ((ws (store-ws (app-store app))))
+          (when (and ws (ws-client-connected ws) (> (- sx 4) (+ x 2)))
+            (let* ((now-s (safe-now-ms))
+                   (tx-on (< now-s (app-tx-flash-ms app)))
+                   (rx-on (< now-s (app-rx-flash-ms app)))
+                   (rule-c (theme-color th :rule))
+                   (amber-c (theme-color th :amber))
+                   (lx (- sx 4)))
+              (grid-put g 0 lx "▸" (if tx-on amber-c rule-c) bar-bg (if tx-on +attr-bold+ 0) 1)
+              (grid-put g 0 (1+ lx) "◂" (if rx-on green rule-c) bar-bg (if rx-on +attr-bold+ 0) 1)
+              (setf sx lx))))
         (let ((bl (blocked-agents))
               (att (attention-agents))
               (unr (unread-agents)))
@@ -906,13 +967,17 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
        (grid-put g y 4 "PASSTHROUGH -> side2d   F1-F7 rooms   F8 sizing   F9 theme   F12 cockpit" dim bar-bg 0 (- cols 4)))
       (t
        (grid-fill g y 0 cols bar-bg fg)
-       (grid-put g y 1 "λ>" cyan bar-bg +attr-bold+)
-       (let* ((hints "/ fuzzy  : interactor  g jump  a blocked  ? docs  F9 theme  q quit")
-              (echo (app-last-echo app))
+       (let* ((flashing (< (safe-now-ms) (app-action-flash-ms app)))
+              (hints "/ fuzzy  : interactor  g jump  a blocked  ? docs  F9 theme  q quit")
+              (echo (if flashing
+                        (format nil "◈ ~A" (app-last-echo app))
+                        (app-last-echo app)))
               (ex (- cols (length echo) 1)))
+         (grid-put g y 1 "λ>" (if flashing amber cyan) bar-bg +attr-bold+)
          (grid-put g y 4 hints dim bar-bg 0 (max 10 (- ex 5)))
          (when (> ex (+ 6 (length hints)))
-           (grid-put g y ex echo dim bar-bg)))))))
+           (grid-put g y ex echo (if flashing (theme-color th :green) dim)
+                     bar-bg (if flashing +attr-bold+ 0))))))))
 
 ;;; ============================================================================
 ;;; Room F1: Desk (Fleet & Attention Inbox + Question Answering)
@@ -1469,6 +1534,28 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 ;;; Room F2: Attached Live side2 Terminal (Ghostty runs -> cell-grid)
 ;;; ============================================================================
 
+(defun paint-terminal-runs (g gy runs pan cols fg bg)
+  "Paint side2d Ghostty runs onto row GY directly into cell-grid G with zero per-char allocations."
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum gy pan cols)
+           (type (unsigned-byte 32) fg bg))
+  (let ((col-pos 0))
+    (declare (type fixnum col-pos))
+    (dolist (run runs)
+      (let* ((txt (or (jget run "t") ""))
+             (tlen (length (the string txt)))
+             (dx (- col-pos pan)))
+        (declare (type fixnum tlen dx))
+        (when (and (> tlen 0) (< dx cols) (> (+ dx tlen) 0))
+          (let* ((rfg (parse-side2-color (jget run "fg") fg))
+                 (rbg (parse-side2-color (jget run "bg") bg))
+                 (ra (or (jget run "a") 0))
+                 (ru (or (jget run "u") 0))
+                 (attr (logior (logand (the fixnum ra) 31)
+                               (if (> (the fixnum ru) 0) +attr-underline+ 0))))
+            (grid-put g gy dx txt rfg rbg attr)))
+        (incf col-pos tlen)))))
+
 (defun render-terminal (app)
   (let* ((g (app-grid app))
          (cols (cell-grid-cols g))
@@ -1536,58 +1623,21 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                                   ((< virt sb-tot)
                                    (let ((idx (- virt sb-start)))
                                      (if (and sb-rows (>= idx 0) (< idx sb-len))
-                                         (let ((runs (aref sb-rows idx))
-                                               (col-pos 0))
-                                           (dolist (run runs)
-                                             (let* ((txt (or (jget run "t") ""))
-                                                    (rfg (parse-side2-color (jget run "fg") fg))
-                                                    (rbg (parse-side2-color (jget run "bg") bg))
-                                                    (ra (or (jget run "a") 0))
-                                                    (ru (or (jget run "u") 0))
-                                                    (attr (logior (logand ra 31) (if (> ru 0) +attr-underline+ 0))))
-                                               (loop for ch across txt do
-                                                 (let ((dx (- col-pos pan)))
-                                                   (when (and (>= dx 0) (< dx cols))
-                                                     (grid-put g gy dx (string ch) rfg rbg attr 1)))
-                                                 (incf col-pos)))))
+                                         (paint-terminal-runs g gy (aref sb-rows idx) pan cols fg bg)
                                          (when (= vy 0)
                                            (grid-put g gy 2 "… loading scrollback …" dim bg 0 (- cols 4))))))
                                   (t
                                    (let* ((sy (- virt sb-tot))
-                                          (runs (and (< sy live-len) (aref srows sy)))
-                                          (col-pos 0))
-                                     (dolist (run runs)
-                                       (let* ((txt (or (jget run "t") ""))
-                                              (rfg (parse-side2-color (jget run "fg") fg))
-                                              (rbg (parse-side2-color (jget run "bg") bg))
-                                              (ra (or (jget run "a") 0))
-                                              (ru (or (jget run "u") 0))
-                                              (attr (logior (logand ra 31) (if (> ru 0) +attr-underline+ 0))))
-                                         (loop for ch across txt do
-                                           (let ((dx (- col-pos pan)))
-                                             (when (and (>= dx 0) (< dx cols))
-                                               (grid-put g gy dx (string ch) rfg rbg attr 1)))
-                                           (incf col-pos)))))))))
+                                          (runs (and (< sy live-len) (aref srows sy))))
+                                     (when runs
+                                       (paint-terminal-runs g gy runs pan cols fg bg)))))))
                       ;; Standard live screen render
                       (let ((scroll-y (max 0 (- live-len view-rows py))))
                         (loop for vy below view-rows
                               for sy = (+ scroll-y vy)
                               for gy = (+ 2 vy)
                               when (< sy live-len) do
-                                (let ((runs (aref srows sy))
-                                      (col-pos 0))
-                                  (dolist (run runs)
-                                    (let* ((txt (or (jget run "t") ""))
-                                           (rfg (parse-side2-color (jget run "fg") fg))
-                                           (rbg (parse-side2-color (jget run "bg") bg))
-                                           (ra (or (jget run "a") 0))
-                                           (ru (or (jget run "u") 0))
-                                           (attr (logior (logand ra 31) (if (> ru 0) +attr-underline+ 0))))
-                                      (loop for ch across txt do
-                                        (let ((dx (- col-pos pan)))
-                                          (when (and (>= dx 0) (< dx cols))
-                                            (grid-put g gy dx (string ch) rfg rbg attr 1)))
-                                        (incf col-pos))))))))))
+                                (paint-terminal-runs g gy (aref srows sy) pan cols fg bg))))))
             ;; Position cursor when visible, at live tail, and not obscured by F12 overlay
             (when (and (not scrolling) (agent-cursor-vis a)
                        (not (app-f12-open app)) (not (app-interactor-open app)))
@@ -2301,7 +2351,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           "  (blocked-agents)             List agents currently needing attention"
           "  (format-table *agents*)      Pretty Unicode table of all agents"
           "  (answer 0)                   Answer option 0 of current/first prompt"
-          "  (set-theme :amber|:paper|:slate)  Switch color theme immediately"
+          "  (set-theme :amber|:matrix|:paper|:slate)  Switch color theme immediately"
           "  (brightness 60)              Set Eee PC backlight percentage"
           "  (attach) / (reconnect)       Attach current agent / reconnect WS"
           "  (rename-terminal \"name\")     Rename current terminal (\"\" or :clear resets)"
@@ -2487,6 +2537,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
          (cols (cell-grid-cols g))
          (rows (cell-grid-rows g))
          (th (app-theme app))
+         (bg (theme-color th :bg))
          (bg2 (theme-color th :bg2))
          (bar-bg (theme-color th :bar))
          (sel-bg (theme-color th :sel))
@@ -2500,23 +2551,23 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
          (matches (fuzzy-matches app))
          (n (length matches))
          (w (max 44 (min 84 (- cols 8))))
-         (h (max 10 (min 22 (- rows 6))))
+         (h (max 12 (min 24 (- rows 6))))
          (x0 (floor (- cols w) 2))
          (y0 (floor (- rows h) 2)))
     (setf (app-fuzzy-sel app) (if (> n 0) (max 0 (min (1- n) (app-fuzzy-sel app))) 0))
     (grid-fill-rect g y0 x0 h w bg2 fg)
-    (grid-fill g y0 x0 w bar-bg fg-s)
-    (grid-put g y0 (+ x0 2) "FUZZY PICKER" cyan bar-bg +attr-bold+)
-    (let ((cnt (format nil "~D / ~D" n (length (store-agents st)))))
-      (grid-put g y0 (- (+ x0 w) (length cnt) 2) cnt dim bar-bg))
+    (grid-draw-box g y0 x0 h w cyan bg2 :double t :shadow-bg bg)
+    (grid-put g y0 (+ x0 2) " FUZZY PICKER " cyan bg2 +attr-bold+)
+    (let ((cnt (format nil " ~D / ~D " n (length (store-agents st)))))
+      (grid-put g y0 (- (+ x0 w) (length cnt) 2) cnt dim bg2))
     (let ((qy (+ y0 1)))
-      (grid-fill g qy x0 w bg2 fg-s)
+      (grid-fill g qy (1+ x0) (- w 2) bg2 fg-s)
       (grid-put g qy (+ x0 2) "/" amber bg2 +attr-bold+)
       (grid-put g qy (+ x0 4) (app-fuzzy-query app) fg-s bg2 0 (- w 6))
-      (setf (cell-grid-cursor-x g) (min (+ x0 w -2) (+ x0 4 (length (app-fuzzy-query app))))
+      (setf (cell-grid-cursor-x g) (min (+ x0 w -3) (+ x0 4 (length (app-fuzzy-query app))))
             (cell-grid-cursor-y g) qy
             (cell-grid-cursor-visible g) t))
-    (grid-hline g (+ y0 2) x0 w rule bg2)
+    (grid-hline g (+ y0 2) (1+ x0) (- w 2) rule bg2)
     (let* ((list-y (+ y0 3))
            (list-h (max 1 (- h 5)))
            (start (max 0 (- (app-fuzzy-sel app) (max 0 (1- list-h))))))
@@ -2528,7 +2579,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                 for is-sel = (= abs-i (app-fuzzy-sel app))
                 for rbg = (if is-sel sel-bg bg2) do
                   (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
-                    (grid-fill g ry x0 w rbg fg)
+                    (grid-fill g ry (1+ x0) (- w 2) rbg fg)
                     (grid-put g ry (+ x0 2) glyph scol rbg +attr-bold+)
                     (grid-put g ry (+ x0 4) (agent-harness a) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) 8)
                     (let* ((sp (if (> (length (agent-space-name a)) 0) (agent-space-name a) "-"))
@@ -2541,8 +2592,8 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                                 (max 8 (- w 16 (length meta))))
                       (grid-put g ry (max (+ x0 14) (- (+ x0 w) (length meta) 2)) meta
                                 (if (string= badge "ASK") scol dim) rbg sattr))))))
-    (let ((fy (+ y0 h -1)))
-      (grid-fill g fy x0 w bar-bg dim)
+    (let ((fy (+ y0 h -2)))
+      (grid-fill g fy (1+ x0) (- w 2) bar-bg dim)
       (grid-put g fy (+ x0 2) "[Enter] attach F2   [Tab] select F1   [Ctrl+T] log F3   [Esc] close"
                 dim bar-bg 0 (- w 4)))))
 
@@ -2978,16 +3029,15 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
               (nf (length fields))
               (fidx (max 0 (min (1- nf) (app-dlg-field app))))
               (w (max 54 (min 74 (- cols 8))))
-              (h (+ 7 (* nf 2)))
+              (h (+ 8 (* nf 2)))
               (x0 (floor (- cols w) 2))
               (y0 (max 2 (floor (- rows h) 2)))
               (st (app-store app)))
          (setf (app-dlg-field app) fidx)
          (grid-fill-rect g y0 x0 h w bg2 fg)
-         (grid-fill g y0 x0 w bar-bg fg-s)
-         (grid-hline g y0 x0 w cyan bar-bg)
+         (grid-draw-box g y0 x0 h w cyan bg2 :double t :shadow-bg bg)
          (grid-put g (1+ y0) (+ x0 2) "ADD SPACE / TAB / SHELL  (side2.phone.v1)" cyan bg2 +attr-bold+ (- w 4))
-         (grid-hline g (+ y0 2) (+ x0 1) (- w 2) rule bg2)
+         (grid-hline g (+ y0 2) (1+ x0) (- w 2) rule bg2)
          (loop for fk in fields for i from 0
                for ry = (+ y0 4 (* i 2))
                for foc = (= i fidx)
@@ -3028,8 +3078,8 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                      (setf (cell-grid-cursor-x g) (min (+ x0 w -3) (+ x0 14 (length val)))
                            (cell-grid-cursor-y g) ry
                            (cell-grid-cursor-visible g) t))))
-         (let ((fy (+ y0 h -1)))
-           (grid-fill g fy x0 w bar-bg dim)
+         (let ((fy (+ y0 h -2)))
+           (grid-fill g fy (1+ x0) (- w 2) bar-bg dim)
            (grid-put g fy (+ x0 2) "[Tab/Up/Dn] field   [Left/Right] cycle   [Enter] create   [Esc] cancel"
                      dim bar-bg 0 (- w 4)))))
 
@@ -3041,6 +3091,8 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
               (kind (app-dlg-kind app))
               (cnt (app-dlg-target-count app))
               (severe (or (eq kind :space) (> cnt 1)))
+              (d-bg (if severe err-bg bg2))
+              (b-col (if severe red amber))
               (hdr (case kind
                      (:space "CONFIRM DELETE SPACE")
                      (:tab   "CONFIRM DELETE TAB")
@@ -3049,24 +3101,24 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                           (:space (format nil "Permanently deletes this space and ~D active terminal~:P!" cnt))
                           (:tab   (format nil "Closes this tab and ~D terminal session~:P inside it." cnt))
                           (t      "Closes this terminal session (SIGHUP to remote process)."))))
-         (grid-fill-rect g y0 x0 h w (if severe err-bg bg2) fg-s)
-         (grid-hline g y0 x0 w (if severe red amber) (if severe err-bg bg2))
-         (grid-put g (+ y0 1) (+ x0 2) (format nil "! ~A" hdr) (if severe red amber)
-                   (if severe err-bg bg2) +attr-bold+ (- w 4))
-         (grid-hline g (+ y0 2) (+ x0 1) (- w 2) rule (if severe err-bg bg2))
-         (grid-put g (+ y0 4) (+ x0 3) "TARGET:" dim (if severe err-bg bg2) +attr-bold+)
-         (grid-put g (+ y0 4) (+ x0 12) (app-dlg-target-label app) fg-s (if severe err-bg bg2) +attr-bold+ (- w 14))
-         (grid-put g (+ y0 6) (+ x0 3) warn-msg (if severe red amber) (if severe err-bg bg2) 0 (- w 6))
+         (grid-fill-rect g y0 x0 h w d-bg fg-s)
+         (grid-draw-box g y0 x0 h w b-col d-bg :double t :shadow-bg bg)
+         (grid-put g (+ y0 1) (+ x0 2) (format nil "! ~A" hdr) b-col
+                   d-bg +attr-bold+ (- w 4))
+         (grid-hline g (+ y0 2) (1+ x0) (- w 2) rule d-bg)
+         (grid-put g (+ y0 4) (+ x0 3) "TARGET:" dim d-bg +attr-bold+)
+         (grid-put g (+ y0 4) (+ x0 12) (app-dlg-target-label app) fg-s d-bg +attr-bold+ (- w 14))
+         (grid-put g (+ y0 6) (+ x0 3) warn-msg b-col d-bg 0 (- w 6))
          (grid-put g (+ y0 8) (+ x0 3) "Scope: [Left/Right] switch Shell / Tab / Space when available"
-                   dim (if severe err-bg bg2) 0 (- w 6))
+                   dim d-bg 0 (- w 6))
          (let ((fy (+ y0 h -2)))
-           (grid-fill g fy x0 w bar-bg fg-s)
-           (grid-put g fy (+ x0 3) "[y] CONFIRM DELETE" (if severe red amber) bar-bg +attr-bold+)
+           (grid-fill g fy (1+ x0) (- w 2) bar-bg fg-s)
+           (grid-put g fy (+ x0 3) "[y] CONFIRM DELETE" b-col bar-bg +attr-bold+)
            (grid-put g fy (+ x0 26) "[n / Esc] Cancel (safe default)" green bar-bg +attr-bold+ (- w 28)))))
 
       ((eq (app-dialog-mode app) :rename)
        (let* ((w (max 58 (min 76 (- cols 8))))
-              (h 11)
+              (h 12)
               (x0 (floor (- cols w) 2))
               (y0 (max 2 (floor (- rows h) 2)))
               (fidx (if (= (app-dlg-field app) 0) 0 1))
@@ -3077,10 +3129,9 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                           (t      "< Shell / Pane Name >")))
               (val (app-dlg-name app)))
          (grid-fill-rect g y0 x0 h w bg2 fg)
-         (grid-fill g y0 x0 w bar-bg fg-s)
-         (grid-hline g y0 x0 w cyan bar-bg)
+         (grid-draw-box g y0 x0 h w cyan bg2 :double t :shadow-bg bg)
          (grid-put g (1+ y0) (+ x0 2) "RENAME SHELL / TAB / SPACE  (side2.phone.v1)" cyan bg2 +attr-bold+ (- w 4))
-         (grid-hline g (+ y0 2) (+ x0 1) (- w 2) rule bg2)
+         (grid-hline g (+ y0 2) (1+ x0) (- w 2) rule bg2)
          (let ((vbg (if (= fidx 0) sel-bg bg)))
            (grid-put g (+ y0 4) (+ x0 2) "SCOPE" (if (= fidx 0) cyan dim) bg2 +attr-bold+ 9)
            (grid-fill g (+ y0 4) (+ x0 12) (- w 14) vbg fg-s)
@@ -3101,8 +3152,8 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                        "Tip: Ctrl+U clears input; empty resets custom shell name."
                        "Tip: Ctrl+U clears input; Tab/Up switches Scope (Shell/Tab/Space).")
                    dim bg2 0 (- w 6))
-         (let ((fy (+ y0 h -1)))
-           (grid-fill g fy x0 w bar-bg dim)
+         (let ((fy (+ y0 h -2)))
+           (grid-fill g fy (1+ x0) (- w 2) bar-bg dim)
            (grid-put g fy (+ x0 2) "[Enter] rename   [Ctrl+U] clear   [Tab/Up] scope   [Esc] cancel"
                      dim bar-bg 0 (- w 4))))))))
 
@@ -3125,18 +3176,22 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
            (setf (app-last-echo app) "; Space name is required" (app-dirty app) t)
            (progn
              (send-space-create st host name :cwd cwd :template tmpl)
+             (pulse-tx-led app)
              (setf (app-dialog-mode app) nil
                    (app-last-echo app) (format nil "(space.create ~S @~A ~A)" name host tmpl)
-                   (app-dirty app) t))))
+                   (app-dirty app) t)
+             (trigger-action-flash app))))
       (t
        (let ((spid (app-dlg-space-id app)))
          (if (null spid)
              (setf (app-last-echo app) "; No space on this host — pick KIND=Space first" (app-dirty app) t)
              (progn
                (send-tab-create st spid tmpl :host host :cwd cwd :title name)
+               (pulse-tx-led app)
                (setf (app-dialog-mode app) nil
                      (app-last-echo app) (format nil "(tab.create space#~D ~A @~A)" spid tmpl host)
-                     (app-dirty app) t))))))))
+                     (app-dirty app) t)
+               (trigger-action-flash app))))))))
 
 (defun submit-delete-dialog (app)
   (let ((st (app-store app))
@@ -3147,17 +3202,21 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
        (let ((a (app-dlg-target-agent app)))
          (when a
            (send-terminal-close st a)
+           (pulse-tx-led app)
            (setf (app-last-echo app) (format nil "(terminal.close #~D @~A)" (agent-session-id a) (agent-host a))))))
       (:tab
        (when (integerp (app-dlg-tab-id app))
          (send-tab-close st h (app-dlg-tab-id app))
+         (pulse-tx-led app)
          (setf (app-last-echo app) (format nil "(tab.close #~D @~A)" (app-dlg-tab-id app) h))))
       (:space
        (when (integerp (app-dlg-space-id app))
          (send-space-delete st h (app-dlg-space-id app))
+         (pulse-tx-led app)
          (setf (app-last-echo app) (format nil "(space.delete #~D @~A)" (app-dlg-space-id app) h)))))
     (setf (app-dialog-mode app) nil
-          (app-dirty app) t)))
+          (app-dirty app) t)
+    (trigger-action-flash app)))
 
 (defun submit-rename-dialog (app)
   (let* ((st (app-store app))
@@ -3169,11 +3228,13 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
        (let ((a (app-dlg-target-agent app)))
          (when a
            (side2-rename-terminal st a clean)
+           (pulse-tx-led app)
            (setf (app-dialog-mode app) nil
                  (app-last-echo app) (if (> (length clean) 0)
                                          (format nil "(rename-terminal #~D ~S)" (agent-session-id a) clean)
                                          (format nil "(rename-terminal #~D :clear)" (agent-session-id a)))
-                 (app-dirty app) t))))
+                 (app-dirty app) t)
+           (trigger-action-flash app))))
       (:tab
        (cond
          ((not (integerp (app-dlg-tab-id app)))
@@ -3182,9 +3243,11 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           (setf (app-last-echo app) "; Tab title is required" (app-dirty app) t))
          (t
           (side2-rename-tab st h (app-dlg-tab-id app) clean)
+          (pulse-tx-led app)
           (setf (app-dialog-mode app) nil
                 (app-last-echo app) (format nil "(rename-tab #~D ~S)" (app-dlg-tab-id app) clean)
-                (app-dirty app) t))))
+                (app-dirty app) t)
+          (trigger-action-flash app))))
       (:space
        (cond
          ((not (integerp (app-dlg-space-id app)))
@@ -3193,9 +3256,11 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           (setf (app-last-echo app) "; Space name is required" (app-dirty app) t))
          (t
           (side2-rename-space st h (app-dlg-space-id app) clean)
+          (pulse-tx-led app)
           (setf (app-dialog-mode app) nil
                 (app-last-echo app) (format nil "(rename-space #~D ~S)" (app-dlg-space-id app) clean)
-                (app-dirty app) t)))))))
+                (app-dirty app) t)
+          (trigger-action-flash app)))))))
 
 (defun handle-desk-dialog-key (app key)
   (cond
@@ -3328,7 +3393,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
 ;;; ============================================================================
 
 (defun cycle-theme (app)
-  (let* ((order '(:amber :paper :slate))
+  (let* ((order '(:amber :matrix :paper :slate))
          (from (app-theme app))
          (next (nth (mod (1+ (or (position from order) 0)) (length order)) order)))
     (when (and (app-tty-active app) (symbolp from))
@@ -3336,9 +3401,10 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
         (setf (app-theme app) (lerp-theme-alist from next alpha)
               (cell-grid-force-full (app-grid app)) t)
         (render-app app)
-        (poll-fds '() 28)))
+        (poll-fds '() 24)))
     (set-theme next)
-    (setf (app-last-echo app) (format nil "(set-theme ~S)" next))))
+    (setf (app-last-echo app) (format nil "(set-theme ~S)" next))
+    (trigger-action-flash app)))
 
 (defun run-interactor-command (app cmd)
   (let* ((s (string-trim '(#\Space #\Tab) cmd))
@@ -3348,9 +3414,10 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
       ((char= (char s 0) #\() (eval-lisp-string app s))
       ((member lc '("q" "quit" "exit") :test #'string=) (setf (app-running app) nil))
       ((member lc '("saver" "screensaver") :test #'string=) (screensaver t))
-      ((string= lc "theme amber") (set-theme :amber) (setf (app-last-echo app) "(set-theme :amber)"))
-      ((string= lc "theme paper") (set-theme :paper) (setf (app-last-echo app) "(set-theme :paper)"))
-      ((string= lc "theme slate") (set-theme :slate) (setf (app-last-echo app) "(set-theme :slate)"))
+      ((string= lc "theme amber") (set-theme :amber) (setf (app-last-echo app) "(set-theme :amber)") (trigger-action-flash app))
+      ((string= lc "theme matrix") (set-theme :matrix) (setf (app-last-echo app) "(set-theme :matrix)") (trigger-action-flash app))
+      ((string= lc "theme paper") (set-theme :paper) (setf (app-last-echo app) "(set-theme :paper)") (trigger-action-flash app))
+      ((string= lc "theme slate") (set-theme :slate) (setf (app-last-echo app) "(set-theme :slate)") (trigger-action-flash app))
       ((string= lc "reconnect") (attempt-connect app))
       ((string= lc "attach") (attach))
       ((string= lc "sizing") (toggle-sizing app))
@@ -3399,7 +3466,8 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
       (let* ((cx (max 1 (floor (max 2 (agent-cols a)) 2)))
              (cy (max 1 (floor (max 2 (agent-rows a)) 2)))
              (seq (build-sgr-wheel-sequence direction cx cy ticks)))
-        (send-terminal-input st a seq)))))
+        (send-terminal-input st a seq)
+        (pulse-tx-led app)))))
 
 (defun ensure-terminal-scrollback (app a)
   "Fetch a chunk of side2d scrollback for A if the visible scrollback window is not cached."
@@ -3464,6 +3532,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
   (let ((st (app-store app))
         (a (current-agent app)))
     (when a
+      (pulse-tx-led app)
       (cond
         ((characterp key) (send-terminal-input st a (string key)))
         ((eq key :enter)     (send-terminal-key st a "Enter"))
@@ -3491,16 +3560,24 @@ on primary-screen sessions (agy, claude, codex, bash)."
   (when (app-tty-active app)
     (setf (app-last-input-ms app) (monotonic-ms)))
 
-  ;; 0. Wake from ambient screensaver on any keystroke (Alt+A / F9 still act immediately!)
+  ;; 0. Ambient screensaver: [m] toggles Matrix rain / starfield & [F9] cycles theme in-place; any other key wakes!
   (when (app-screensaver-on app)
-    (setf (app-screensaver-on app) nil
-          (cell-grid-force-full (app-grid app)) t
-          (app-dirty app) t)
     (cond
-      ((eq key :f9) (cycle-theme app))
-      ((and (consp key) (eq (first key) :alt) (member (second key) '(#\a #\A)))
-       (jump-next-blocked app)))
-    (return-from handle-key))
+      ((member key '(#\m #\M))
+       (setf (app-saver-mode app)
+             (if (eq (app-saver-mode app) :constellation) :matrix :constellation)
+             (app-dirty app) t)
+       (return-from handle-key))
+      ((eq key :f9)
+       (cycle-theme app)
+       (return-from handle-key))
+      (t
+       (setf (app-screensaver-on app) nil
+             (cell-grid-force-full (app-grid app)) t
+             (app-dirty app) t)
+       (when (and (consp key) (eq (first key) :alt) (member (second key) '(#\a #\A)))
+         (jump-next-blocked app))
+       (return-from handle-key))))
 
   ;; 1. Global hardware function keys, Alt+1..7/Alt+0 aliases & Interrupt-and-Return (work everywhere!)
   (cond
@@ -4216,7 +4293,8 @@ on primary-screen sessions (agy, claude, codex, bash)."
              (let* ((ws (store-ws (app-store app)))
                     (ws-fd (if (and ws (ws-client-connected ws)) (ws-client-fd ws) -1))
                     (ser-fd (app-serial-fd app))
-                    (revs (poll-fds (list 0 sig-fd ws-fd ser-fd) 220)))
+                    (timeout-ms (compute-poll-timeout-ms app))
+                    (revs (poll-fds (list 0 sig-fd ws-fd ser-fd) timeout-ms)))
                ;; 0: stdin
                (when (logtest (aref revs 0) +poll-in+)
                  (multiple-value-bind (bytes st) (fd-read-octets 0 256)
@@ -4255,6 +4333,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                            (when (and (string= (jget msg "type" "") "response")
                                       (not (truthy-json (jget msg "ok"))))
                              (setf (app-last-echo app) (format nil "; ~A" (store-last-note (app-store app)))))
+                           (pulse-rx-led app)
                            (setf (app-dirty app) t))))
                    (side2-error (c)
                      (setf (app-restart-cond app) c
@@ -4288,11 +4367,19 @@ on primary-screen sessions (agy, claude, codex, bash)."
                              (app-last-echo app) "; reconnected to side2-ws"
                              (app-dirty app) t)
                        (setf (app-next-reconnect-ms app) (+ now 2500))))
-                 ;; Optional alert bell when blocked count increases
-                 (let ((bl-n (length (blocked-agents))))
+                 ;; Optional alert bell when blocked count increases (zero-alloc)
+                 (let ((bl-n (count-blocked-agents (app-store app))))
                    (when (and (app-bell-enabled app) (> bl-n (app-prev-blocked app)))
                      (fd-write-string 1 (string #\Bel)))
                    (setf (app-prev-blocked app) bl-n))
+                 ;; Expire TX/RX bus LED and action flash cleanly so poll drops back to 2000ms deep sleep
+                 (let ((now-s (safe-now-ms)))
+                   (when (and (> (app-rx-flash-ms app) 0) (>= now-s (app-rx-flash-ms app)))
+                     (setf (app-rx-flash-ms app) 0 (app-dirty app) t))
+                   (when (and (> (app-tx-flash-ms app) 0) (>= now-s (app-tx-flash-ms app)))
+                     (setf (app-tx-flash-ms app) 0 (app-dirty app) t))
+                   (when (and (> (app-action-flash-ms app) 0) (>= now-s (app-action-flash-ms app)))
+                     (setf (app-action-flash-ms app) 0 (app-dirty app) t)))
                  ;; Living telemetry spinner / pulse / screensaver clock tick
                  (when (> (- now (app-last-anim-ms app)) 220)
                    (incf (app-anim-tick app))
@@ -4300,8 +4387,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                    (when (or (app-screensaver-on app)
                              (> (app-prev-blocked app) 0)
                              (and (eq (app-room app) :desk)
-                                  (some (lambda (a) (string= (agent-state a) "working"))
-                                        (store-agents (app-store app)))))
+                                  (any-working-agent-p (app-store app))))
                      (setf (app-dirty app) t)))
                  ;; Auto idle screensaver
                  (when (and (not (app-screensaver-on app))

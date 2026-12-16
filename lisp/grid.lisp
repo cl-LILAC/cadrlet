@@ -1,7 +1,7 @@
 (in-package #:cadrlet)
 
 ;;; ============================================================================
-;;; Themes (Amber Phosphor, Warm Paper, Muted Slate)
+;;; Themes (Amber Phosphor, Phosphor Matrix, Warm Paper, Muted Slate)
 ;;; ============================================================================
 
 (defparameter *themes*
@@ -20,6 +20,21 @@
                (:tag-bg    . #xffb84d)
                (:tag-fg    . #x12100d)
                (:err-bg    . #x3b1d18)))
+    (:matrix . ((:bg        . #x050a06)
+                (:bg2       . #x0a140d)
+                (:bar       . #x0d1c12)
+                (:sel       . #x142e1d)
+                (:fg        . #x76e888)
+                (:fg-strong . #xd4ffdc)
+                (:dim       . #x3d7a4a)
+                (:rule      . #x1a3d24)
+                (:amber     . #xffc44d)
+                (:green     . #x34f57b)
+                (:red       . #xff5c6c)
+                (:cyan      . #x4ce8c2)
+                (:tag-bg    . #x34f57b)
+                (:tag-fg    . #x050a06)
+                (:err-bg    . #x2b1016)))
     (:paper . ((:bg        . #xf3efe6)
                (:bg2       . #xe9e3d6)
                (:bar       . #xe0d9cb)
@@ -84,6 +99,9 @@
   (cursor-x 0 :type fixnum)
   (cursor-y 0 :type fixnum)
   (cursor-visible nil)
+  (prev-cursor-x -1 :type fixnum)
+  (prev-cursor-y -1 :type fixnum)
+  (prev-cursor-visible :init)
   (force-full t))
 
 (defun make-grid (cols rows)
@@ -104,11 +122,14 @@
      :force-full t)))
 
 (defun grid-clear (g fg bg)
-  (let ((n (* (cell-grid-cols g) (cell-grid-rows g)))
-        (chars (cell-grid-chars g))
-        (fgs   (cell-grid-fgs g))
-        (bgs   (cell-grid-bgs g))
-        (attrs (cell-grid-attrs g)))
+  (declare (optimize (speed 3) (safety 1))
+           (type (unsigned-byte 32) fg bg))
+  (let ((n (the fixnum (* (cell-grid-cols g) (cell-grid-rows g))))
+        (chars (the (simple-array character (*)) (cell-grid-chars g)))
+        (fgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-fgs g)))
+        (bgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-bgs g)))
+        (attrs (the (simple-array (unsigned-byte 8) (*)) (cell-grid-attrs g))))
+    (declare (type fixnum n))
     (dotimes (i n)
       (setf (aref chars i) #\Space
             (aref fgs i)   fg
@@ -117,99 +138,253 @@
   (setf (cell-grid-cursor-visible g) nil))
 
 (defun grid-fill (g y x w bg &optional (fg nil))
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum y x w)
+           (type (unsigned-byte 32) bg))
   (let ((cols (cell-grid-cols g))
         (rows (cell-grid-rows g)))
+    (declare (type fixnum cols rows))
     (when (and (>= y 0) (< y rows) (> w 0))
       (let* ((x0 (max 0 x))
              (x1 (min cols (+ x w)))
-             (base (* y cols))
-             (chars (cell-grid-chars g))
-             (fgs   (cell-grid-fgs g))
-             (bgs   (cell-grid-bgs g))
-             (attrs (cell-grid-attrs g)))
-        (loop for cx from x0 below x1
-              for idx = (+ base cx)
-              do (setf (aref chars idx) #\Space
-                       (aref bgs idx) bg
-                       (aref attrs idx) 0)
-                 (when fg (setf (aref fgs idx) fg)))))))
+             (base (the fixnum (* y cols)))
+             (chars (the (simple-array character (*)) (cell-grid-chars g)))
+             (fgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-fgs g)))
+             (bgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-bgs g)))
+             (attrs (the (simple-array (unsigned-byte 8) (*)) (cell-grid-attrs g))))
+        (declare (type fixnum x0 x1 base))
+        (if fg
+            (let ((fg32 (the (unsigned-byte 32) fg)))
+              (loop for cx fixnum from x0 below x1
+                    for idx fixnum = (+ base cx)
+                    do (setf (aref chars idx) #\Space
+                             (aref fgs idx) fg32
+                             (aref bgs idx) bg
+                             (aref attrs idx) 0)))
+            (loop for cx fixnum from x0 below x1
+                  for idx fixnum = (+ base cx)
+                  do (setf (aref chars idx) #\Space
+                           (aref bgs idx) bg
+                           (aref attrs idx) 0)))))))
 
 (defun grid-fill-rect (g y0 x0 h w bg &optional fg)
-  (loop for dy below h do (grid-fill g (+ y0 dy) x0 w bg fg)))
+  (loop for dy fixnum below h do (grid-fill g (+ y0 dy) x0 w bg fg)))
 
+(declaim (inline sanitize-cell-char))
 (defun sanitize-cell-char (ch)
+  (declare (optimize (speed 3) (safety 1))
+           (type character ch))
   (let ((code (char-code ch)))
     (if (or (< code 32) (= code 127)) #\Space ch)))
 
 (defun grid-put (g y x text fg &optional bg (attr 0) max-cols)
-  "Write TEXT onto grid G at (Y, X). Clips cleanly at grid width or MAX-COLS."
+  "Write TEXT onto grid G at (Y, X). Clips cleanly at grid width or MAX-COLS (0-alloc hot path)."
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum y x)
+           (type (unsigned-byte 32) fg)
+           (type (unsigned-byte 8) attr))
   (let ((cols (cell-grid-cols g))
         (rows (cell-grid-rows g)))
+    (declare (type fixnum cols rows))
     (when (and (stringp text) (>= y 0) (< y rows))
-      (let* ((limit (if max-cols (min cols (+ x max-cols)) cols))
-             (base (* y cols))
-             (chars (cell-grid-chars g))
-             (fgs   (cell-grid-fgs g))
-             (bgs   (cell-grid-bgs g))
-             (attrs (cell-grid-attrs g))
-             (cx x))
-        (loop for i below (length text)
-              while (< cx limit)
-              do (when (>= cx 0)
-                   (let ((idx (+ base cx)))
-                     (setf (aref chars idx) (sanitize-cell-char (char text i))
-                           (aref fgs idx) fg
-                           (aref attrs idx) attr)
-                     (when bg (setf (aref bgs idx) bg))))
-                 (incf cx))
+      (let* ((limit (the fixnum (if max-cols (min cols (+ x (the fixnum max-cols))) cols)))
+             (tlen (length text))
+             (start-i (if (< x 0) (- x) 0))
+             (cx (if (< x 0) 0 x))
+             (base (the fixnum (* y cols)))
+             (chars (the (simple-array character (*)) (cell-grid-chars g)))
+             (fgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-fgs g)))
+             (bgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-bgs g)))
+             (attrs (the (simple-array (unsigned-byte 8) (*)) (cell-grid-attrs g))))
+        (declare (type fixnum limit tlen start-i cx base))
+        (if bg
+            (let ((bg32 (the (unsigned-byte 32) bg)))
+              (loop for i fixnum from start-i below tlen
+                    while (< cx limit)
+                    do (let ((idx (the fixnum (+ base cx))))
+                         (setf (aref chars idx) (sanitize-cell-char (char text i))
+                               (aref fgs idx) fg
+                               (aref bgs idx) bg32
+                               (aref attrs idx) attr))
+                       (incf cx)))
+            (loop for i fixnum from start-i below tlen
+                  while (< cx limit)
+                  do (let ((idx (the fixnum (+ base cx))))
+                       (setf (aref chars idx) (sanitize-cell-char (char text i))
+                             (aref fgs idx) fg
+                             (aref attrs idx) attr))
+                     (incf cx)))
         cx))))
 
-(defun grid-hline (g y x w color &optional bg)
-  (when (> w 0)
-    (grid-put g y x (make-string w :initial-element #\─) color bg 0 w)))
+(defun grid-hline (g y x w color &optional bg (ch #\─))
+  "Zero-alloc horizontal rule writer."
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum y x w)
+           (type (unsigned-byte 32) color)
+           (type character ch))
+  (let ((cols (cell-grid-cols g))
+        (rows (cell-grid-rows g)))
+    (declare (type fixnum cols rows))
+    (when (and (>= y 0) (< y rows) (> w 0))
+      (let* ((x0 (max 0 x))
+             (x1 (min cols (+ x w)))
+             (base (the fixnum (* y cols)))
+             (chars (the (simple-array character (*)) (cell-grid-chars g)))
+             (fgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-fgs g)))
+             (bgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-bgs g)))
+             (attrs (the (simple-array (unsigned-byte 8) (*)) (cell-grid-attrs g))))
+        (declare (type fixnum x0 x1 base))
+        (loop for cx fixnum from x0 below x1
+              for idx fixnum = (+ base cx)
+              do (setf (aref chars idx) ch
+                       (aref fgs idx) color
+                       (aref attrs idx) 0)
+                 (when bg (setf (aref bgs idx) (the (unsigned-byte 32) bg))))))))
 
-(defun grid-vline (g x y0 y1 color &optional bg)
-  (loop for y from y0 below y1
-        do (grid-put g y x "│" color bg 0 1)))
+(defun grid-vline (g x y0 y1 color &optional bg (ch #\│))
+  "Zero-alloc vertical rule writer."
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum x y0 y1)
+           (type (unsigned-byte 32) color)
+           (type character ch))
+  (let ((cols (cell-grid-cols g))
+        (rows (cell-grid-rows g)))
+    (declare (type fixnum cols rows))
+    (when (and (>= x 0) (< x cols))
+      (let ((start (max 0 y0))
+            (end (min rows y1))
+            (chars (the (simple-array character (*)) (cell-grid-chars g)))
+            (fgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-fgs g)))
+            (bgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-bgs g)))
+            (attrs (the (simple-array (unsigned-byte 8) (*)) (cell-grid-attrs g))))
+        (declare (type fixnum start end))
+        (loop for y fixnum from start below end
+              for idx fixnum = (+ (the fixnum (* y cols)) x)
+              do (setf (aref chars idx) ch
+                       (aref fgs idx) color
+                       (aref attrs idx) 0)
+                 (when bg (setf (aref bgs idx) (the (unsigned-byte 32) bg))))))))
+
+(defun grid-draw-box (g y0 x0 h w border-fg bg &key (double t) shadow-bg)
+  "Draw a crisp double-line (╔═══╗) or single-line cyberdeck frame with optional drop shadow."
+  (when (and (>= h 2) (>= w 2))
+    (let ((tl (if double "╔" "┌"))
+          (tr (if double "╗" "┐"))
+          (bl (if double "╚" "└"))
+          (br (if double "╝" "┘"))
+          (hc (if double #\═ #\─))
+          (vc (if double #\║ #\│))
+          (y1 (+ y0 h -1))
+          (x1 (+ x0 w -1)))
+      (when shadow-bg
+        (grid-fill g (1+ y1) (1+ x0) w shadow-bg)
+        (loop for sy from (1+ y0) to (1+ y1) do
+          (grid-fill g sy (1+ x1) 1 shadow-bg)))
+      (grid-hline g y0 (1+ x0) (- w 2) border-fg bg hc)
+      (grid-hline g y1 (1+ x0) (- w 2) border-fg bg hc)
+      (grid-vline g x0 (1+ y0) y1 border-fg bg vc)
+      (grid-vline g x1 (1+ y0) y1 border-fg bg vc)
+      (grid-put g y0 x0 tl border-fg bg +attr-bold+ 1)
+      (grid-put g y0 x1 tr border-fg bg +attr-bold+ 1)
+      (grid-put g y1 x0 bl border-fg bg +attr-bold+ 1)
+      (grid-put g y1 x1 br border-fg bg +attr-bold+ 1))))
+
+(declaim (inline write-uint-fast))
+(defun write-uint-fast (n stream)
+  "Fast zero-alloc non-negative integer decimal writer for ANSI escape generation."
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum n))
+  (cond
+    ((< n 10)
+     (write-char (code-char (+ 48 n)) stream))
+    ((< n 100)
+     (multiple-value-bind (q r) (truncate n 10)
+       (write-char (code-char (+ 48 q)) stream)
+       (write-char (code-char (+ 48 r)) stream)))
+    ((< n 1000)
+     (multiple-value-bind (q1 r1) (truncate n 100)
+       (multiple-value-bind (q2 r2) (truncate r1 10)
+         (write-char (code-char (+ 48 q1)) stream)
+         (write-char (code-char (+ 48 q2)) stream)
+         (write-char (code-char (+ 48 r2)) stream))))
+    (t (princ n stream))))
 
 (defun emit-sgr (stream fg bg attr)
-  (write-string (format nil "~C[0" #\Escape) stream)
+  (declare (optimize (speed 3) (safety 1))
+           (type (unsigned-byte 32) fg bg)
+           (type (unsigned-byte 8) attr))
+  (write-char #\Escape stream)
+  (write-string "[0" stream)
   (when (logtest attr +attr-bold+)      (write-string ";1" stream))
   (when (logtest attr +attr-faint+)     (write-string ";2" stream))
   (when (logtest attr +attr-italic+)    (write-string ";3" stream))
   (when (logtest attr +attr-underline+) (write-string ";4" stream))
   (when (logtest attr +attr-inverse+)   (write-string ";7" stream))
   (when (logtest attr +attr-strike+)    (write-string ";9" stream))
-  (format stream ";38;2;~D;~D;~D;48;2;~D;~D;~Dm"
-          (ldb (byte 8 16) fg) (ldb (byte 8 8) fg) (ldb (byte 8 0) fg)
-          (ldb (byte 8 16) bg) (ldb (byte 8 8) bg) (ldb (byte 8 0) bg)))
+  (write-string ";38;2;" stream)
+  (write-uint-fast (ldb (byte 8 16) fg) stream) (write-char #\; stream)
+  (write-uint-fast (ldb (byte 8 8) fg) stream)  (write-char #\; stream)
+  (write-uint-fast (ldb (byte 8 0) fg) stream)
+  (write-string ";48;2;" stream)
+  (write-uint-fast (ldb (byte 8 16) bg) stream) (write-char #\; stream)
+  (write-uint-fast (ldb (byte 8 8) bg) stream)  (write-char #\; stream)
+  (write-uint-fast (ldb (byte 8 0) bg) stream)
+  (write-char #\m stream))
 
 (defun grid-diff-ansi (g)
-  "Compute minimal ANSI escape delta between front and back buffers, and swap."
+  "Compute minimal ANSI escape delta between front and back buffers, and swap.
+Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage wakeups!)."
+  (declare (optimize (speed 3) (safety 1)))
   (let* ((cols (cell-grid-cols g))
          (rows (cell-grid-rows g))
-         (chars (cell-grid-chars g))
-         (fgs   (cell-grid-fgs g))
-         (bgs   (cell-grid-bgs g))
-         (attrs (cell-grid-attrs g))
-         (pchars (cell-grid-prev-chars g))
-         (pfgs   (cell-grid-prev-fgs g))
-         (pbgs   (cell-grid-prev-bgs g))
-         (pattrs (cell-grid-prev-attrs g))
+         (chars  (the (simple-array character (*)) (cell-grid-chars g)))
+         (fgs    (the (simple-array (unsigned-byte 32) (*)) (cell-grid-fgs g)))
+         (bgs    (the (simple-array (unsigned-byte 32) (*)) (cell-grid-bgs g)))
+         (attrs  (the (simple-array (unsigned-byte 8) (*)) (cell-grid-attrs g)))
+         (pchars (the (simple-array character (*)) (cell-grid-prev-chars g)))
+         (pfgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-prev-fgs g)))
+         (pbgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-prev-bgs g)))
+         (pattrs (the (simple-array (unsigned-byte 8) (*)) (cell-grid-prev-attrs g)))
          (full (cell-grid-force-full g))
+         (cur-vis (not (null (cell-grid-cursor-visible g))))
+         (cur-x (max 0 (min (1- cols) (cell-grid-cursor-x g))))
+         (cur-y (max 0 (min (1- rows) (cell-grid-cursor-y g))))
+         (cur-changed (or full
+                          (not (eq cur-vis (cell-grid-prev-cursor-visible g)))
+                          (and cur-vis
+                               (or (/= cur-x (cell-grid-prev-cursor-x g))
+                                   (/= cur-y (cell-grid-prev-cursor-y g))))))
+         (any-dirty nil)
          (last-fg -1)
          (last-bg -1)
          (last-attr -1)
          (last-y -1)
          (last-x -1))
+    (declare (type fixnum cols rows cur-x cur-y last-y last-x)
+             (type (signed-byte 36) last-fg last-bg last-attr))
+    ;; Fast pre-scan when not full-redraw: skip emitting ANSI altogether if frame is identical!
+    (unless (or full cur-changed)
+      (let ((n (the fixnum (* cols rows))))
+        (declare (type fixnum n))
+        (dotimes (i n)
+          (when (or (not (char= (aref chars i) (aref pchars i)))
+                    (/= (aref fgs i) (aref pfgs i))
+                    (/= (aref bgs i) (aref pbgs i))
+                    (/= (aref attrs i) (aref pattrs i)))
+            (setf any-dirty t)
+            (return))))
+      (unless any-dirty
+        (return-from grid-diff-ansi "")))
     (prog1
         (with-output-to-string (out)
           ;; Begin synchronized update (foot / modern terminals) + hide cursor
-          (format out "~C[?2026h~C[?25l" #\Escape #\Escape)
+          (write-char #\Escape out) (write-string "[?2026h" out)
+          (write-char #\Escape out) (write-string "[?25l" out)
           (dotimes (y rows)
-            (let ((row-base (* y cols)))
+            (let ((row-base (the fixnum (* y cols))))
+              (declare (type fixnum row-base))
               (dotimes (x cols)
-                (let* ((idx (+ row-base x))
+                (let* ((idx (the fixnum (+ row-base x)))
                        (ch (aref chars idx))
                        (fg (aref fgs idx))
                        (bg (aref bgs idx))
@@ -220,7 +395,9 @@
                             (/= bg (aref pbgs idx))
                             (/= at (aref pattrs idx)))
                     (unless (and (= y last-y) (= x last-x))
-                      (format out "~C[~D;~DH" #\Escape (1+ y) (1+ x)))
+                      (write-char #\Escape out) (write-char #\[ out)
+                      (write-uint-fast (1+ y) out) (write-char #\; out)
+                      (write-uint-fast (1+ x) out) (write-char #\H out))
                     (when (or (/= fg last-fg) (/= bg last-bg) (/= at last-attr))
                       (emit-sgr out fg bg at)
                       (setf last-fg fg last-bg bg last-attr at))
@@ -230,15 +407,17 @@
                           (aref pfgs idx)   fg
                           (aref pbgs idx)   bg
                           (aref pattrs idx) at))))))
-          (format out "~C[0m" #\Escape)
-          (when (cell-grid-cursor-visible g)
-            (format out "~C[~D;~DH~C[?25h"
-                    #\Escape
-                    (1+ (max 0 (min (1- rows) (cell-grid-cursor-y g))))
-                    (1+ (max 0 (min (1- cols) (cell-grid-cursor-x g))))
-                    #\Escape))
-          (format out "~C[?2026l" #\Escape))
-      (setf (cell-grid-force-full g) nil))))
+          (write-char #\Escape out) (write-string "[0m" out)
+          (when cur-vis
+            (write-char #\Escape out) (write-char #\[ out)
+            (write-uint-fast (1+ cur-y) out) (write-char #\; out)
+            (write-uint-fast (1+ cur-x) out) (write-char #\H out)
+            (write-char #\Escape out) (write-string "[?25h" out))
+          (write-char #\Escape out) (write-string "[?2026l" out))
+      (setf (cell-grid-force-full g) nil
+            (cell-grid-prev-cursor-x g) cur-x
+            (cell-grid-prev-cursor-y g) cur-y
+            (cell-grid-prev-cursor-visible g) cur-vis))))
 
 ;;; ============================================================================
 ;;; 256-Color Palette & #rrggbb Color Helpers (for side2 terminal runs)
