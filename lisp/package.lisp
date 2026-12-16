@@ -19,6 +19,7 @@
    #:answer
    #:set-theme
    #:brightness
+   #:power-profile
    #:goto-room
    #:attach
    #:format-table

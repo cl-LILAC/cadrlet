@@ -21,6 +21,7 @@
   (cpu-temp-c nil)
   (cpu-mhz nil)
   (she-mode nil)
+  (power-profile nil)
   (load-1m "0.00" :type string)
   (wifi-iface "wlan0" :type string)
   (wifi-up nil)
@@ -117,6 +118,21 @@
                   (#\1 "NORM")
                   (#\0 "PERF")
                   (t fv))))))
+    ;; Active power profile (saved state or derived from SHE / scaling_max_freq)
+    (let* ((saved (read-file-line "/var/lib/cadrlet/power-profile"))
+           (maxf (read-file-int "/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq")))
+      (setf (hw-snapshot-power-profile hw)
+            (cond
+              ((and saved (string-equal saved "cool")) :cool)
+              ((and saved (string-equal saved "balanced")) :balanced)
+              ((and saved (string-equal saved "turbo")) :turbo)
+              ((equal (hw-snapshot-she-mode hw) "COOL") :cool)
+              ((equal (hw-snapshot-she-mode hw) "NORM") :balanced)
+              ((equal (hw-snapshot-she-mode hw) "PERF") :turbo)
+              ((and maxf (<= maxf 900000)) :cool)
+              ((and maxf (<= maxf 1200000)) :balanced)
+              (maxf :turbo)
+              (t nil))))
     ;; Wi-Fi RSSI (/proc/net/wireless)
     (ignore-errors
       (with-open-file (in "/proc/net/wireless" :direction :input :if-does-not-exist nil)
@@ -163,6 +179,27 @@
                 clamped)
             (error () nil)))
         nil)))
+
+(defun set-hardware-power-profile (mode)
+  "Apply Eee PC power profile (:COOL, :BALANCED, or :TURBO) via /usr/local/sbin/cadrlet-power-tune."
+  (let* ((key (cond ((keywordp mode) mode)
+                    ((stringp mode)
+                     (cond ((string-equal mode "cool") :cool)
+                           ((string-equal mode "balanced") :balanced)
+                           ((string-equal mode "turbo") :turbo)))
+                    (t nil)))
+         (arg (case key
+                (:cool "cool")
+                (:balanced "balanced")
+                (:turbo "turbo"))))
+    (when (and arg (probe-file "/usr/local/sbin/cadrlet-power-tune"))
+      (handler-case
+          (let ((proc (sb-ext:run-program "doas"
+                                          (list "/usr/local/sbin/cadrlet-power-tune" arg)
+                                          :search t :output nil :error nil :wait t)))
+            (when (zerop (sb-ext:process-exit-code proc))
+              key))
+        (error () nil)))))
 
 (defun find-serial-device ()
   (dolist (p '("/dev/ttyUSB0" "/dev/ttyUSB1" "/dev/ttyACM0"))

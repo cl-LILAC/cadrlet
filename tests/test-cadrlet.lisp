@@ -753,7 +753,15 @@
     (touch-agent-activity! a-old (safe-now-ms))
     (check "desk-recent-dynamic-entry" (member a-old (visible-desk-agents app)))
     (handle-key app #\f)
-    (check "desk-recent-toggle-off" (not (app-desk-recent-only app)))))
+    (check "desk-recent-toggle-off" (not (app-desk-recent-only app))))
+  ;; F6 HW Power Profile cycle & render
+  (check "power-profile-cycle"
+         (and (eq (next-power-profile :cool) :balanced)
+              (eq (next-power-profile :balanced) :turbo)
+              (eq (next-power-profile :turbo) :cool)))
+  (setf (hw-snapshot-power-profile (app-hw app)) :cool
+        (app-room app) :field)
+  (check "power-profile-renders-in-f6" (progn (render-field app) t)))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

@@ -371,6 +371,26 @@
             (app-dirty *app*) t))
     (or res :not-writable)))
 
+(defun next-power-profile (cur)
+  (case cur
+    (:cool :balanced)
+    (:balanced :turbo)
+    (t :cool)))
+
+(defun power-profile (&optional mode)
+  "Query or set Eee PC power profile (:COOL, :BALANCED, or :TURBO)."
+  (if (null mode)
+      (when *app* (hw-snapshot-power-profile (app-hw *app*)))
+      (let ((res (set-hardware-power-profile mode)))
+        (when *app*
+          (setf (app-hw *app*) (read-hw-snapshot)
+                (app-last-echo *app*)
+                (if res
+                    (format nil "(power-profile ~S)" res)
+                    "; power-tune unavailable on this host")
+                (app-dirty *app*) t))
+        res)))
+
 (defun answer (option-index &optional question)
   (when *app*
     (let* ((st (app-store *app*))
@@ -1938,6 +1958,24 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
       (incf y)
       (when (app-hw-load-hist app)
         (grid-put g y 13 (sparkline-string (app-hw-load-hist app) 24) cyan bg 0 (- split 14)))
+      (incf y)
+      ;; Power profile selector ([p] cycle, [1/2/3] direct)
+      (let* ((pp (hw-snapshot-power-profile hw))
+             (sel-bg (theme-color th :sel)))
+        (grid-put g y 2 "Profile:   " dim bg)
+        (let ((px 13))
+          (dolist (spec (list (list :cool     "1:COOL"  green)
+                              (list :balanced "2:BAL"   cyan)
+                              (list :turbo    "3:TURBO" amber)))
+            (destructuring-bind (k lbl col) spec
+              (let ((act (eq pp k)))
+                (when (< (+ px (length lbl) 2) split)
+                  (if act
+                      (grid-put g y px (format nil "[~A]" lbl) col sel-bg +attr-bold+)
+                      (grid-put g y px (format nil " ~A " lbl) dim bg))
+                  (incf px (+ (length lbl) 3))))))
+          (when (< (+ px 4) split)
+            (grid-put g y px "[p]" dim bg))))
       (incf y 2)
       (let ((bp (hw-snapshot-bat-pct hw)))
         (grid-put g y 2 (format nil "Battery:   ~A (~A~A)"
@@ -3993,6 +4031,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
                           (format nil "(sy-quota) => ~D providers" (length qs)))))
               (setf (app-last-echo app) "(hw-refresh)"))
           (setf (app-dirty app) t))
+         ((eql key #\p)
+          (power-profile (next-power-profile (hw-snapshot-power-profile (app-hw app)))))
+         ((eql key #\1) (power-profile :cool))
+         ((eql key #\2) (power-profile :balanced))
+         ((eql key #\3) (power-profile :turbo))
          ((eql key #\b)
           (setf (app-bell-enabled app) (not (app-bell-enabled app))
                 (app-last-echo app) (format nil "(bell ~A)" (if (app-bell-enabled app) "on" "off"))
