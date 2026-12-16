@@ -1305,11 +1305,14 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (grid-put g 6 rx "  cadrlet --url ws://HOST:8782/v1 --token-file ~/.config/side2/phone_token" fg-s bg 0 rw))
         (t
          (let* ((q (agent-question st sel))
+                (tui-blocked (and (null q) (string= (agent-state sel) "blocked")))
                 (hdr (format nil "~A~A @ ~A :: ~A"
-                             (if q "PENDING PROMPT · " "SELECTED · ")
+                             (cond (q "PENDING PROMPT · ")
+                                   (tui-blocked "WAITING FOR INPUT · ")
+                                   (t "SELECTED · "))
                              (agent-harness sel) (agent-host sel)
                              (agent-header-label sel))))
-           (grid-put g 1 rx hdr (if q amber cyan) bg +attr-bold+ rw)
+           (grid-put g 1 rx hdr (if (or q tui-blocked) amber cyan) bg +attr-bold+ rw)
            (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
            (let ((ry 4))
              (when q
@@ -1332,7 +1335,24 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                                      (if (zerop oi) cyan amber) obg +attr-bold+)
                            (grid-put g ry (+ rx 5) opt (if (zerop oi) fg-s fg) obg 0 (- rw 6)))
                          (incf ry 2))))
-             (unless q
+             (when tui-blocked
+               (let* ((dtxt (if (> (length (agent-detail sel)) 0)
+                                (agent-detail sel)
+                                "Agent is waiting for interactive input in the terminal."))
+                      (dlines (wrap-text dtxt (- rw 4)))
+                      (card-h (+ 3 (min 4 (max 1 (length dlines))))))
+                 (grid-fill-rect g ry rx card-h rw bg2 fg-s)
+                 (grid-put g ry (+ rx 2) "▲ WAITING ON TERMINAL QUESTION / APPROVAL"
+                           amber bg2 +attr-bold+ (- rw 3))
+                 (incf ry)
+                 (loop for ln in dlines for li below 4 do
+                   (grid-put g ry (+ rx 2) ln fg-s bg2 0 (- rw 3))
+                   (incf ry))
+                 (incf ry)
+                 (grid-put g ry (+ rx 2) "[Enter] Open F2 Terminal to answer"
+                           cyan bg2 +attr-bold+ (- rw 3))
+                 (incf ry 2)))
+             (unless (or q tui-blocked)
                (grid-put g ry rx
                          (format nil "Status: ~A · PTY ~Dx~D · ~A"
                                  (string-upcase (agent-state sel))

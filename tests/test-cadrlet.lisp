@@ -707,7 +707,17 @@
     (check "wake-no-jump-noop" (not (detect-wake-and-schedule-reconnect app 1002 5000)))
     (check "wake-jump-schedules-reconnect" (detect-wake-and-schedule-reconnect app 1120 5200))
     (check "wake-sets-reattach" (and (app-reattach-on-welcome app)
-                                     (= (app-next-reconnect-ms app) 6700)))))
+                                     (= (app-next-reconnect-ms app) 6700))))
+  ;; TUI-blocked (screen:question without MCP side2_ask_user) renders amber card in F1 Desk
+  (let ((a (first (store-agents st))))
+    (setf (store-questions st) nil
+          (agent-state a) "blocked"
+          (agent-detail a) "Question 1/5: How would you like to handle 3D models?"
+          (app-room app) :desk
+          (app-desk-view app) :flat
+          (app-selected-key app) (agent-key a))
+    (check "tui-blocked-in-blocked-agents" (member a (blocked-agents)))
+    (check "tui-blocked-renders-card" (progn (render-desk app) (render-top-bar app) t))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)
