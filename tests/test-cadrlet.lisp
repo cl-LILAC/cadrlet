@@ -696,7 +696,18 @@
     (handle-key app #\R)
     (check "rename-modal-opens-on-space" (eq (app-dlg-kind app) :space))
     (handle-key app :esc)
-    (check "rename-modal-esc-cancels" (null (app-dialog-mode app)))))
+    (check "rename-modal-esc-cancels" (null (app-dialog-mode app))))
+  ;; S3 wake detection via wall-clock jump schedules clean WS reconnect & F2 reattach
+  (let ((ws (make-ws-client :host "127.0.0.1" :port 8782 :path "/v1" :token "t")))
+    (setf (store-ws st) ws
+          (app-room app) :terminal
+          (app-last-wall-sec app) 1000
+          (app-next-reconnect-ms app) 0
+          (app-reattach-on-welcome app) nil)
+    (check "wake-no-jump-noop" (not (detect-wake-and-schedule-reconnect app 1002 5000)))
+    (check "wake-jump-schedules-reconnect" (detect-wake-and-schedule-reconnect app 1120 5200))
+    (check "wake-sets-reattach" (and (app-reattach-on-welcome app)
+                                     (= (app-next-reconnect-ms app) 6700)))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

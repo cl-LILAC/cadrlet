@@ -78,6 +78,9 @@
    (hw               :initform (make-hw-snapshot) :accessor app-hw)
    (last-hw-ms       :initform 0     :accessor app-last-hw-ms)
    (last-ping-ms     :initform 0     :accessor app-last-ping-ms)
+   (last-wall-sec    :initform (get-universal-time) :accessor app-last-wall-sec)
+   (next-reconnect-ms :initform 0    :accessor app-next-reconnect-ms)
+   (reattach-on-welcome :initform nil :accessor app-reattach-on-welcome)
    (serial-fd        :initform -1    :accessor app-serial-fd)
    (serial-dev       :initform nil   :accessor app-serial-dev)
    (serial-lines     :initform (list "USB-serial idle. Press [c] to connect /dev/ttyUSB0 (115200 8N1).") :accessor app-serial-lines)
@@ -1853,11 +1856,17 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
     (grid-put g 1 2 "HARDWARE & SYSTEM" cyan bg +attr-bold+)
     (grid-hline g 2 1 (1- split) rule bg)
     (let ((y 4))
-      (grid-put g y 2 (format nil "Load:      ~A   Temp: ~A"
+      (grid-put g y 2 (format nil "Load:      ~A   Temp: ~A~A~A"
                               (hw-snapshot-load-1m hw)
                               (if (hw-snapshot-cpu-temp-c hw)
                                   (format nil "~DC" (hw-snapshot-cpu-temp-c hw))
-                                  "n/a"))
+                                  "n/a")
+                              (if (hw-snapshot-cpu-mhz hw)
+                                  (format nil " · ~DMHz" (hw-snapshot-cpu-mhz hw))
+                                  "")
+                              (if (hw-snapshot-she-mode hw)
+                                  (format nil " (~A)" (hw-snapshot-she-mode hw))
+                                  ""))
                 fg bg 0 (- split 3))
       (incf y)
       (when (app-hw-load-hist app)
@@ -3881,6 +3890,21 @@ on primary-screen sessions (agy, claude, codex, bash)."
             (setf (app-serial-lines app)
                   (append (app-serial-lines app) (list "--- Disconnected ---"))))))))))
 
+(defun detect-wake-and-schedule-reconnect (app now-wall now-ms)
+  "Detect S3 suspend/resume via a wall-clock jump (>8s) and schedule clean WS reconnect."
+  (let* ((prev-wall (app-last-wall-sec app))
+         (gap (- now-wall prev-wall)))
+    (setf (app-last-wall-sec app) now-wall)
+    (when (and (> (abs gap) 8) (store-ws (app-store app)))
+      (let ((ws (store-ws (app-store app))))
+        (ws-close ws)
+        (setf (app-reattach-on-welcome app)
+              (or (app-reattach-on-welcome app) (eq (app-room app) :terminal))
+              (app-next-reconnect-ms app) (+ now-ms 1500)
+              (app-last-echo app) "; woke from S3 — reconnecting..."
+              (app-dirty app) t)
+        t))))
+
 (defun run-event-loop (app)
   (ensure-tty-shim)
   (%cadrlet-signals-init)
@@ -3951,12 +3975,24 @@ on primary-screen sessions (agy, claude, codex, bash)."
                        (let ((msg (ignore-errors (json-parse raw))))
                          (when (hash-table-p msg)
                            (handle-side2-message (app-store app) msg)
+                           (when (and (string= (jget msg "type" "") "welcome")
+                                      (app-reattach-on-welcome app))
+                             (setf (app-reattach-on-welcome app) nil)
+                             (let ((a (current-agent app)))
+                               (when (and a (eq (app-room app) :terminal))
+                                 (let ((g (app-grid app)))
+                                   (send-terminal-attach (app-store app) a
+                                                         (cell-grid-cols g)
+                                                         (max 10 (- (cell-grid-rows g) 3)))))))
                            (when (and (string= (jget msg "type" "") "response")
                                       (not (truthy-json (jget msg "ok"))))
                              (setf (app-last-echo app) (format nil "; ~A" (store-last-note (app-store app)))))
                            (setf (app-dirty app) t))))
                    (side2-error (c)
                      (setf (app-restart-cond app) c
+                           (app-reattach-on-welcome app)
+                           (or (app-reattach-on-welcome app) (eq (app-room app) :terminal))
+                           (app-next-reconnect-ms app) (+ (monotonic-ms) 2500)
                            (app-dirty app) t))))
                ;; 3: USB-Serial
                (when (and (>= ser-fd 0) (logtest (aref revs 3) +poll-in+))
@@ -3967,7 +4003,23 @@ on primary-screen sessions (agy, claude, codex, bash)."
                              (last (append (app-serial-lines app) (list s)) 120)
                              (app-dirty app) t)))))
                ;; Periodic animation tick (~4.5 Hz), blocked bell, idle screensaver, HW refresh & WS ping
-               (let ((now (monotonic-ms)))
+               (let ((now (monotonic-ms))
+                     (now-wall (get-universal-time)))
+                 ;; Detect S3 suspend/resume via wall-clock jump (CLOCK_MONOTONIC pauses during S3)
+                 (detect-wake-and-schedule-reconnect app now-wall now)
+                 ;; Automatic non-blocking WS reconnect after S3 wake or transient link drop
+                 (when (and ws
+                            (not (ws-client-connected ws))
+                            (> (app-next-reconnect-ms app) 0)
+                            (>= now (app-next-reconnect-ms app)))
+                   (attempt-connect app)
+                   (if (ws-client-connected ws)
+                       (setf (app-next-reconnect-ms app) 0
+                             (app-restart-cond app) nil
+                             (app-last-ping-ms app) now
+                             (app-last-echo app) "; reconnected to side2-ws"
+                             (app-dirty app) t)
+                       (setf (app-next-reconnect-ms app) (+ now 2500))))
                  ;; Optional alert bell when blocked count increases
                  (let ((bl-n (length (blocked-agents))))
                    (when (and (app-bell-enabled app) (> bl-n (app-prev-blocked app)))
@@ -3997,7 +4049,14 @@ on primary-screen sessions (agy, claude, codex, bash)."
                          (app-dirty app) t)
                    (record-hw-sample! app))
                  (when (and (>= ws-fd 0) (> (- now (app-last-ping-ms app)) 25000))
-                   (ws-send-ping ws)
+                   (handler-case
+                       (ws-send-ping ws)
+                     (error ()
+                       (ws-close ws)
+                       (setf (app-reattach-on-welcome app)
+                             (or (app-reattach-on-welcome app) (eq (app-room app) :terminal))
+                             (app-next-reconnect-ms app) (+ now 2000)
+                             (app-dirty app) t)))
                    (setf (app-last-ping-ms app) now))))))
       ;; Always restore terminal cleanly
       (when (>= (app-serial-fd app) 0) (%cadrlet-close-fd (app-serial-fd app)))
