@@ -23,6 +23,7 @@
   (format t "Usage: cadrlet [OPTIONS]~%~%")
   (format t "Options:~%")
   (format t "  --url URL          side2ctl ws-serve URL (e.g. ws://100.96.43.31:8782/v1)~%")
+  (format t "  --protocol VER     WebSocket subprotocol: v1 (default) | v2 (side2.v2)~%")
   (format t "  --token TOKEN      Bearer token (prefer --token-file or config.lisp)~%")
   (format t "  --token-file PATH  Path to phone_token file (default: ~~/.config/side2/phone_token)~%")
   (format t "  --theme NAME       Initial theme: amber | matrix | paper | slate (default: amber)~%")
@@ -48,9 +49,24 @@
     ((string-equal s "slate") :slate)
     (t :amber)))
 
+(defun parse-protocol-arg (s)
+  (cond
+    ((eq s :v2) :v2)
+    ((eq s :v1) :v1)
+    ((and (stringp s) (or (string-equal s "v2") (string-equal s "side2.v2") (string= s "2"))) :v2)
+    (t :v1)))
+
+(defun resolve-default-token-file (&optional (home (or (sb-ext:posix-getenv "HOME") "/tmp")))
+  "Return namestring of default ~/.config/side2/phone_token if present, else NIL."
+  (let ((cand (merge-pathnames ".config/side2/phone_token"
+                               (pathname (concatenate 'string (string-right-trim "/" home) "/")))))
+    (when (probe-file cand)
+      (namestring cand))))
+
 (defun main (&optional (argv (rest sb-ext:*posix-argv*)))
   (let* ((cfg-path (default-config-path))
          (url nil)
+         (protocol nil)
          (token nil)
          (token-file nil)
          (sy-url nil)
@@ -81,6 +97,8 @@
           ((string= arg "--demo") (setf demo t))
           ((string= arg "--url")
            (setf rest (cdr rest) url (first rest)))
+          ((string= arg "--protocol")
+           (setf rest (cdr rest) protocol (parse-protocol-arg (first rest))))
           ((string= arg "--token")
            (setf rest (cdr rest) token (first rest)))
           ((string= arg "--token-file")
@@ -104,22 +122,26 @@
            (setf rest (cdr rest) idle-secs (ignore-errors (parse-integer (or (first rest) "300")))))
           ((string= arg "--no-intro") (setf no-intro t)))))
     ;; Merge ~/.config/cadrlet/config.lisp defaults
+    ;; PAM greeter isolation: NEVER load credentials, URLs, or tokens before login!
     (let ((cfg (load-config-plist cfg-path)))
       (when (listp cfg)
-        (unless url           (setf url (getf cfg :url)))
-        (unless token         (setf token (getf cfg :token)))
-        (unless token-file    (setf token-file (getf cfg :token-file)))
-        (unless sy-url        (setf sy-url (getf cfg :switchyard-url)))
-        (unless sy-token      (setf sy-token (getf cfg :switchyard-token)))
-        (unless sy-token-file (setf sy-token-file (getf cfg :switchyard-token-file)))
-        (unless sy-ca         (setf sy-ca (getf cfg :switchyard-ca)))
-        (unless gx-cmd        (setf gx-cmd (getf cfg :generix-cmd)))
-        (unless gx-label      (setf gx-label (getf cfg :generix-label)))
-        (unless idle-secs     (setf idle-secs (getf cfg :idle-secs)))
         (unless no-intro      (setf no-intro (getf cfg :no-intro)))
-        (unless bell          (setf bell (getf cfg :bell)))
-        (unless theme         (setf theme (getf cfg :theme)))))
-    ;; Greeter mode exits directly after greetd PAM handoff
+        (unless theme         (setf theme (getf cfg :theme)))
+        (unless greeter
+          (unless url           (setf url (getf cfg :url)))
+          (unless protocol      (when (getf cfg :protocol)
+                                  (setf protocol (parse-protocol-arg (getf cfg :protocol)))))
+          (unless token         (setf token (getf cfg :token)))
+          (unless token-file    (setf token-file (getf cfg :token-file)))
+          (unless sy-url        (setf sy-url (getf cfg :switchyard-url)))
+          (unless sy-token      (setf sy-token (getf cfg :switchyard-token)))
+          (unless sy-token-file (setf sy-token-file (getf cfg :switchyard-token-file)))
+          (unless sy-ca         (setf sy-ca (getf cfg :switchyard-ca)))
+          (unless gx-cmd        (setf gx-cmd (getf cfg :generix-cmd)))
+          (unless gx-label      (setf gx-label (getf cfg :generix-label)))
+          (unless idle-secs     (setf idle-secs (getf cfg :idle-secs)))
+          (unless bell          (setf bell (getf cfg :bell))))))
+    ;; Greeter mode exits directly after greetd PAM handoff (zero tokens/sockets loaded!)
     (when greeter
       (return-from main
         (run-greeter :username greeter-user
@@ -129,17 +151,23 @@
                      :no-intro no-intro)))
     ;; Default token file if not provided
     (unless (or token token-file)
-      (let* ((home (or (sb-ext:posix-getenv "HOME") "/tmp"))
-             (cand (merge-pathnames ".config/side2/phone_token"
-                                    (pathname (concatenate 'string home "/")))))
-        (when (probe-file cand) (setf token-file (namestring cand)))))
+      (setf token-file (resolve-default-token-file)))
     (when (and (null token) token-file)
       (setf token (read-token-file token-file)))
     (when (and (null sy-token) sy-token-file)
       (setf sy-token (read-token-file sy-token-file)))
     (ensure-tty-shim)
     (multiple-value-bind (rows cols) (tty-size 1)
-      (let* ((store (make-instance 'side2-store))
+      (let* ((eff-proto (or protocol
+                            (if (and (stringp url)
+                                     (multiple-value-bind (h p path) (ignore-errors (parse-ws-url url))
+                                       (declare (ignore h p))
+                                       (and (stringp path)
+                                            (>= (length path) 3)
+                                            (string= path "/v2" :end1 3))))
+                                :v2
+                                *side2-default-protocol*)))
+             (store (make-instance 'side2-store :protocol eff-proto))
              (sy (make-instance 'sy-store :url sy-url :token sy-token :ca-cert sy-ca))
              (gx (make-instance 'gx-client
                                 :command gx-cmd
@@ -161,7 +189,8 @@
           (url
            (multiple-value-bind (h p path) (parse-ws-url url)
              (setf (store-ws store)
-                   (make-ws-client :host h :port p :path path :token (or token "")))))
+                   (make-ws-client :host h :port p :path path :token (or token "")
+                                   :protocol eff-proto))))
           (t
            (seed-demo-store store)))
         (run-event-loop app)

@@ -769,11 +769,13 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
     (handler-case
         (progn
           (ws-connect ws :timeout-ms 4000)
+          (store-note-connected (app-store app) (monotonic-ms))
           (setf (app-restart-cond app) nil
                 (app-last-echo app) (format nil "(connected ~A:~D)" (ws-client-host ws) (ws-client-port ws))
                 (app-dirty app) t)
           :connected)
       (side2-error (c)
+        (store-handle-disconnect (app-store app) :reason (princ-to-string c) :now-ms (monotonic-ms))
         (setf (app-restart-cond app) c
               (app-last-echo app) (format nil "; ~A" c)
               (app-dirty app) t)
@@ -4571,6 +4573,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
     (when (and (> (abs gap) 8) (store-ws (app-store app)))
       (let ((ws (store-ws (app-store app))))
         (ws-close ws)
+        (store-handle-disconnect (app-store app) :reason "S3 suspend/wake" :now-ms now-ms)
         (setf (app-reattach-on-welcome app)
               (or (app-reattach-on-welcome app) (eq (app-room app) :terminal))
               (app-next-reconnect-ms app) (+ now-ms 1500)
@@ -4664,29 +4667,37 @@ on primary-screen sessions (agy, claude, codex, bash)."
                           (send-terminal-resize (app-store app) (current-agent app) c (max 10 (- r 3))))))
                      ((or (= s +sig-term+) (= s +sig-int+))
                       (setf (app-running app) nil)))))
-               ;; 2: side2 WebSocket
+               ;; 2: side2 WebSocket (text JSON + v2 S2F2 binary frames via cl-side2)
                (when (and (>= ws-fd 0)
                           (logtest (aref revs 2) (logior +poll-in+ +poll-hup+ +poll-err+)))
                  (handler-case
-                     (dolist (raw (ws-poll-messages ws))
-                       (let ((msg (ignore-errors (json-parse raw))))
-                         (when (hash-table-p msg)
-                           (handle-side2-message (app-store app) msg)
-                           (when (and (string= (jget msg "type" "") "welcome")
-                                      (app-reattach-on-welcome app))
-                             (setf (app-reattach-on-welcome app) nil)
-                             (let ((a (current-agent app)))
-                               (when (and a (eq (app-room app) :terminal))
-                                 (let ((g (app-grid app)))
-                                   (send-terminal-attach (app-store app) a
-                                                         (cell-grid-cols g)
-                                                         (max 10 (- (cell-grid-rows g) 3)))))))
-                           (when (and (string= (jget msg "type" "") "response")
-                                      (not (truthy-json (jget msg "ok"))))
-                             (setf (app-last-echo app) (format nil "; ~A" (store-last-note (app-store app)))))
-                           (pulse-rx-led app)
-                           (setf (app-dirty app) t))))
+                     (dolist (ev (ws-poll-events ws))
+                       (case (first ev)
+                         (:text
+                          (handler-case
+                              (multiple-value-bind (ev-kind rpc-err-p)
+                                  (handle-side2-raw-message (app-store app) (second ev))
+                                (when (and (eq ev-kind :welcome)
+                                           (app-reattach-on-welcome app))
+                                  (setf (app-reattach-on-welcome app) nil)
+                                  (let ((a (current-agent app)))
+                                    (when (and a (eq (app-room app) :terminal))
+                                      (let ((g (app-grid app)))
+                                        (send-terminal-attach (app-store app) a
+                                                              (cell-grid-cols g)
+                                                              (max 10 (- (cell-grid-rows g) 3)))))))
+                                (when rpc-err-p
+                                  (setf (app-last-echo app) (format nil "; ~A" (store-last-note (app-store app)))))
+                                (pulse-rx-led app)
+                                (setf (app-dirty app) t))
+                            (cl-side2:side2-protocol-error () nil)))
+                         (:binary
+                          (ignore-errors
+                            (handle-side2-binary-frame (app-store app) (second ev))
+                            (pulse-rx-led app)
+                            (setf (app-dirty app) t)))))
                    (side2-error (c)
+                     (store-handle-disconnect (app-store app) :reason (princ-to-string c) :now-ms (monotonic-ms))
                      (setf (app-restart-cond app) c
                            (app-reattach-on-welcome app)
                            (or (app-reattach-on-welcome app) (eq (app-room app) :terminal))
@@ -4758,6 +4769,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                        (ws-send-ping ws)
                      (error ()
                        (ws-close ws)
+                       (store-handle-disconnect (app-store app) :reason "ping write failed" :now-ms now)
                        (setf (app-reattach-on-welcome app)
                              (or (app-reattach-on-welcome app) (eq (app-room app) :terminal))
                              (app-next-reconnect-ms app) (+ now 2000)

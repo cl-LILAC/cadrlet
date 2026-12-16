@@ -1,3 +1,13 @@
+(let ((cl-side2-dir (or (sb-ext:posix-getenv "CL_SIDE2_DIR") "../cl-side2")))
+  (dolist (f '("src/package.lisp"
+               "src/json.lisp"
+               "src/ws-frame.lisp"
+               "src/frame-binary.lisp"
+               "src/model.lisp"
+               "src/client.lisp"
+               "src/mock-transport.lisp"))
+    (load (format nil "~A/~A" (string-right-trim "/" cl-side2-dir) f))))
+
 (dolist (f '("lisp/package.lisp"
              "lisp/ffi.lisp"
              "lisp/json.lisp"
@@ -27,6 +37,19 @@
      (error (e)
        (incf *fail*)
        (format t "ERROR: ~A -> ~A~%" ,name e))))
+
+;; 0. Image-dump cleanliness (zero sockets, live stores, credentials, or extra threads at load time)
+(check "image-clean-globals-nil"
+       (and (null *app*) (null *hosts*) (null *agents*) (null *inbox*)
+            (null *current*) (null *sy*) (null *gx*)))
+(check "image-clean-single-thread"
+       (= (length (sb-thread:list-all-threads)) 1))
+(check "image-clean-conditions-unified"
+       (and (eq 'cadrlet:side2-error 'cl-side2:side2-error)
+            (eq 'cadrlet:side2-disconnected 'cl-side2:side2-disconnected)
+            (eq 'cadrlet:side2-auth-error 'cl-side2:side2-auth-error)
+            (subtypep 'cl-side2:side2-protocol-error 'cadrlet:side2-error)
+            (subtypep 'cl-side2:side2-rpc-error 'cadrlet:side2-error)))
 
 ;; 1. JSON tests
 (let ((obj (json-parse "{\"a\":1,\"b\":\"hi\\n\\u03BB\",\"c\":[true,false,null,42]}")))
@@ -942,6 +965,244 @@
     (check "f2-wheel-up-scrolls-back" (= (agent-sb-offset a) 5))
     (handle-key app '(:mouse :right 20 10 :press))
     (check "f2-right-click-snaps-live" (= (agent-sb-offset a) 0))))
+
+;; 6j. Phase 2.3 cl-side2/core integration: v1+v2 reduction, lifecycle, S2F2, TranscriptStream,
+;;     CRUD via mock-transport, scrollback resilience, handshake, token fallback & PAM greeter isolation
+(let* ((tr-v2 (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
+       (st-v2 (make-instance 'side2-store :transport tr-v2 :protocol :v2))
+       (cl-v2 (store-client st-v2))
+       (big-sid 9007199254740993)) ; > 2^53 lossless uint64
+  (cl-side2:client-connect cl-v2)
+  (cl-side2:client-poll cl-v2 1000)
+  (check "cl-side2-v2-connected" (and (cl-side2:client-connected-p cl-v2)
+                                      (eq (store-protocol st-v2) :v2)))
+  ;; v2 welcome with decimal-string uint64 IDs, epoch & cursor
+  (handle-side2-raw-message
+   st-v2
+   (format nil "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"peer_id\":\"steam-machine1\",\"daemon_id\":\"77\",\"epoch\":\"4\",\"cursor\":\"100\",
+     \"spaces\":[{\"space_id\":\"10\",\"name\":\"lilac\",\"cwd\":\"/src\"}],
+     \"tabs\":[{\"tab_id\":\"20\",\"space_id\":\"10\",\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":\"~D\",\"pane_name\":\"Main\"}]}],
+     \"terminals\":[{\"session_id\":\"~D\",\"space_id\":\"10\",\"tab_id\":\"20\",\"cols\":120,\"rows\":35,\"alive\":true,\"harness\":\"claude\",\"agent\":{\"state\":\"working\",\"detail\":\"building\"}}],
+     \"questions\":[]}" big-sid big-sid))
+  (let ((a (find-agent st-v2 "steam-machine1" big-sid)))
+    (check "v2-welcome-lossless-u64-agent"
+           (and a (= (agent-session-id a) big-sid)
+                (string= (agent-space-name a) "lilac")
+                (string= (agent-pane-name a) "Main")
+                (= (cl-side2:fleet-epoch (cl-side2:client-fleet cl-v2)) 4)
+                (= (cl-side2:fleet-cursor (cl-side2:client-fleet cl-v2)) 100)))
+    ;; v2 lifecycle events: terminal.created -> terminal.detached -> terminal.exited -> terminal.removed
+    (handle-side2-raw-message
+     st-v2
+     "{\"type\":\"event\",\"event\":\"terminal.created\",\"epoch\":\"4\",\"cursor\":\"101\",
+       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"501\",\"space_id\":\"10\",\"cols\":80,\"rows\":24,\"alive\":true,\"harness\":\"codex\",\"title\":\"codex\"}}")
+    (let ((a501 (find-agent st-v2 "steam-machine1" 501)))
+      (check "v2-lifecycle-created" (and a501 (agent-alive a501) (string= (agent-harness a501) "codex"))))
+    (handle-side2-raw-message
+     st-v2
+     "{\"type\":\"event\",\"event\":\"terminal.detached\",\"epoch\":\"4\",\"cursor\":\"102\",
+       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"501\"}}")
+    (check "v2-lifecycle-detached-retained"
+           (let ((s501 (cl-side2:fleet-find-session (cl-side2:client-fleet cl-v2) 501 :peer-id "steam-machine1")))
+             (and (find-agent st-v2 "steam-machine1" 501)
+                  s501 (eq (cl-side2:session-lifecycle s501) :detached))))
+    (handle-side2-raw-message
+     st-v2
+     "{\"type\":\"event\",\"event\":\"terminal.exited\",\"epoch\":\"4\",\"cursor\":\"103\",
+       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"501\",\"exit_status\":0}}")
+    (let ((a501 (find-agent st-v2 "steam-machine1" 501)))
+      (check "v2-lifecycle-exited-retained"
+             (and a501 (not (agent-alive a501)) (string= (agent-state a501) "exited") (= (agent-exit-status a501) 0))))
+    (handle-side2-raw-message
+     st-v2
+     "{\"type\":\"event\",\"event\":\"terminal.removed\",\"epoch\":\"4\",\"cursor\":\"104\",
+       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"501\"}}")
+    (check "v2-lifecycle-removed-tombstoned"
+           (and (null (find-agent st-v2 "steam-machine1" 501))
+                (not (null (cl-side2:fleet-find-session (cl-side2:client-fleet cl-v2) 501
+                                                        :peer-id "steam-machine1" :include-removed t)))))
+    ;; v2 S2F2 binary terminal frame -> projected into agent-screen-rows & renders cleanly
+    (let ((s2f2 (cl-side2:encode-s2f2-frame
+                 :snapshot t :cols 40 :rows 6 :cursor-x 5 :cursor-y 1 :cursor-visible t
+                 :session-id big-sid :generation 9
+                 :dirty-rows (list
+                              (cons 0 (list (list :fg-tag 2 :fg-r #x84 :fg-g #xC6 :fg-b #xD1 :text "S2F2> ")
+                                            (list :fg-tag 1 :fg-r 2 :text "ok")))
+                              (cons 1 (list (list :text "line2")))))))
+      (handle-side2-binary-frame st-v2 s2f2)
+      (check "v2-s2f2-binary-projected"
+             (and (agent-screen-rows a)
+                  (= (length (agent-screen-rows a)) 6)
+                  (= (length (aref (agent-screen-rows a) 0)) 2)
+                  (string= (jget (first (aref (agent-screen-rows a) 0)) "t") "S2F2> ")
+                  (string= (jget (second (aref (agent-screen-rows a) 0)) "t") "ok")
+                  (= (agent-generation a) 9)
+                  (= (agent-cursor-x a) 5)
+                  (= (agent-cursor-y a) 1))))
+    ;; v2 daemon-side TranscriptStream monotonic upsert -> projected into agent-tx-turns
+    (handle-side2-raw-message
+     st-v2
+     (format nil "{\"type\":\"event\",\"event\":\"transcript.entries\",\"epoch\":\"4\",\"cursor\":\"105\",
+       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"10\",
+         \"entries\":[{\"uid\":\"u1\",\"display_pos\":0,\"rev\":1,\"role\":\"user\",\"text\":\"Run checks\"},
+                      {\"uid\":\"t1\",\"display_pos\":1,\"rev\":1,\"role\":\"tool\",\"kind\":\"tool\",\"tool_name\":\"bash\",\"status\":\"running\",\"detail\":\"make test\"}]}}"
+             big-sid))
+    (check "v2-transcript-initial"
+           (and (= (length (agent-tx-turns a)) 2)
+                (string= (transcript-turn-role (first (agent-tx-turns a))) "USER")
+                (search "running" (transcript-turn-summary (second (agent-tx-turns a))))))
+    ;; Revise t1 rev 2 (complete), then send stale rev 1 (must NOT overwrite rev 2!)
+    (handle-side2-raw-message
+     st-v2
+     (format nil "{\"type\":\"event\",\"event\":\"transcript.entries\",\"epoch\":\"4\",\"cursor\":\"106\",
+       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"11\",
+         \"entries\":[{\"uid\":\"t1\",\"display_pos\":1,\"rev\":2,\"role\":\"tool\",\"kind\":\"tool\",\"tool_name\":\"bash\",\"status\":\"complete\",\"detail\":\"256 passed\"}]}}"
+             big-sid))
+    (handle-side2-raw-message
+     st-v2
+     (format nil "{\"type\":\"event\",\"event\":\"transcript.entries\",\"epoch\":\"4\",\"cursor\":\"107\",
+       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"12\",
+         \"entries\":[{\"uid\":\"t1\",\"display_pos\":1,\"rev\":1,\"role\":\"tool\",\"kind\":\"tool\",\"tool_name\":\"bash\",\"status\":\"running\",\"detail\":\"stale\"}]}}"
+             big-sid))
+    (check "v2-transcript-monotonic-rev"
+           (and (= (length (agent-tx-turns a)) 2)
+                (string= (transcript-turn-summary (second (agent-tx-turns a))) "bash")
+                (string= (transcript-turn-detail (second (agent-tx-turns a))) "256 passed")))
+    ;; v2 CRUD request wire format: decimal-string IDs + non-idempotent disconnect safety
+    (cl-side2:mock-transport-clear-sent tr-v2)
+    (send-space-create st-v2 "steam-machine1" "NewSpace" :cwd "/tmp" :template "claude")
+    (send-tab-create st-v2 10 "shell" :host "steam-machine1" :title "Work")
+    (side2-rename-space st-v2 "steam-machine1" 10 "RenamedSpace")
+    (side2-rename-tab st-v2 "steam-machine1" 20 "RenamedTab")
+    (send-terminal-close st-v2 a)
+    (send-tab-close st-v2 "steam-machine1" 20)
+    (send-space-delete st-v2 "steam-machine1" 10)
+    (let* ((sent-msgs (mapcar (lambda (p) (json-parse (cdr p)))
+                              (cl-side2:mock-transport-sent-messages tr-v2)))
+           (m-sc (first sent-msgs))
+           (m-tc (second sent-msgs))
+           (m-sr (third sent-msgs))
+           (m-tr (fourth sent-msgs))
+           (m-tcl (fifth sent-msgs))
+           (m-tabcl (sixth sent-msgs))
+           (m-sd (seventh sent-msgs)))
+      (check "v2-crud-7-requests-emitted" (= (length sent-msgs) 7))
+      (check "v2-crud-string-ids"
+             (and (stringp (jget m-sc "id"))
+                  (string= (jget m-sc "type") "space.create")
+                  (string= (jget m-tc "space_id") "10")
+                  (string= (jget m-sr "space_id") "10")
+                  (string= (jget m-tr "tab_id") "20")
+                  (string= (jget m-tcl "session_id") (format nil "~D" big-sid))
+                  (string= (jget m-tabcl "tab_id") "20")
+                  (string= (jget m-sd "space_id") "10"))))
+    ;; Scrollback pending flag clears cleanly on disconnect AND stale scrollback reply does not crash
+    (send-terminal-scrollback st-v2 a 0 50 nil)
+    (check "sb-pending-set-before-disconnect" (agent-sb-pending a))
+    (store-handle-disconnect st-v2 :reason "link dropped" :now-ms 5000)
+    (check "disconnect-clears-pending-and-sb"
+           (and (not (agent-sb-pending a))
+                (zerop (cl-side2:client-pending-count cl-v2))
+                (zerop (hash-table-count (store-pending-reqs st-v2)))))
+    (check "stale-scrollback-raw-safe"
+           (progn
+             (handle-side2-raw-message
+              st-v2
+              "{\"type\":\"response\",\"id\":\"99999\",\"ok\":true,\"request\":\"terminal.scrollback\",\"result\":{\"total\":10,\"start_row\":0,\"lines\":[]}}")
+             t))
+    ;; Epoch mismatch triggers needs-resync-p
+    (handle-side2-raw-message
+     st-v2
+     "{\"type\":\"event\",\"event\":\"workspace.updated\",\"epoch\":\"99\",\"cursor\":\"1\",\"data\":{\"spaces\":[],\"tabs\":[]}}")
+    (check "v2-epoch-mismatch-resync"
+           (and (cl-side2:client-needs-resync-p cl-v2)
+                (eq (cl-side2:client-resync-reason cl-v2) :epoch-mismatch)))))
+
+;; RFC 6455 handshake verification for both v1 (legacy optional subproto) and v2 (strict subproto + 401 auth)
+(multiple-value-bind (req-v1 key-v1 acc-v1)
+    (cl-side2:ws-build-handshake-request :path "/v1" :host "100.96.43.31" :port 8782
+                                         :subprotocol cl-side2:+ws-subprotocol-v1+ :token "tok123")
+  (declare (ignore key-v1))
+  (let ((req-str (sb-ext:octets-to-string req-v1 :external-format :latin-1))
+        (resp-no-sub (sb-ext:string-to-octets
+                      (format nil "HTTP/1.1 101 Switching Protocols~C~CUpgrade: websocket~C~CConnection: Upgrade~C~CSec-WebSocket-Accept: ~A~C~C~C~C"
+                              #\Return #\Newline #\Return #\Newline #\Return #\Newline acc-v1 #\Return #\Newline #\Return #\Newline)
+                      :external-format :latin-1))
+        (resp-401 (sb-ext:string-to-octets
+                   (format nil "HTTP/1.1 401 Unauthorized~C~CContent-Length: 0~C~C~C~C"
+                           #\Return #\Newline #\Return #\Newline #\Return #\Newline)
+                   :external-format :latin-1)))
+    (check "ws-handshake-v1-headers"
+           (and (search "Sec-WebSocket-Protocol: side2.phone.v1" req-str)
+                (search "Authorization: Bearer tok123" req-str)))
+    (check "ws-handshake-v1-allows-omitted-subproto"
+           (integerp (cl-side2:ws-parse-handshake-response
+                      resp-no-sub acc-v1
+                      :expected-subprotocol cl-side2:+ws-subprotocol-v1+
+                      :require-subprotocol nil)))
+    (check "ws-handshake-v2-requires-exact-subproto"
+           (handler-case
+               (progn
+                 (cl-side2:ws-parse-handshake-response
+                  resp-no-sub acc-v1
+                  :expected-subprotocol cl-side2:+ws-subprotocol-v2+
+                  :require-subprotocol t)
+                 nil)
+             (cl-side2:side2-protocol-error () t)))
+    (check "ws-handshake-401-signals-cadrlet-auth-error"
+           (handler-case
+               (progn
+                 (cl-side2:ws-parse-handshake-response resp-401 acc-v1)
+                 nil)
+             (side2-auth-error () t)))))
+
+;; Token-file fallback & PAM greeter isolation (zero credentials/sockets loaded before login!)
+(let* ((tmp-home (format nil "/tmp/cadrlet-test-home-~D" (get-universal-time)))
+       (tok-dir (format nil "~A/.config/side2/" tmp-home))
+       (tok-path (format nil "~Aphone_token" tok-dir))
+       (cfg-path (format nil "~A/config.lisp" tmp-home)))
+  (unwind-protect
+       (progn
+         (ensure-directories-exist tok-path)
+         (with-open-file (out tok-path :direction :output :if-exists :supersede)
+           (format out "  secret-fallback-token-42  ~%"))
+         (with-open-file (out cfg-path :direction :output :if-exists :supersede)
+           (format out "(:url \"ws://127.0.0.1:8782/v1\" :token \"cfg-secret\" :token-file ~S :theme :matrix :no-intro t)~%" tok-path))
+         ;; 1. Token-file fallback locates ~/.config/side2/phone_token and trims whitespace
+         (let ((found (resolve-default-token-file tmp-home)))
+           (check "token-file-fallback-found" (and found (string= found tok-path)))
+           (check "token-file-fallback-reads-trimmed"
+                  (string= (read-token-file found) "secret-fallback-token-42")))
+         ;; 2. PAM --greeter exits via run-greeter WITHOUT touching token files or opening sockets!
+         (let ((orig-greeter (symbol-function 'run-greeter))
+               (orig-read-tok (symbol-function 'read-token-file))
+               (orig-resolve-tok (symbol-function 'resolve-default-token-file))
+               (orig-ws-connect (symbol-function 'ws-connect))
+               (greeter-args nil)
+               (touched-creds nil))
+           (unwind-protect
+                (progn
+                  (setf (symbol-function 'run-greeter)
+                        (lambda (&rest args) (setf greeter-args args) 0)
+                        (symbol-function 'read-token-file)
+                        (lambda (&rest args) (declare (ignore args)) (setf touched-creds :read-token-file) nil)
+                        (symbol-function 'resolve-default-token-file)
+                        (lambda (&rest args) (declare (ignore args)) (setf touched-creds :resolve-default) nil)
+                        (symbol-function 'ws-connect)
+                        (lambda (&rest args) (declare (ignore args)) (setf touched-creds :ws-connect) nil))
+                  (let ((rc (main (list "--greeter" "--config" cfg-path "--greeter-user" "alice" "--demo"))))
+                    (check "pam-greeter-exits-cleanly" (= rc 0))
+                    (check "pam-greeter-keeps-theme-no-intro"
+                           (and (eq (getf greeter-args :theme) :matrix)
+                                (getf greeter-args :no-intro)
+                                (string= (getf greeter-args :username) "alice")))
+                    (check "pam-greeter-zero-creds-or-sockets" (null touched-creds))))
+             (setf (symbol-function 'run-greeter) orig-greeter
+                   (symbol-function 'read-token-file) orig-read-tok
+                   (symbol-function 'resolve-default-token-file) orig-resolve-tok
+                   (symbol-function 'ws-connect) orig-ws-connect))))
+    (ignore-errors (delete-file tok-path))
+    (ignore-errors (delete-file cfg-path))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

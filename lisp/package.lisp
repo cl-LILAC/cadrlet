@@ -1,5 +1,11 @@
 (defpackage #:cadrlet
   (:use #:cl)
+  (:import-from #:cl-side2
+                #:side2-error
+                #:side2-disconnected
+                #:side2-auth-error
+                #:side2-error-host
+                #:side2-error-reason)
   (:export
    ;; Entrypoint & app state
    #:main
@@ -10,6 +16,11 @@
    #:*current*
    #:*sy*
    #:*gx*
+   #:*side2-default-protocol*
+   #:store-client
+   #:store-protocol
+   #:handle-side2-raw-message
+   #:handle-side2-binary-frame
    ;; Interactive Lisp API (usable directly from F4 Listener & bottom Interactor)
    #:blocked-agents
    #:unread-agents

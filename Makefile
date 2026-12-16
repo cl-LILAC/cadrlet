@@ -2,12 +2,23 @@ CC ?= gcc
 CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -fPIC
 SBCL ?= sbcl
 SBCL_HEAP_MB ?= 160
+CL_SIDE2_DIR ?= $(abspath ../cl-side2)
 GLISH_DIR ?= $(abspath ../glish)
 HAS_GLISH := $(wildcard $(GLISH_DIR)/glish.asd)
 
 SHIM := build/libcadrlet_tty.so
 INPUT_SHIM := build/libcadrlet_input.so
 BIN := build/cadrlet
+
+CL_SIDE2_CORE_FILES := \
+	src/package.lisp \
+	src/json.lisp \
+	src/ws-frame.lisp \
+	src/frame-binary.lisp \
+	src/model.lisp \
+	src/client.lisp
+
+CL_SIDE2_CORE_SRCS := $(addprefix $(CL_SIDE2_DIR)/,$(CL_SIDE2_CORE_FILES))
 
 LISP_SRCS := \
 	lisp/package.lisp \
@@ -25,7 +36,7 @@ LISP_SRCS := \
 	lisp/greeter.lisp \
 	lisp/main.lisp
 
-.PHONY: all shim test build-image build-alpine-x86 clean
+.PHONY: all shim test test-128m build-image build-alpine-x86 clean
 
 all: build-image
 
@@ -39,30 +50,34 @@ $(INPUT_SHIM): c/cadrlet_input.c
 
 shim: $(SHIM) $(INPUT_SHIM)
 
-test: $(SHIM)
-	CADRLET_SHIM=$(CURDIR)/$(SHIM) GLISH_SHIM_PATH=$(GLISH_DIR)/build/libglish_spawn.so \
+test: $(SHIM) $(CL_SIDE2_CORE_SRCS)
+	CADRLET_SHIM=$(CURDIR)/$(SHIM) CL_SIDE2_DIR=$(CL_SIDE2_DIR) GLISH_SHIM_PATH=$(GLISH_DIR)/build/libglish_spawn.so \
 		$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) \
 		--noinform --non-interactive --disable-debugger \
 		--eval '(require :asdf)' \
 		--eval '(when (probe-file "$(GLISH_DIR)/glish.asd") (asdf:load-asd (truename "$(GLISH_DIR)/glish.asd")) (asdf:load-system "glish"))' \
 		--load tests/test-cadrlet.lisp
 
-build-image: $(SHIM) $(LISP_SRCS)
+test-128m:
+	$(MAKE) SBCL_HEAP_MB=128 test
+
+build-image: $(SHIM) $(CL_SIDE2_CORE_SRCS) $(LISP_SRCS)
 	@mkdir -p build
-	CADRLET_SHIM=$(CURDIR)/$(SHIM) GLISH_SHIM_PATH=$(GLISH_DIR)/build/libglish_spawn.so \
+	CADRLET_SHIM=$(CURDIR)/$(SHIM) CL_SIDE2_DIR=$(CL_SIDE2_DIR) GLISH_SHIM_PATH=$(GLISH_DIR)/build/libglish_spawn.so \
 		$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) \
 		--noinform --non-interactive --disable-debugger \
 		--eval '(require :asdf)' \
 		--eval '(when (probe-file "$(GLISH_DIR)/glish.asd") (asdf:load-asd (truename "$(GLISH_DIR)/glish.asd")) (asdf:load-system "glish"))' \
-		--eval '(dolist (f (list $(foreach s,$(LISP_SRCS),"$(s)"))) (load f))' \
+		--eval '(dolist (f (list $(foreach s,$(CL_SIDE2_CORE_SRCS),"$(s)") $(foreach s,$(LISP_SRCS),"$(s)"))) (load f))' \
 		--eval '(setf cadrlet::*tty-shim-loaded* nil)' \
 		--eval '(let ((s (and (find-package "GLISH.POSIX") (find-symbol "*SHIM-LOADED-P*" "GLISH.POSIX")))) (when s (setf (symbol-value s) nil)))' \
 		--eval '(sb-ext:save-lisp-and-die "$(BIN)" :toplevel (function cadrlet::toplevel-entry) :executable t :compression t :save-runtime-options t)'
 	@ls -lh $(BIN) $(SHIM)
 
 build-alpine-x86:
+	@test -f "$(CL_SIDE2_DIR)/src/client.lisp" || { echo "ERROR: CL_SIDE2_DIR=$(CL_SIDE2_DIR) missing src/client.lisp" >&2; exit 1; }
 	@mkdir -p build/alpine-x86
-	podman run --rm --arch 386 -v "$(CURDIR):/src:Z" $(if $(HAS_GLISH),-v "$(GLISH_DIR):/glish:ro") docker.io/library/alpine:3.25 sh -eu -c '\
+	podman run --rm --arch 386 -v "$(CURDIR):/src:Z" -v "$(CL_SIDE2_DIR):/cl-side2:ro" $(if $(HAS_GLISH),-v "$(GLISH_DIR):/glish:ro") docker.io/library/alpine:3.25 sh -eu -c '\
 		echo "https://dl-cdn.alpinelinux.org/alpine/v3.25/main" > /etc/apk/repositories; \
 		echo "https://dl-cdn.alpinelinux.org/alpine/v3.25/community" >> /etc/apk/repositories; \
 		apk add --no-cache gcc musl-dev sbcl >/dev/null; \
@@ -73,11 +88,11 @@ build-alpine-x86:
 			gcc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fPIC -shared -o /tmp/libglish_spawn.so /glish/c/glish_spawn.c; \
 			cp /tmp/libglish_spawn.so build/alpine-x86/libglish_spawn.so; \
 		fi; \
-		CADRLET_SHIM=/src/build/alpine-x86/libcadrlet_tty.so GLISH_SHIM_PATH=/tmp/libglish_spawn.so sbcl --dynamic-space-size 128 \
+		CADRLET_SHIM=/src/build/alpine-x86/libcadrlet_tty.so CL_SIDE2_DIR=/cl-side2 GLISH_SHIM_PATH=/tmp/libglish_spawn.so sbcl --dynamic-space-size 128 \
 			--noinform --non-interactive --disable-debugger \
 			--eval "(require :asdf)" \
 			--eval "(when (probe-file \"/glish/glish.asd\") (asdf:load-asd (truename \"/glish/glish.asd\")) (asdf:load-system \"glish\"))" \
-			--eval "(dolist (f (list \"lisp/package.lisp\" \"lisp/ffi.lisp\" \"lisp/json.lisp\" \"lisp/grid.lisp\" \"lisp/ws.lisp\" \"lisp/hardware.lisp\" \"lisp/side2.lisp\" \"lisp/switchyard.lisp\" \"lisp/generix.lisp\" \"lisp/glish-bridge.lisp\" \"lisp/ui.lisp\" \"lisp/juice.lisp\" \"lisp/greeter.lisp\" \"lisp/main.lisp\")) (load f))" \
+			--eval "(dolist (f (list \"/cl-side2/src/package.lisp\" \"/cl-side2/src/json.lisp\" \"/cl-side2/src/ws-frame.lisp\" \"/cl-side2/src/frame-binary.lisp\" \"/cl-side2/src/model.lisp\" \"/cl-side2/src/client.lisp\" \"lisp/package.lisp\" \"lisp/ffi.lisp\" \"lisp/json.lisp\" \"lisp/grid.lisp\" \"lisp/ws.lisp\" \"lisp/hardware.lisp\" \"lisp/side2.lisp\" \"lisp/switchyard.lisp\" \"lisp/generix.lisp\" \"lisp/glish-bridge.lisp\" \"lisp/ui.lisp\" \"lisp/juice.lisp\" \"lisp/greeter.lisp\" \"lisp/main.lisp\")) (load f))" \
 			--eval "(setf cadrlet::*tty-shim-loaded* nil)" \
 			--eval "(let ((s (and (find-package \"GLISH.POSIX\") (find-symbol \"*SHIM-LOADED-P*\" \"GLISH.POSIX\")))) (when s (setf (symbol-value s) nil)))" \
 			--eval "(sb-ext:save-lisp-and-die \"build/alpine-x86/cadrlet\" :toplevel (function cadrlet::toplevel-entry) :executable t :compression t :save-runtime-options t)"; \
