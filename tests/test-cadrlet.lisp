@@ -872,6 +872,77 @@
               elapsed (/ elapsed 100.0))
       (check "perf-bench-100-frames-fast" (< elapsed 2000)))))
 
+;; 6i. Fullscreen transitions, live pointer config, and SGR-1006 mouse UI
+(let* ((st (make-instance 'side2-store))
+       (g (make-grid 128 35))
+       (app (make-instance 'cadrlet-app :store st :grid g)))
+  (setf *app* app)
+  (seed-demo-store st)
+  ;; 1. SGR-1006 mouse byte decoding
+  (let* ((s-press (sb-ext:string-to-octets (format nil "~C[<0;14;1M" #\Escape)))
+         (s-rel   (sb-ext:string-to-octets (format nil "~C[<0;14;1m" #\Escape)))
+         (s-wup   (sb-ext:string-to-octets (format nil "~C[<64;10;5M" #\Escape)))
+         (s-wdn   (sb-ext:string-to-octets (format nil "~C[<65;10;5M" #\Escape))))
+    (check "mouse-parse-left-press" (equal (first (decode-key-bytes s-press)) '(:mouse :left 13 0 :press)))
+    (check "mouse-parse-left-release" (equal (first (decode-key-bytes s-rel)) '(:mouse :left 13 0 :release)))
+    (check "mouse-parse-wheel-up" (equal (first (decode-key-bytes s-wup)) '(:mouse :wheel-up 9 4 :press)))
+    (check "mouse-parse-wheel-down" (equal (first (decode-key-bytes s-wdn)) '(:mouse :wheel-down 9 4 :press))))
+  ;; 2. Pointer sensitivity & tap-to-click config file roundtrip
+  (let ((tmp-ptr "/tmp/cadrlet-test-pointer.conf"))
+    (multiple-value-bind (ws wt) (write-pointer-config 1.65 nil tmp-ptr)
+      (check "pointer-write-speed" (< (abs (- ws 1.65)) 0.01))
+      (check "pointer-write-tap-off" (null wt)))
+    (multiple-value-bind (rs rt) (read-pointer-config tmp-ptr)
+      (check "pointer-read-speed" (< (abs (- rs 1.65)) 0.01))
+      (check "pointer-read-tap-off" (null rt)))
+    (multiple-value-bind (cs ct) (write-pointer-config 9.99 t tmp-ptr)
+      (declare (ignore ct))
+      (check "pointer-clamps-max-3.0" (< (abs (- cs 3.0)) 0.01)))
+    (ignore-errors (delete-file tmp-ptr)))
+  ;; 3. Transition style cycling & grid snap/restore
+  (check "transition-default-wipe" (eq (app-transition-style app) :wipe))
+  (run-interactor-command app "transition decode")
+  (check "transition-interactor-decode" (eq (app-transition-style app) :decode))
+  (check "transition-next-curtain" (eq (next-transition-style :decode) :curtain))
+  (let ((snap (snapshot-grid-cells g)))
+    (grid-put g 2 2 "TEMP" #xffffff #x000000)
+    (restore-grid-cells g snap)
+    (check "grid-snap-restore-ok" (= (length (aref snap 0)) (* 128 35))))
+  ;; 4. Clickable Row-0 room tabs & F6 HW hitboxes
+  (setf (app-room app) :desk)
+  (render-app-to-grid app)
+  (let ((f6-hb (find '(:room :field) (app-ui-hitboxes app) :key #'fourth :test #'equal)))
+    (check "row0-f6-hitbox-registered" (not (null f6-hb)))
+    (when f6-hb
+      (handle-key app (list :mouse :left (second f6-hb) (first f6-hb) :press))
+      (check "click-row0-switches-to-field" (eq (app-room app) :field))))
+  (render-app-to-grid app)
+  (let ((fx-hb (find :cycle-fx (app-ui-hitboxes app) :key #'fourth :test #'equal))
+        (ms-hb (find :toggle-mouse (app-ui-hitboxes app) :key #'fourth :test #'equal)))
+    (check "f6-fx-hitbox-registered" (not (null fx-hb)))
+    (check "f6-mouse-hitbox-registered" (not (null ms-hb)))
+    (when fx-hb
+      (handle-key app (list :mouse :left (second fx-hb) (first fx-hb) :press))
+      (check "click-fx-cycles-to-curtain" (eq (app-transition-style app) :curtain)))
+    (when ms-hb
+      (handle-key app (list :mouse :left (second ms-hb) (first ms-hb) :press))
+      (check "click-mouse-toggles-off" (not (app-mouse-enabled app)))))
+  ;; 5. F7 Docs chapter click & F2 TERM scroll-wheel
+  (switch-room app :docs)
+  (render-app-to-grid app)
+  (let ((doc-hb (find '(:docs-topic 3) (app-ui-hitboxes app) :key #'fourth :test #'equal)))
+    (check "f7-topic-hitbox-registered" (not (null doc-hb)))
+    (when doc-hb
+      (handle-key app (list :mouse :left (second doc-hb) (first doc-hb) :press))
+      (check "click-f7-topic-selects" (= (app-docs-topic app) 3))))
+  (switch-room app :terminal)
+  (let ((a (current-agent app)))
+    (setf (agent-active-screen a) 0 (agent-sb-offset a) 0)
+    (handle-key app '(:mouse :wheel-up 20 10 :press))
+    (check "f2-wheel-up-scrolls-back" (= (agent-sb-offset a) 5))
+    (handle-key app '(:mouse :right 20 10 :press))
+    (check "f2-right-click-snaps-live" (= (agent-sb-offset a) 0))))
+
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)
 (let* ((tok-path (merge-pathnames ".config/side2/phone_token"

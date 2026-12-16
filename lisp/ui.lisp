@@ -114,6 +114,11 @@
    (rx-flash-ms      :initform 0     :accessor app-rx-flash-ms)
    (tx-flash-ms      :initform 0     :accessor app-tx-flash-ms)
    (action-flash-ms  :initform 0     :accessor app-action-flash-ms)
+   (transition-style :initarg :transition-style :initform :wipe :accessor app-transition-style)
+   (mouse-enabled    :initarg :mouse-enabled    :initform t     :accessor app-mouse-enabled)
+   (ui-hitboxes      :initform nil   :accessor app-ui-hitboxes)
+   (last-click-ms    :initform 0     :accessor app-last-click-ms)
+   (last-click-key   :initform nil   :accessor app-last-click-key)
    (tty-active       :initform nil   :accessor app-tty-active)
    (hw-watts-hist    :initform nil   :accessor app-hw-watts-hist)
    (hw-load-hist     :initform nil   :accessor app-hw-load-hist)
@@ -186,11 +191,13 @@
 ;;; Interactive Lisp API (for F4 Listener & bottom Interactor)
 ;;; ============================================================================
 
-(declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook render-screensaver)
+(declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook render-screensaver
+                                 render-app-to-grid snapshot-grid-cells)
          (ftype (function (t t &key (:remember-return t)) t) switch-room)
          (ftype (function (t) string) braille-spinner-char)
-         (ftype (function (t t) t) whisper-pulse-color)
+         (ftype (function (t t) t) whisper-pulse-color handle-mouse handle-key)
          (ftype (function (t t &optional t) t) play-room-sweep)
+         (ftype (function (t t t t t &optional t) t) play-fullscreen-transition)
          (ftype (function (t &optional t) string) sparkline-string)
          (ftype (function (t t &optional t) list) push-ring)
          (ftype (function (t t t) list) lerp-theme-alist)
@@ -438,8 +445,81 @@
                 (if res
                     (format nil "(power-profile ~S)" res)
                     "; power-tune unavailable on this host")
-                (app-dirty *app*) t))
+                (app-dirty *app*) t)
+          (when res (trigger-action-flash *app*)))
         res)))
+
+(defun set-terminal-mouse-mode (enabled)
+  "Enable or disable SGR-1006 click+wheel mouse reporting on stdout (zero motion tracking)."
+  (fd-write-string 1
+                   (if enabled
+                       (format nil "~C[?1000h~C[?1006h" #\Escape #\Escape)
+                       (format nil "~C[?1006l~C[?1000l" #\Escape #\Escape))))
+
+(defun pointer-speed (&optional val)
+  "Query or set live touchpad/mouse sensitivity multiplier (0.30 .. 3.00) in pointer.conf."
+  (multiple-value-bind (cur-spd cur-tap) (read-pointer-config)
+    (if (null val)
+        cur-spd
+        (multiple-value-bind (new-spd new-tap) (write-pointer-config val cur-tap)
+          (when (and *app* new-spd)
+            (setf (hw-snapshot-pointer-speed (app-hw *app*)) new-spd
+                  (hw-snapshot-pointer-tap (app-hw *app*)) new-tap
+                  (app-last-echo *app*) (format nil "(pointer-speed ~,2F)" new-spd)
+                  (app-dirty *app*) t)
+            (trigger-action-flash *app*))
+          new-spd))))
+
+(defun pointer-tap (&optional (enabled :toggle))
+  "Query, toggle, or set live touchpad tap-to-click in pointer.conf."
+  (multiple-value-bind (cur-spd cur-tap) (read-pointer-config)
+    (let ((target (if (eq enabled :toggle) (not cur-tap) (not (null enabled)))))
+      (multiple-value-bind (new-spd new-tap) (write-pointer-config cur-spd target)
+        (when (and *app* new-spd)
+          (setf (hw-snapshot-pointer-speed (app-hw *app*)) new-spd
+                (hw-snapshot-pointer-tap (app-hw *app*)) new-tap
+                (app-last-echo *app*) (format nil "(pointer-tap ~A)" (if new-tap "on" "off"))
+                (app-dirty *app*) t)
+          (trigger-action-flash *app*))
+        new-tap))))
+
+(defun next-transition-style (cur)
+  (let* ((order '(:wipe :decode :curtain :sweep :off))
+         (pos (or (position cur order) 0)))
+    (nth (mod (1+ pos) (length order)) order)))
+
+(defun set-transition (style)
+  "Set room transition effect (:WIPE, :DECODE, :CURTAIN, :SWEEP, or :OFF)."
+  (when (and *app* (member style '(:wipe :decode :curtain :sweep :off)))
+    (setf (app-transition-style *app*) style
+          (app-last-echo *app*) (format nil "(set-transition ~S)" style)
+          (app-dirty *app*) t)
+    (trigger-action-flash *app*))
+  style)
+
+(defun mouse-mode (&optional (enabled :toggle))
+  "Enable, disable, or toggle SGR-1006 clickable/scrollable mouse mode (Shift+drag always selects natively)."
+  (when *app*
+    (let ((next (if (eq enabled :toggle) (not (app-mouse-enabled *app*)) (not (null enabled)))))
+      (setf (app-mouse-enabled *app*) next
+            (app-last-echo *app*) (format nil "(mouse-mode ~A)" (if next "on" "off"))
+            (app-dirty *app*) t)
+      (when (app-tty-active *app*)
+        (set-terminal-mouse-mode next))
+      (trigger-action-flash *app*)
+      next)))
+
+(defun add-hitbox! (app y x0 x1 action)
+  "Register a clickable horizontal span [X0, X1) on row Y for the current rendered frame."
+  (push (list y x0 x1 action) (app-ui-hitboxes app)))
+
+(defun find-hitbox (app x y)
+  "Find the topmost clickable hitbox covering cell (X, Y)."
+  (dolist (hb (app-ui-hitboxes app) nil)
+    (when (and (= y (first hb))
+               (>= x (second hb))
+               (< x (third hb)))
+      (return (fourth hb)))))
 
 (defun tty-shell ()
   "Suspend cadrlet alt-screen temporarily and launch interactive glish/bash on the real TTY."
@@ -717,7 +797,11 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
               (push-ring (gethash (sy-host-id h) ht) (sy-host-cpu-pct h) 24))))))
 
 (defun switch-room (app target &key remember-return)
-  (let ((changed (not (eq (app-room app) target))))
+  (let* ((changed (not (eq (app-room app) target)))
+         (style (app-transition-style app))
+         (want-fs-fx (and changed (app-tty-active app)
+                          (member style '(:wipe :decode :curtain))))
+         (old-snap (when want-fs-fx (snapshot-grid-cells (app-grid app)))))
     (when (and remember-return changed)
       (setf (app-prev-room app) (app-room app)))
     (when (eq target (app-prev-room app))
@@ -727,44 +811,49 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (app-f12-open app) nil
           (app-screensaver-on app) nil
           (app-dirty app) t)
-    (when (and changed (app-tty-active app))
-      (play-room-sweep (app-grid app) (app-theme app) (symbol-name target))))
-  (let* ((st (app-store app))
-         (a (current-agent app))
-         (g (app-grid app)))
-    (case target
-      (:terminal
-       (when a
-         (setf (app-pan-x app) 0
-               (app-pan-y app) 0)
-         (send-terminal-attach st a (cell-grid-cols g) (max 10 (- (cell-grid-rows g) 3)))))
-      (:transcript
-       (setf (app-tx-follow app) t)
-       (when a
-         (when (agent-unread a)
-           (send-terminal-clear-flags st a))
-         (when (and (store-ws st) (ws-client-connected (store-ws st)))
-           (if (agent-tx-path a)
-               (send-transcript-tail st a)
-               (send-transcript-find st a)))))
-      (:notebook
-       (let ((sy (app-sy app)))
-         (when (and (sy-configured-p sy) (null (sy-store-notes sy)))
-           (multiple-value-bind (notes err) (sy-notes-refresh-store sy)
-             (declare (ignore notes))
-             (setf (app-note-status app)
-                   (if err (format nil "Switchyard: ~A" err) "Switchyard notes synced"))))))
-      (:field
-       (setf (app-hw app) (read-hw-snapshot))
-       (record-hw-sample! app)
-       (let ((sy (app-sy app)))
-         (when (and (sy-configured-p sy) (null (sy-store-quota-sync sy)))
-           (sy-quota-refresh-store sy))))
-      (:yard
-       (let ((sy (app-sy app)))
-         (when (and (sy-configured-p sy) (null (sy-store-last-sync sy)))
-           (when (sy-refresh-store sy)
-             (record-sy-samples! app))))))))
+    (when (and changed (app-tty-active app) (eq style :sweep))
+      (play-room-sweep (app-grid app) (app-theme app) (symbol-name target)))
+    (let* ((st (app-store app))
+           (a (current-agent app))
+           (g (app-grid app)))
+      (case target
+        (:terminal
+         (when a
+           (setf (app-pan-x app) 0
+                 (app-pan-y app) 0)
+           (send-terminal-attach st a (cell-grid-cols g) (max 10 (- (cell-grid-rows g) 3)))))
+        (:transcript
+         (setf (app-tx-follow app) t)
+         (when a
+           (when (agent-unread a)
+             (send-terminal-clear-flags st a))
+           (when (and (store-ws st) (ws-client-connected (store-ws st)))
+             (if (agent-tx-path a)
+                 (send-transcript-tail st a)
+                 (send-transcript-find st a)))))
+        (:notebook
+         (let ((sy (app-sy app)))
+           (when (and (sy-configured-p sy) (null (sy-store-notes sy)))
+             (multiple-value-bind (notes err) (sy-notes-refresh-store sy)
+               (declare (ignore notes))
+               (setf (app-note-status app)
+                     (if err (format nil "Switchyard: ~A" err) "Switchyard notes synced"))))))
+        (:field
+         (setf (app-hw app) (read-hw-snapshot))
+         (record-hw-sample! app)
+         (let ((sy (app-sy app)))
+           (when (and (sy-configured-p sy) (null (sy-store-quota-sync sy)))
+             (sy-quota-refresh-store sy))))
+        (:yard
+         (let ((sy (app-sy app)))
+           (when (and (sy-configured-p sy) (null (sy-store-last-sync sy)))
+             (when (sy-refresh-store sy)
+               (record-sy-samples! app)))))))
+    (when (and want-fs-fx old-snap)
+      (render-app-to-grid app)
+      (let ((new-snap (snapshot-grid-cells (app-grid app))))
+        (play-fullscreen-transition (app-grid app) (app-theme app) style old-snap new-snap (symbol-name target))
+        (setf (app-dirty app) nil)))))
 
 (defun jump-next-blocked (app)
   (sync-globals app)
@@ -872,6 +961,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                   (progn
                     (grid-put g 0 (1+ x) fkey dim bar-bg)
                     (grid-put g 0 (+ x 2 (length fkey)) label dim bar-bg)))
+              (add-hitbox! app 0 x (+ x w) (list :room rid))
               (incf x (1+ w))))))
       ;; Right side: optional TX/RX bus LED + Q:% pill + clock + battery + whisper pill (never overlaps tabs)
       (let* ((bat-str (if (hw-snapshot-bat-pct hw)
@@ -930,7 +1020,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                                   (subseq wstr 0 avail)
                                   wstr))
                        (wx (- sx (length shown) 2)))
-                  (grid-put g 0 wx shown wcol bar-bg +attr-bold+))))))))))
+                  (grid-put g 0 wx shown wcol bar-bg +attr-bold+)
+                  (add-hitbox! app 0 wx (+ wx (length shown)) :whisper))))))))))
 
 (defun render-bottom-bar (app)
   (let* ((g (app-grid app))
@@ -1327,6 +1418,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                                (rbg (if is-cur sel-bg bg))
                                (indent (+ 2 (* 2 (desk-node-depth nd)))))
                           (grid-fill g y 1 (1- split) rbg fg)
+                          (add-hitbox! app y 1 split (list :desk-node ni indent))
                           (case (desk-node-kind nd)
                             (:unread
                              (let ((caret (if (desk-node-collapsed nd) "▸" "▾"))
@@ -1407,6 +1499,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                           (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
                             (grid-fill g y 1 (1- split) rbg fg)
                             (grid-fill g (1+ y) 1 (1- split) rbg dim)
+                            (add-hitbox! app y 1 split (list :desk-agent a))
+                            (add-hitbox! app (1+ y) 1 split (list :desk-agent a))
                             (let ((cx 2))
                               (when (and (app-jump-mode app) (< i (length *jump-chars*)))
                                 (grid-put g y cx (format nil " ~C " (char *jump-chars* i)) tag-fg tag-bg +attr-bold+)
@@ -1475,7 +1569,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                            (grid-fill g ry rx rw obg fg)
                            (grid-put g ry (+ rx 1) (format nil "[~D]" (1+ oi))
                                      (if (zerop oi) cyan amber) obg +attr-bold+)
-                           (grid-put g ry (+ rx 5) opt (if (zerop oi) fg-s fg) obg 0 (- rw 6)))
+                           (grid-put g ry (+ rx 5) opt (if (zerop oi) fg-s fg) obg 0 (- rw 6))
+                           (add-hitbox! app ry rx (+ rx rw) (list :answer oi)))
                          (incf ry 2))))
              (when tui-blocked
                (let* ((dtxt (if (> (length (agent-detail sel)) 0)
@@ -1981,6 +2076,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                                 "[local] cadrlet.md"
                                 (sy-note-title (nth (1- abs-i) notes)))))
                   (grid-fill g y 1 (1- split) rbg fg)
+                  (add-hitbox! app y 1 split (list :note-idx abs-i))
                   (grid-put g y 2 (if is-open "●" (if is-sel "▸" " "))
                             (if is-open green (if is-sel cyan dim)) rbg +attr-bold+)
                   (grid-put g y 4 lbl
@@ -2058,7 +2154,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
       (when (app-hw-load-hist app)
         (grid-put g y 13 (sparkline-string (app-hw-load-hist app) 24) cyan bg 0 (- split 14)))
       (incf y)
-      ;; Power profile selector ([p] cycle, [1/2/3] direct)
+      ;; Power profile selector ([p] cycle, [1/2/3] direct, clickable)
       (let* ((pp (hw-snapshot-power-profile hw))
              (sel-bg (theme-color th :sel)))
         (grid-put g y 2 "Profile:   " dim bg)
@@ -2067,14 +2163,17 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                               (list :balanced "2:BAL"   cyan)
                               (list :turbo    "3:TURBO" amber)))
             (destructuring-bind (k lbl col) spec
-              (let ((act (eq pp k)))
-                (when (< (+ px (length lbl) 2) split)
+              (let ((act (eq pp k))
+                    (pw (+ (length lbl) 2)))
+                (when (< (+ px pw) split)
                   (if act
                       (grid-put g y px (format nil "[~A]" lbl) col sel-bg +attr-bold+)
                       (grid-put g y px (format nil " ~A " lbl) dim bg))
-                  (incf px (+ (length lbl) 3))))))
+                  (add-hitbox! app y px (+ px pw) (list :power k))
+                  (incf px (1+ pw))))))
           (when (< (+ px 4) split)
-            (grid-put g y px "[p]" dim bg))))
+            (grid-put g y px "[p]" dim bg)
+            (add-hitbox! app y px (+ px 3) (list :power :cycle)))))
       (incf y 2)
       (let ((bp (hw-snapshot-bat-pct hw)))
         (grid-put g y 2 (format nil "Battery:   ~A (~A~A)"
@@ -2090,11 +2189,33 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           (grid-put g y 24 (sparkline-string (app-hw-watts-hist app) 18) amber bg 0 (- split 25)))
         (incf y 2))
       (let ((bl (hw-snapshot-backlight-pct hw)))
-        (grid-put g y 2 (format nil "Backlight: ~A   [-]/[+] adjust"
-                                (if bl (format nil "~D%" bl) "n/a"))
+        (grid-put g y 2 (format nil "Backlight: ~4A" (if bl (format nil "~D%" bl) "n/a"))
                   fg bg 0 (- split 3))
+        (grid-put g y 18 "[-]" amber bg +attr-bold+)
+        (add-hitbox! app y 18 21 (list :bright -10))
+        (grid-put g y 22 "[+]" green bg +attr-bold+)
+        (add-hitbox! app y 22 25 (list :bright 10))
         (incf y)
-        (when bl (grid-put g y 2 (ascii-bar bl 28) amber bg))
+        (when bl
+          (grid-put g y 2 (ascii-bar bl 28) amber bg)
+          (add-hitbox! app y 2 30 (list :bright-bar 2 28)))
+        (incf y 2))
+      ;; Live Touchpad / Mouse Sensitivity & Tap-to-Click (libcadrlet_input.so)
+      (let* ((pspd (or (hw-snapshot-pointer-speed hw) 1.0))
+             (ptap (hw-snapshot-pointer-tap hw))
+             (ppct (round (* 100.0 (/ (- pspd 0.30) 2.70)))))
+        (grid-put g y 2 (format nil "Pointer:   ~,2Fx" pspd) fg bg 0 (- split 3))
+        (grid-put g y 18 "[<]" amber bg +attr-bold+)
+        (add-hitbox! app y 18 21 (list :ptr-speed -0.20))
+        (grid-put g y 22 "[>]" green bg +attr-bold+)
+        (add-hitbox! app y 22 25 (list :ptr-speed 0.20))
+        (let ((tlbl (format nil "Tap[T]:~A" (if ptap "ON" "OFF"))))
+          (when (< (+ 27 (length tlbl)) split)
+            (grid-put g y 27 tlbl (if ptap green dim) bg (if ptap +attr-bold+ 0))
+            (add-hitbox! app y 27 (+ 27 (length tlbl)) :ptr-tap)))
+        (incf y)
+        (grid-put g y 2 (ascii-bar ppct 28) cyan bg)
+        (add-hitbox! app y 2 30 (list :ptr-bar 2 28))
         (incf y 2))
       (let* ((mu (hw-snapshot-mem-used-mb hw))
              (mt (max 1 (hw-snapshot-mem-total-mb hw)))
@@ -2103,28 +2224,34 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
         (incf y)
         (grid-put g y 2 (ascii-bar mp 28) cyan bg)
         (incf y 2))
-      (grid-put g y 2 (format nil "zram Swap: ~D / ~D MiB · Heap: ~,1FM"
+      (grid-put g y 2 (format nil "zram: ~D/~DM · Heap: ~,1FM · ~A ~A"
                               (hw-snapshot-swap-used-mb hw) (hw-snapshot-swap-total-mb hw)
-                              (/ (sb-kernel:dynamic-usage) 1048576.0))
-                dim bg 0 (- split 3))
-      (incf y 2)
-      (grid-put g y 2 (format nil "Wi-Fi:     ~A  ~A"
+                              (/ (sb-kernel:dynamic-usage) 1048576.0)
                               (hw-snapshot-wifi-iface hw)
                               (if (hw-snapshot-wifi-dbm hw)
-                                  (format nil "~D dBm" (hw-snapshot-wifi-dbm hw))
+                                  (format nil "~DdBm" (hw-snapshot-wifi-dbm hw))
                                   (if (hw-snapshot-wifi-up hw) "UP" "n/a")))
-                green bg 0 (- split 3))
+                dim bg 0 (- split 3))
       (incf y)
       (when (app-hw-wifi-hist app)
-        (grid-put g y 13 (sparkline-string (app-hw-wifi-hist app) 24) green bg 0 (- split 14)))
-      (incf y 2)
+        (grid-put g y 2 "Wi-Fi:     " dim bg)
+        (grid-put g y 13 (sparkline-string (app-hw-wifi-hist app) 24) green bg 0 (- split 14))
+        (incf y))
       (when (< y (1- rows))
-        (grid-put g y 2 (format nil "Alert Bell [b]: ~A  ·  Saver [S]: ~As"
-                                (if (app-bell-enabled app) "ON" "OFF")
-                                (if (and (app-idle-secs app) (> (app-idle-secs app) 0))
-                                    (format nil "~D" (app-idle-secs app))
-                                    "off"))
-                  dim bg 0 (- split 3))
+        (let* ((m-str (format nil "Mouse[M]:~A" (if (app-mouse-enabled app) "ON" "OFF")))
+               (f-str (format nil "FX[t]:~A" (symbol-name (app-transition-style app))))
+               (b-str (format nil "Bell[b]:~A" (if (app-bell-enabled app) "ON" "OFF")))
+               (mx 2)
+               (fx (+ mx (length m-str) 2))
+               (bx (+ fx (length f-str) 2)))
+          (grid-put g y mx m-str (if (app-mouse-enabled app) green dim) bg (if (app-mouse-enabled app) +attr-bold+ 0))
+          (add-hitbox! app y mx (+ mx (length m-str)) :toggle-mouse)
+          (when (< (+ fx (length f-str)) split)
+            (grid-put g y fx f-str cyan bg +attr-bold+)
+            (add-hitbox! app y fx (+ fx (length f-str)) :cycle-fx))
+          (when (< (+ bx (length b-str)) split)
+            (grid-put g y bx b-str (if (app-bell-enabled app) amber dim) bg)
+            (add-hitbox! app y bx (+ bx (length b-str)) :toggle-bell)))
         (incf y 2))
       ;; Switchyard AI Quotas (GET /api/ai-quota)
       (let* ((sy (app-sy app))
@@ -2139,6 +2266,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                     (format nil "AI QUOTAS (Switchyard)~A [r]"
                             (if qsync (format nil " · ~A" qsync) ""))
                     cyan bg +attr-bold+ (- split 3))
+          (add-hitbox! app y 2 split :refresh-hw)
           (incf y)
           (cond
             ((not (sy-configured-p sy))
@@ -2381,7 +2509,9 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           "  In sidebar: j/k move, Enter open, n create new Switchyard note, r sync"
           ""
           "F6 HW (Hardware Sensors & USB-Serial Field Console):"
-          "  Left pane: live load, CPU temp, BAT0 % & watts, backlight, RAM, zram, Wi-Fi."
+          "  Left pane: live load, CPU temp/MHz, power profile [1/2/3/p], BAT0, backlight,"
+          "  pointer speed [<]/[>] + Tap-to-Click [T], Mouse UI [M] (Shift+drag copies),"
+          "  room transitions [t] (WIPE/DECODE/CURTAIN/SWEEP/OFF), RAM, zram, Wi-Fi, AI Quotas."
           "  [-]/[[] dim backlight 10%   |   [+]/[]] brighten backlight 10%"
           "  Right pane: USB-serial console (/dev/ttyUSB0 @ 115200 8N1) for Sun Ultra 25"
           "  OpenBoot or embedded boards. Press [c] to connect, [d] to disconnect."
@@ -2441,6 +2571,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
             (let* ((is-sel (= i tidx))
                    (rbg (if is-sel sel-bg bg)))
               (grid-fill g y 1 (1- split) rbg fg)
+              (add-hitbox! app y 1 split (list :docs-topic i))
               (grid-put g y 2 (if is-sel "▸" " ") cyan rbg +attr-bold+)
               (grid-put g y 4 (car item) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) (- split 5))))
     (grid-put g (- rows 2) 2 "j/k or 1-7 · Esc/Alt+; back" dim bg 0 (- split 3))
@@ -2580,6 +2711,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                 for rbg = (if is-sel sel-bg bg2) do
                   (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
                     (grid-fill g ry (1+ x0) (- w 2) rbg fg)
+                    (add-hitbox! app ry (1+ x0) (+ x0 w -1) (list :fuzzy-idx abs-i))
                     (grid-put g ry (+ x0 2) glyph scol rbg +attr-bold+)
                     (grid-put g ry (+ x0 4) (agent-harness a) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) 8)
                     (let* ((sp (if (> (length (agent-space-name a)) 0) (agent-space-name a) "-"))
@@ -2679,6 +2811,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                                      ""))
                           (stats (format nil "~A ~A~A" cpu-s mem-s gpu-s)))
                      (grid-fill g y 1 (1- split) rbg fg)
+                     (add-hitbox! app y 1 split (list :sy-host abs-i))
                      (grid-put g y 2 (if fresh "●" "○") (if fresh green dim) rbg)
                      (grid-put g y 4 (sy-host-hostname h) (if is-sel (if focus-h cyan fg-s) fg) rbg
                                (if is-sel +attr-bold+ 0) (max 8 (- split (length stats) 6)))
@@ -2729,6 +2862,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                                       (t dim)))
                            (right-meta (format nil "@~A  ~A" (sy-wl-host-id w) lc)))
                       (grid-fill g y rx rw rbg fg)
+                      (add-hitbox! app y rx (+ rx rw) (list :sy-wl abs-i))
                       (grid-put g y rx dot col rbg +attr-bold+)
                       (grid-put g y (+ rx 2) (sy-wl-name w) (if is-sel (if focus-w cyan fg-s) fg) rbg
                                 (if is-sel +attr-bold+ 0) (max 10 (- rw (length right-meta) 4)))
@@ -3360,8 +3494,9 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
             (:name (setf (app-dlg-name app) (concatenate 'string (app-dlg-name app) (string key)) (app-dirty app) t))
             (:cwd  (setf (app-dlg-cwd app)  (concatenate 'string (app-dlg-cwd app)  (string key)) (app-dirty app) t)))))))))
 
-(defun render-app (app)
+(defun render-app-to-grid (app)
   (sync-globals app)
+  (setf (app-ui-hitboxes app) nil)
   (let* ((g (app-grid app))
          (th (app-theme app)))
     (if (app-screensaver-on app)
@@ -3382,11 +3517,14 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           (when (app-dialog-mode app)
             (render-desk-dialog app))
           (when (app-fuzzy-open app)
-            (render-fuzzy-overlay app))))
-    (let ((ansi (grid-diff-ansi g)))
-      (when (> (length ansi) 0)
-        (fd-write-string 1 ansi)))
-    (setf (app-dirty app) nil)))
+            (render-fuzzy-overlay app))))))
+
+(defun render-app (app)
+  (render-app-to-grid app)
+  (let ((ansi (grid-diff-ansi (app-grid app))))
+    (when (> (length ansi) 0)
+      (fd-write-string 1 ansi)))
+  (setf (app-dirty app) nil))
 
 ;;; ============================================================================
 ;;; Input Handling & Main Event Loop
@@ -3418,6 +3556,16 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
       ((string= lc "theme matrix") (set-theme :matrix) (setf (app-last-echo app) "(set-theme :matrix)") (trigger-action-flash app))
       ((string= lc "theme paper") (set-theme :paper) (setf (app-last-echo app) "(set-theme :paper)") (trigger-action-flash app))
       ((string= lc "theme slate") (set-theme :slate) (setf (app-last-echo app) "(set-theme :slate)") (trigger-action-flash app))
+      ((string= lc "mouse") (mouse-mode :toggle))
+      ((string= lc "mouse on") (mouse-mode t))
+      ((string= lc "mouse off") (mouse-mode nil))
+      ((string= lc "transition wipe") (set-transition :wipe))
+      ((string= lc "transition decode") (set-transition :decode))
+      ((string= lc "transition curtain") (set-transition :curtain))
+      ((string= lc "transition sweep") (set-transition :sweep))
+      ((string= lc "transition off") (set-transition :off))
+      ((and (> (length lc) 8) (string= lc "pointer " :end1 8))
+       (pointer-speed (parse-float-simple (subseq lc 8) 1.0)))
       ((string= lc "reconnect") (attempt-connect app))
       ((string= lc "attach") (attach))
       ((string= lc "sizing") (toggle-sizing app))
@@ -3556,9 +3704,182 @@ on primary-screen sessions (agy, claude, codex, bash)."
         ((and (consp key) (eq (first key) :alt))
          (send-terminal-key st a (string (second key)) "alt"))))))
 
+(defun handle-mouse (app ev)
+  "Handle SGR-1006 mouse click and scroll-wheel events (:mouse button x y action)."
+  (destructuring-bind (tag button x y action) ev
+    (declare (ignore tag))
+    (unless (eq action :press)
+      (return-from handle-mouse))
+    ;; Wake from screensaver on click
+    (when (app-screensaver-on app)
+      (setf (app-screensaver-on app) nil
+            (cell-grid-force-full (app-grid app)) t
+            (app-dirty app) t)
+      (return-from handle-mouse))
+    ;; 1. Scroll wheel (works everywhere!)
+    (when (member button '(:wheel-up :wheel-down))
+      (let ((up (eq button :wheel-up)))
+        (cond
+          ((app-fuzzy-open app)
+           (handle-key app (if up :up :down)))
+          ((eq (app-room app) :terminal)
+           (terminal-scroll-view app (if up 5 -5)))
+          ((eq (app-room app) :desk)
+           (dotimes (i 3) (handle-key app (if up :up :down))))
+          ((eq (app-room app) :transcript)
+           (setf (app-tx-follow app) nil
+                 (app-tx-scroll app) (max 0 (+ (app-tx-scroll app) (if up -4 4)))
+                 (app-dirty app) t))
+          ((eq (app-room app) :listener)
+           (setf (app-repl-scroll app) (max 0 (+ (app-repl-scroll app) (if up 4 -4)))
+                 (app-dirty app) t))
+          ((eq (app-room app) :notebook)
+           (dotimes (i 3) (handle-key app (if up :up :down))))
+          ((eq (app-room app) :field)
+           (setf (app-serial-scroll app) (max 0 (+ (app-serial-scroll app) (if up 4 -4)))
+                 (app-dirty app) t))
+          ((eq (app-room app) :docs)
+           (setf (app-docs-scroll app) (max 0 (+ (app-docs-scroll app) (if up -4 4)))
+                 (app-dirty app) t))
+          ((eq (app-room app) :yard)
+           (handle-key app (if up :up :down)))))
+      (return-from handle-mouse))
+    ;; 2. Right-click in F2 TERM scrollback snaps to live tail
+    (when (and (eq button :right) (eq (app-room app) :terminal))
+      (terminal-scroll-view app 0 :to-tail t)
+      (return-from handle-mouse))
+    (unless (eq button :left)
+      (return-from handle-mouse))
+    ;; 3. Left-click double-click tracking + hitbox dispatch
+    (let* ((now (safe-now-ms))
+           (hit (find-hitbox app x y))
+           (ckey (or hit (list :pos x y)))
+           (dbl (and (equal ckey (app-last-click-key app))
+                     (< (- now (app-last-click-ms app)) 450))))
+      (setf (app-last-click-ms app) now
+            (app-last-click-key app) ckey)
+      ;; Dismiss fuzzy picker or dialog if clicking outside its rows
+      (when (app-fuzzy-open app)
+        (if (and (consp hit) (eq (first hit) :fuzzy-idx))
+            (let* ((idx (second hit))
+                   (same (= idx (app-fuzzy-sel app))))
+              (setf (app-fuzzy-sel app) idx (app-dirty app) t)
+              (when (or dbl same)
+                (handle-key app :enter)))
+            (setf (app-fuzzy-open app) nil (app-dirty app) t))
+        (return-from handle-mouse))
+      (when (app-dialog-mode app)
+        (unless hit
+          (setf (app-dialog-mode app) nil (app-dirty app) t))
+        (return-from handle-mouse))
+      ;; Dispatch registered hitboxes
+      (cond
+        ((null hit)
+         ;; Clicking F2 TERM row 1 while scrolled back snaps to live
+         (when (and (eq (app-room app) :terminal) (= y 1))
+           (terminal-scroll-view app 0 :to-tail t)))
+        ((eq hit :whisper)
+         (cond
+           ((and (app-prev-room app) (member (app-room app) '(:desk :docs)))
+            (return-from-interrupt app))
+           ((> (count-blocked-agents (app-store app)) 0)
+            (jump-next-blocked app))
+           ((unread-agents)
+            (jump-next-unread app))
+           (t (jump-next-blocked app))))
+        ((and (consp hit) (eq (first hit) :room))
+         (switch-room app (second hit)))
+        ((and (consp hit) (eq (first hit) :desk-node))
+         (let* ((ni (second hit))
+                (indent (third hit))
+                (nodes (build-desk-tree app)))
+           (when (and (>= ni 0) (< ni (length nodes)))
+             (let ((nd (aref nodes ni)))
+               (desk-set-cursor-node! app nd)
+               (cond
+                 ((and (eq (desk-node-kind nd) :agent) dbl)
+                  (switch-room app :terminal))
+                 ((and (not (eq (desk-node-kind nd) :agent))
+                       (or dbl (<= x (+ indent 2))))
+                  (if (desk-node-collapsed nd)
+                      (remhash (desk-node-key nd) (app-desk-collapsed app))
+                      (setf (gethash (desk-node-key nd) (app-desk-collapsed app)) t))
+                  (setf (app-dirty app) t)))))))
+        ((and (consp hit) (eq (first hit) :desk-agent))
+         (let ((a (second hit)))
+           (select-agent app a)
+           (when dbl (switch-room app :terminal))))
+        ((and (consp hit) (eq (first hit) :answer))
+         (answer (second hit))
+         (trigger-action-flash app))
+        ((and (consp hit) (eq (first hit) :note-idx))
+         (let* ((idx (second hit))
+                (notes (sy-store-notes (app-sy app))))
+           (setf (app-note-list-idx app) idx
+                 (app-note-focus app) :list
+                 (app-dirty app) t)
+           (if (zerop idx)
+               (progn
+                 (load-notebook app)
+                 (setf (app-note-focus app) :editor (app-dirty app) t))
+               (let ((chosen (nth (1- idx) notes)))
+                 (when chosen (open-sy-note-into-app app (sy-note-id chosen)))))))
+        ((and (consp hit) (eq (first hit) :docs-topic))
+         (setf (app-docs-topic app) (second hit)
+               (app-docs-scroll app) 0
+               (app-dirty app) t))
+        ((and (consp hit) (eq (first hit) :sy-host))
+         (setf (app-sy-pane app) :hosts
+               (app-sy-host-idx app) (second hit)
+               (app-dirty app) t))
+        ((and (consp hit) (eq (first hit) :sy-wl))
+         (setf (app-sy-pane app) :workloads
+               (app-sy-wl-idx app) (second hit)
+               (app-dirty app) t))
+        ((and (consp hit) (eq (first hit) :power))
+         (let ((k (second hit)))
+           (power-profile (if (eq k :cycle)
+                              (next-power-profile (hw-snapshot-power-profile (app-hw app)))
+                              k))))
+        ((and (consp hit) (eq (first hit) :bright))
+         (let ((cur (or (hw-snapshot-backlight-pct (app-hw app)) 50)))
+           (brightness (+ cur (second hit)))))
+        ((and (consp hit) (eq (first hit) :bright-bar))
+         (let* ((bx0 (second hit))
+                (bw (max 1 (third hit)))
+                (pct (max 10 (min 100 (round (* 100.0 (/ (float (1+ (- x bx0))) bw)))))))
+           (brightness pct)))
+        ((and (consp hit) (eq (first hit) :ptr-speed))
+         (let ((cur (or (hw-snapshot-pointer-speed (app-hw app)) 1.0)))
+           (pointer-speed (+ cur (second hit)))))
+        ((and (consp hit) (eq (first hit) :ptr-bar))
+         (let* ((bx0 (second hit))
+                (bw (max 1 (third hit)))
+                (frac (max 0.0 (min 1.0 (/ (float (1+ (- x bx0))) bw))))
+                (spd (+ 0.30 (* frac 2.70))))
+           (pointer-speed spd)))
+        ((eq hit :ptr-tap)
+         (pointer-tap :toggle))
+        ((eq hit :toggle-mouse)
+         (mouse-mode :toggle))
+        ((eq hit :cycle-fx)
+         (set-transition (next-transition-style (app-transition-style app))))
+        ((eq hit :toggle-bell)
+         (setf (app-bell-enabled app) (not (app-bell-enabled app))
+               (app-last-echo app) (format nil "(bell ~A)" (if (app-bell-enabled app) "on" "off"))
+               (app-dirty app) t)
+         (trigger-action-flash app))
+        ((eq hit :refresh-hw)
+         (handle-key app #\r))))))
+
 (defun handle-key (app key)
   (when (app-tty-active app)
     (setf (app-last-input-ms app) (monotonic-ms)))
+
+  ;; 0a. SGR-1006 Mouse events
+  (when (and (consp key) (eq (first key) :mouse))
+    (handle-mouse app key)
+    (return-from handle-key))
 
   ;; 0. Ambient screensaver: [m] toggles Matrix rain / starfield & [F9] cycles theme in-place; any other key wakes!
   (when (app-screensaver-on app)
@@ -4189,7 +4510,18 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ((eql key #\b)
           (setf (app-bell-enabled app) (not (app-bell-enabled app))
                 (app-last-echo app) (format nil "(bell ~A)" (if (app-bell-enabled app) "on" "off"))
-                (app-dirty app) t))
+                (app-dirty app) t)
+          (trigger-action-flash app))
+         ((or (eql key #\<) (eql key #\,))
+          (pointer-speed (- (or (hw-snapshot-pointer-speed (app-hw app)) 1.0) 0.20)))
+         ((or (eql key #\>) (eql key #\.))
+          (pointer-speed (+ (or (hw-snapshot-pointer-speed (app-hw app)) 1.0) 0.20)))
+         ((eql key #\T)
+          (pointer-tap :toggle))
+         ((eql key #\M)
+          (mouse-mode :toggle))
+         ((eql key #\t)
+          (set-transition (next-transition-style (app-transition-style app))))
          ((or (eql key #\-) (eql key #\[))
           (let ((cur (or (hw-snapshot-backlight-pct (app-hw app)) 50)))
             (brightness (- cur 10))))
@@ -4239,8 +4571,10 @@ on primary-screen sessions (agy, claude, codex, bash)."
         (raw-ok (zerop (%cadrlet-tty-enter-raw 0))))
     (unwind-protect
          (progn
-           ;; Enter alternate screen buffer
+           ;; Enter alternate screen buffer + SGR-1006 click/wheel mouse mode
            (fd-write-string 1 (format nil "~C[?1049h~C[2J" #\Escape #\Escape))
+           (when (app-mouse-enabled app)
+             (set-terminal-mouse-mode t))
            (load-notebook app)
            (let ((now (monotonic-ms)))
              (setf (app-tty-active app) t
@@ -4273,6 +4607,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
              ;; Ctrl+O full-TTY interactive shell escape (for vim, htop, doas, ssh)
              (when (app-want-tty-shell app)
                (setf (app-want-tty-shell app) nil)
+               (set-terminal-mouse-mode nil)
                (fd-write-string 1 (format nil "~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape))
                (when raw-ok (%cadrlet-tty-leave-raw 0))
                (let ((sh (find-interactive-shell-bin)))
@@ -4281,6 +4616,8 @@ on primary-screen sessions (agy, claude, codex, bash)."
                    (sb-ext:run-program sh '("-l") :input t :output t :error t :wait t)))
                (setf raw-ok (zerop (%cadrlet-tty-enter-raw 0)))
                (fd-write-string 1 (format nil "~C[?1049h~C[2J" #\Escape #\Escape))
+               (when (app-mouse-enabled app)
+                 (set-terminal-mouse-mode t))
                (multiple-value-bind (r c) (tty-size 1)
                  (setf (app-grid app) (make-grid c r)))
                (glish-sync-cwd!)
@@ -4415,5 +4752,6 @@ on primary-screen sessions (agy, claude, codex, bash)."
       ;; Always restore terminal cleanly
       (when (>= (app-serial-fd app) 0) (%cadrlet-close-fd (app-serial-fd app)))
       (when (store-ws (app-store app)) (ws-close (store-ws (app-store app))))
+      (set-terminal-mouse-mode nil)
       (fd-write-string 1 (format nil "~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape))
       (when raw-ok (%cadrlet-tty-leave-raw 0)))))

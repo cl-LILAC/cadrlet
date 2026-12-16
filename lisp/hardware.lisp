@@ -25,7 +25,9 @@
   (load-1m "0.00" :type string)
   (wifi-iface "wlan0" :type string)
   (wifi-up nil)
-  (wifi-dbm nil))
+  (wifi-dbm nil)
+  (pointer-speed 1.0)
+  (pointer-tap t))
 
 (defun read-file-line (path)
   (ignore-errors
@@ -45,7 +47,8 @@
     (when (probe-file (concatenate 'string p "/max_brightness"))
       (return p))))
 
-(declaim (ftype (function (t) t) split-whitespace))
+(declaim (ftype (function (t) t) split-whitespace)
+         (ftype (function (&optional t) (values t t)) read-pointer-config))
 
 (defun read-hw-snapshot ()
   (let ((hw (make-hw-snapshot)))
@@ -133,6 +136,10 @@
               ((and maxf (<= maxf 1200000)) :balanced)
               (maxf :turbo)
               (t nil))))
+    ;; Pointer sensitivity & tap-to-click config (~/.config/cadrlet/pointer.conf)
+    (multiple-value-bind (spd tap) (read-pointer-config)
+      (setf (hw-snapshot-pointer-speed hw) spd
+            (hw-snapshot-pointer-tap hw) tap))
     ;; Wi-Fi RSSI (/proc/net/wireless)
     (ignore-errors
       (with-open-file (in "/proc/net/wireless" :direction :input :if-does-not-exist nil)
@@ -179,6 +186,56 @@
                 clamped)
             (error () nil)))
         nil)))
+
+(defun default-pointer-config-path ()
+  (or (sb-ext:posix-getenv "CADRLET_POINTER_CONF")
+      (let ((home (or (sb-ext:posix-getenv "HOME") "/tmp")))
+        (concatenate 'string (string-right-trim "/" home) "/.config/cadrlet/pointer.conf"))))
+
+(defun parse-float-simple (s &optional (default 1.0))
+  "Parse a simple decimal float like \"1.40\" safely without invoking the Lisp reader."
+  (let* ((trimmed (string-trim '(#\Space #\Tab #\Return #\Newline) (or s "")))
+         (dot (position #\. trimmed)))
+    (handler-case
+        (if dot
+            (let* ((int-part (if (zerop dot) 0 (parse-integer trimmed :end dot)))
+                   (frac-str (subseq trimmed (1+ dot)))
+                   (flen (length frac-str))
+                   (frac-part (if (zerop flen) 0 (parse-integer frac-str))))
+              (float (+ int-part (/ frac-part (expt 10.0 flen)))))
+            (float (parse-integer trimmed)))
+      (error () default))))
+
+(defun read-pointer-config (&optional (path (default-pointer-config-path)))
+  "Return (values speed tap-enabled) from pointer.conf."
+  (let ((speed 1.0)
+        (tap t))
+    (ignore-errors
+      (with-open-file (in path :direction :input :if-does-not-exist nil)
+        (when in
+          (loop for ln = (read-line in nil nil) while ln do
+            (let ((s (string-trim '(#\Space #\Tab #\Return #\Newline) ln)))
+              (cond
+                ((and (>= (length s) 6) (string= s "speed=" :end1 6))
+                 (let ((v (parse-float-simple (subseq s 6) 1.0)))
+                   (setf speed (max 0.30 (min 3.00 v)))))
+                ((and (>= (length s) 4) (string= s "tap=" :end1 4))
+                 (setf tap (not (string= (subseq s 4) "0"))))))))))
+    (values speed tap)))
+
+(defun write-pointer-config (speed tap &optional (path (default-pointer-config-path)))
+  "Atomically write pointer sensitivity & tap-to-click config for libcadrlet_input.so."
+  (let* ((clamped (/ (round (* (max 0.30 (min 3.00 (float speed))) 100.0)) 100.0))
+         (tap-i (if tap 1 0))
+         (tmp (concatenate 'string path ".tmp")))
+    (handler-case
+        (progn
+          (ensure-directories-exist path)
+          (with-open-file (out tmp :direction :output :if-exists :supersede)
+            (format out "speed=~,2F~%tap=~D~%" clamped tap-i))
+          (rename-file tmp path)
+          (values clamped (not (null tap))))
+      (error () (values nil nil)))))
 
 (defun set-hardware-power-profile (mode)
   "Apply Eee PC power profile (:COOL, :BALANCED, or :TURBO) via /usr/local/sbin/cadrlet-power-tune."

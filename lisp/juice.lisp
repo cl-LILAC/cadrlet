@@ -182,6 +182,135 @@
                 (when (> (length ansi) 0) (fd-write-string 1 ansi)))
               (poll-fds '(0) 16)))))
 
+;;; ---- Fullscreen Cyberdeck Room Transitions (:wipe / :decode / :curtain) ----
+
+(defun snapshot-grid-cells (g)
+  "Snapshot grid G's current cell arrays as a 4-element vector (chars fgs bgs attrs)."
+  (vector (copy-seq (cell-grid-chars g))
+          (copy-seq (cell-grid-fgs g))
+          (copy-seq (cell-grid-bgs g))
+          (copy-seq (cell-grid-attrs g))))
+
+(defun restore-grid-cells (g snap)
+  "Restore grid G's current cell arrays from SNAP."
+  (replace (cell-grid-chars g) (aref snap 0))
+  (replace (cell-grid-fgs g)   (aref snap 1))
+  (replace (cell-grid-bgs g)   (aref snap 2))
+  (replace (cell-grid-attrs g) (aref snap 3))
+  g)
+
+(defun copy-grid-row-from-snap (g y snap)
+  "Copy row Y from SNAP into grid G (0-alloc)."
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum y))
+  (let* ((cols (cell-grid-cols g))
+         (start (the fixnum (* y cols)))
+         (end (the fixnum (+ start cols))))
+    (declare (type fixnum cols start end))
+    (replace (the (simple-array character (*)) (cell-grid-chars g))
+             (the (simple-array character (*)) (aref snap 0))
+             :start1 start :end1 end :start2 start :end2 end)
+    (replace (the (simple-array (unsigned-byte 32) (*)) (cell-grid-fgs g))
+             (the (simple-array (unsigned-byte 32) (*)) (aref snap 1))
+             :start1 start :end1 end :start2 start :end2 end)
+    (replace (the (simple-array (unsigned-byte 32) (*)) (cell-grid-bgs g))
+             (the (simple-array (unsigned-byte 32) (*)) (aref snap 2))
+             :start1 start :end1 end :start2 start :end2 end)
+    (replace (the (simple-array (unsigned-byte 8) (*)) (cell-grid-attrs g))
+             (the (simple-array (unsigned-byte 8) (*)) (aref snap 3))
+             :start1 start :end1 end :start2 start :end2 end)))
+
+(defun play-fullscreen-transition (grid theme style old-snap new-snap &optional room-label)
+  "Play a crisp 4-frame (~95ms) fullscreen transition from OLD-SNAP to NEW-SNAP.
+STYLE: :wipe (CRT phosphor scanline wipe), :decode (Matrix glyph dissolve), :curtain (CRT iris).
+Aborts immediately on any incoming keystroke so fast keyboard navigation never lags."
+  (let* ((cols (cell-grid-cols grid))
+         (rows (cell-grid-rows grid))
+         (bg (theme-color theme :bg))
+         (cyan (theme-color theme :cyan))
+         (amber (theme-color theme :amber))
+         (green (theme-color theme :green))
+         (fg-s (theme-color theme :fg-strong))
+         (lbl (or room-label "ROOM"))
+         (tag (format nil " ◈ ~A · SYNC " lbl))
+         (saved-vis (cell-grid-cursor-visible grid))
+         (gstr *decode-hex-glyphs*)
+         (glen (length gstr)))
+    (setf (cell-grid-cursor-visible grid) nil)
+    (flet ((flush ()
+             (let ((ansi (grid-diff-ansi grid)))
+               (when (> (length ansi) 0) (fd-write-string 1 ansi)))))
+      (case style
+        (:wipe
+         ;; Start from old frame with new top/bottom chrome, sweep a blazing scanline top -> bottom
+         (restore-grid-cells grid old-snap)
+         (copy-grid-row-from-snap grid 0 new-snap)
+         (copy-grid-row-from-snap grid (1- rows) new-snap)
+         (let ((prev-by 1))
+           (loop for step from 1 to 4 do
+             (let ((by (min (- rows 2) (max 1 (round (* (- rows 2) (/ step 4.2)))))))
+               (loop for y from prev-by below by do
+                 (copy-grid-row-from-snap grid y new-snap))
+               (grid-hline grid by 0 cols (if (evenp step) cyan amber) bg #\━)
+               (let ((tx (max 2 (floor (- cols (length tag)) 2))))
+                 (grid-put grid by tx tag fg-s bg +attr-bold+ (- cols tx)))
+               (when (< (1+ by) (1- rows))
+                 (grid-hline grid (1+ by) 0 cols green bg #\─))
+               (flush)
+               (setf prev-by by)
+               (when (crt-sleep-or-key 20) (return))))))
+        (:curtain
+         ;; Horizontal CRT iris expanding outward from center row
+         (restore-grid-cells grid old-snap)
+         (copy-grid-row-from-snap grid 0 new-snap)
+         (copy-grid-row-from-snap grid (1- rows) new-snap)
+         (let ((mid (floor rows 2)))
+           (loop for step from 1 to 4 do
+             (let* ((hh (max 1 (round (* (floor (- rows 2) 2) (/ step 4.0)))))
+                    (top-y (max 1 (- mid hh)))
+                    (bot-y (min (- rows 2) (+ mid hh))))
+               (loop for y from (1+ top-y) below bot-y do
+                 (copy-grid-row-from-snap grid y new-snap))
+               (grid-hline grid top-y 0 cols cyan bg #\━)
+               (grid-hline grid bot-y 0 cols cyan bg #\━)
+               (when (= step 1)
+                 (let ((tx (max 2 (floor (- cols (length tag)) 2))))
+                   (grid-put grid top-y tx tag fg-s bg +attr-bold+ (- cols tx))))
+               (flush)
+               (when (crt-sleep-or-key 20) (return))))))
+        (:decode
+         ;; 3-frame Matrix phosphor glyph dissolve across all non-space cells of the new room
+         (restore-grid-cells grid new-snap)
+         (let ((chars (cell-grid-chars grid))
+               (fgs   (cell-grid-fgs grid))
+               (attrs (cell-grid-attrs grid))
+               (nchars (aref new-snap 0))
+               (nfgs   (aref new-snap 1))
+               (nattrs (aref new-snap 3)))
+           (loop for step from 0 below 3 do
+             (loop for y from 1 below (1- rows)
+                   for base = (* y cols) do
+                     (loop for x below cols
+                           for idx = (+ base x)
+                           for ch = (aref nchars idx) do
+                             (when (and (char/= ch #\Space) (char/= ch #\─) (char/= ch #\│))
+                               (let ((bucket (mod (+ (* y 13) (* x 7)) 3)))
+                                 (if (>= bucket step)
+                                     (setf (aref chars idx)
+                                           (char gstr (mod (+ idx (* step 11)) glen))
+                                           (aref fgs idx) (if (= bucket step) cyan green)
+                                           (aref attrs idx) +attr-bold+)
+                                     (setf (aref chars idx) ch
+                                           (aref fgs idx) (aref nfgs idx)
+                                           (aref attrs idx) (aref nattrs idx)))))))
+             (flush)
+             (when (crt-sleep-or-key 24) (return)))))
+        (t nil))
+      ;; Always finish cleanly on the exact target frame
+      (restore-grid-cells grid new-snap)
+      (setf (cell-grid-cursor-visible grid) saved-vis)
+      (flush))))
+
 ;;; ---- Big 5-Row Block Digit Font & Idle Fleet Constellation Saver -----------
 
 (defparameter *big-digits*

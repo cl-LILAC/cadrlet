@@ -477,6 +477,28 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
          (#\F :end)
          (#\Z :shift-tab)
          (#\P :f1) (#\Q :f2) (#\R :f3) (#\S :f4)
+         ((#\M #\m)
+          ;; SGR-1006 mouse event: ESC [ < btn ; col ; row M/m
+          (if (and (> (length params-str) 1) (char= (char params-str 0) #\<))
+              (let* ((s1 (position #\; params-str :start 1))
+                     (s2 (and s1 (position #\; params-str :start (1+ s1)))))
+                (if (and s1 s2)
+                    (let* ((btn (or (ignore-errors (parse-integer params-str :start 1 :end s1)) 0))
+                           (col (or (ignore-errors (parse-integer params-str :start (1+ s1) :end s2)) 1))
+                           (row (or (ignore-errors (parse-integer params-str :start (1+ s2))) 1))
+                           (x (max 0 (1- col)))
+                           (y (max 0 (1- row)))
+                           (action (if (char= final #\M) :press :release))
+                           (button (cond
+                                     ((logtest btn 64) (if (logtest btn 1) :wheel-down :wheel-up))
+                                     ((logtest btn 32) :drag)
+                                     ((= (logand btn 3) 0) :left)
+                                     ((= (logand btn 3) 1) :middle)
+                                     ((= (logand btn 3) 2) :right)
+                                     (t :other))))
+                      (list :mouse button x y action))
+                    (list :csi params-str final)))
+              (list :csi params-str final)))
          (#\~
           (let ((code (or (ignore-errors
                             (parse-integer params-str :junk-allowed t))

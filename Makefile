@@ -6,6 +6,7 @@ GLISH_DIR ?= $(abspath ../glish)
 HAS_GLISH := $(wildcard $(GLISH_DIR)/glish.asd)
 
 SHIM := build/libcadrlet_tty.so
+INPUT_SHIM := build/libcadrlet_input.so
 BIN := build/cadrlet
 
 LISP_SRCS := \
@@ -32,7 +33,11 @@ $(SHIM): c/cadrlet_tty.c c/cadrlet_tty.h
 	@mkdir -p build
 	$(CC) $(CFLAGS) -shared -o $@ c/cadrlet_tty.c
 
-shim: $(SHIM)
+$(INPUT_SHIM): c/cadrlet_input.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) -shared -o $@ c/cadrlet_input.c -ldl
+
+shim: $(SHIM) $(INPUT_SHIM)
 
 test: $(SHIM)
 	CADRLET_SHIM=$(CURDIR)/$(SHIM) GLISH_SHIM_PATH=$(GLISH_DIR)/build/libglish_spawn.so \
@@ -63,6 +68,7 @@ build-alpine-x86:
 		apk add --no-cache gcc musl-dev sbcl >/dev/null; \
 		cd /src; \
 		gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -o build/alpine-x86/libcadrlet_tty.so c/cadrlet_tty.c; \
+		gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -o build/alpine-x86/libcadrlet_input.so c/cadrlet_input.c; \
 		if [ -f /glish/c/glish_spawn.c ]; then \
 			gcc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fPIC -shared -o /tmp/libglish_spawn.so /glish/c/glish_spawn.c; \
 			cp /tmp/libglish_spawn.so build/alpine-x86/libglish_spawn.so; \
