@@ -2,30 +2,56 @@
 
 > Part of the **[LILAC](https://github.com/cl-LILAC)** (*Lisp-Integrated Linux Architecture & Core*) ecosystem alongside [generix](https://github.com/cl-LILAC/generix), [glish](https://github.com/cl-LILAC/glish), [lilac-init](https://github.com/cl-LILAC/lilac-init), and [lilac-os](https://github.com/cl-LILAC/lilac-os).
 
-`cadrlet` is a console-only **Common Lisp computing environment** built on SBCL for reviving low-RAM 32-bit netbooks (specifically the **Asus Eee PC 900A**) as a calm, tactile, distraction-free cyberdeck and network cockpit for [`side2d`](https://github.com/esko997/side2) agent fleets.
+`cadrlet` is a console-only **Common Lisp computing environment** built on SBCL for turning low-RAM 32-bit netbooks (specifically the **Asus Eee PC 900A** — Atom N270, 1 GB RAM, 1024×600 8.9" matte LCD) into a fast, tactile, distraction-free cyberdeck and network cockpit for [`side2d`](https://github.com/esko997/side2) agent fleets. It also runs natively in any 24-bit TrueColor terminal emulator on `x86_64` Linux.
 
-No X11, no Wayland, no browser, no Electron — just a single persistent SBCL image painting a crisp **128×37** character grid on a minimal 32-bit Alpine Linux console.
+A single persistent compressed SBCL image (`~12 MiB` on Alpine `x86`, with embedded [`glish`](https://github.com/cl-LILAC/glish)) paints a crisp **128×35** TrueColor character grid with sub-millisecond ANSI diffs and `2000 ms` idle deep sleep.
 
-## Design Pillars
+## Highlights
 
-- **100% Native `side2d` Network Cockpit:** Speaks `side2.phone.v1` (UTF-8 JSON over RFC 6455 WebSocket via `side2ctl ws-serve` over Tailscale or SSH tunnel). Zero local VT100 emulation (`side2d` runs Ghostty VT on the host and streams styled `runs` diffs), zero Kitty keyboard friction (`terminal.key` is encoded server-side), and zero heavy CFFI/TLS dependencies.
-- **Text-Mode Presentations & Live Objects:** Every visible agent, space, `side2_ask_user` prompt, transcript turn, note, and hardware sensor is a live CLOS object in one inspectable SBCL world — addressable by 1–2 letter Vimium-style jump labels or from the always-ready bottom `glish`/Lisp interactor.
-- **Visual Calm on 8.9" (1024×600):** Borderless/hairline zones, signal-only color semantics, max 2 panes at once, `Generix CADR Mono` typography via `kmscon`, and instant switching between Daylight (Warm Paper) and Night (Amber Phosphor / Muted Slate) themes.
-- **Interrupt-and-Return Ergonomics:** A 1-line whisper bar surfaces blocked agents while you read or write; one keypress answers a `side2_ask_user` prompt and bounces you straight back to your exact cursor position.
-- **Built for the 900A's Keyboard & 1 GB RAM:** Single-key navigation everywhere outside raw terminal passthrough, full key passthrough inside attached terminals (only `F1`–`F6` / `F12` intercepted), and a single pre-dumped compressed SBCL core (`--dynamic-space-size 96`) on Alpine `x86`.
+- **100% Native `side2d` Network Cockpit (`side2.phone.v1`):** Pure Common Lisp RFC 6455 WebSocket client + pure-CL SHA-1/Base64/JSON talking to `side2ctl ws-serve` over Tailscale or SSH tunnel. Zero local VT100 emulation (`side2d` runs Ghostty VT on the host and streams styled `runs`), server-side Kitty keyboard encoding (`terminal.key`), primary-screen `terminal.scrollback` viewer (`PgUp`/`PgDn`, `Shift+Up/Down`, mouse wheel), wake-aware S3 auto-reconnect, and 4-level collapsible Fleet Tree (`Host → Space → Tab → Agent/Shell`) with `[f]` Recently Active filter, `λ UNREAD` sync, and Add (`n`) / Rename (`R`) / Delete (`d`) modals.
+- **Embedded `F4 GLISH` + Live SBCL CLOS World:** Run POSIX pipelines (`ls | grep foo`), inline Lisp interpolation (`echo ,(+ 40 2)`), inspect/script live `*hosts*`/`*agents*`/`*inbox*`/`*current*` CLOS objects, or hit `Ctrl+O` to drop to a full-TTY interactive `glish -l` shell for `vim`/`htop`/`ssh`.
+- **Direct Switchyard & Generix Integration:** `F10 YARD` fleet model board (hosts, CPU/RAM/GPU VRAM, workloads, SQLite device locks), `F5 NOTE` direct Switchyard `/api/notes` editor (SilverBullet-backed with CAS conflict protection + offline local fallback), Switchyard AI Quotas (`/api/ai-quota`) in `F6 HW` and Row 0, and restricted Lisp-to-Lisp bridge to remote Generix (`(gx-eval)`, `(gx-status)`, `(gx-windows)`, `(gx-notify)`).
+- **Cyberdeck Juice & Zero-Waste Performance:**
+  - **4 Themes (`F9` crossfade):** *Amber Phosphor* (`:amber`), *Phosphor Matrix* (`:matrix`), *Warm Paper* (`:paper`), and *Muted Slate* (`:slate`).
+  - **Fullscreen Room Transitions (`t` in `F6 HW`):** key-abortable CRT scanline `:wipe` (default), Matrix `:decode` dissolve, `:curtain` iris, `:sweep` hairline, or `:off`.
+  - **Matrix Digital Rain + Fleet Constellation Screensaver (`S` or idle):** press `m` to toggle Matrix Rain ↔ Starfield or `F9` to switch themes in-place.
+  - **Double-Line Cyberdeck Modals (`╔═══╗` + drop shadow), Row-0 WS `▸◂` TX/RX Bus LED, and Bottom `λ>` Action Flash.**
+  - **Zero-alloc hot paths:** `0.05–0.06 ms/frame` on `128×35` `F2 TERM` run-paint + ANSI diff, empty-diff `""` short-circuit (`0` terminal bytes emitted when idle), and adaptive `2000 ms` `poll(2)` deep sleep.
+- **SGR-1006 Clickable & Scrollable UI + Live Touchpad Sensitivity:** Click room tabs, whisper pills, Desk tree rows/carets, question options, `F5` notes, `F6` hardware sliders/toggles, `F7` doc chapters, `F10` hosts/workloads, and `/` fuzzy matches — with scroll wheel everywhere and `Shift+drag` always preserving native `foot` copy/paste (plus `M` toggle). On the Eee PC, `libcadrlet_input.so` preloaded on `cage` provides live pointer sensitivity (`0.30×–8.00×`) and tap-to-click (`T`) without restarting the compositor.
+- **Eee PC 900A Hardware & Boot Stack:** Minimal 32-bit Alpine Linux `x86` (`sys` install, `noatime`, `tmpfs` `/tmp` & `/var/log`, `zram` swap), PAM-backed `greetd` login (`cadrlet --greeter`) in `cage` (Pixman) + fullscreen `foot -F`, `CapsLock → Left Ctrl`, interactive power profiles (`1:COOL` 800 MHz + SHE `0x302` / `2:BAL` / `3:TURBO`), backlight udev permissions (`-`/`+`), and BusyBox `acpid` lid + power-button S3 sleep.
 
-## Documentation & Mockups
-
-- **[`docs/DESIGN.md`](docs/DESIGN.md)** — Full hardware target, OS substrate, protocol architecture, visual system, room specifications, keyboard model, and phased roadmap.
-- **`mockups/`** — Interactive 1024×600 Eee PC 900A console simulator (`mockups/cadrlet-simulator.html`) and terminal-runnable 128×37 ANSI preview script (`mockups/ansi-preview.py`).
-
-## Rooms (`F1`–`F6`)
+## Rooms (`F1`–`F7`, `F10` · or `Alt+1`..`7`, `Alt+0`)
 
 | Key | Room | Purpose |
 |---|---|---|
-| `F1` | **Desk** | Fleet & Attention Inbox (`side2` spaces/agents, pending `side2_ask_user` prompts, live preview) |
-| `F2` | **Terminal** | Attached live `side2` terminal (`desktop-primary` auto-panning or `follow-active` resize) |
-| `F3` | **Transcript** | Clean 128-column reflowed `transcript.tail` reader for long agent output |
-| `F4` | **Listener** | Live SBCL / `glish` REPL & CLOS object inspector over connected hosts and local state |
-| `F5` | **Notebook** | Distraction-free offline-first Markdown scratchpad (syncs to SilverBullet/git when online) |
-| `F6` | **Field** | Hardware status (battery, backlight, Wi-Fi, Tailscale, suspend) & USB-serial console |
+| `F1` | **Desk** | 4-level Fleet Tree (`Host→Space→Tab→Agent`), `[f]` Recently Active filter, `▲ ASK` question answering, `λ UNREAD`, `n`/`R`/`d` Add/Rename/Delete |
+| `F2` | **Term** | Live attached `side2` terminal (`F8` flips `desktop-primary` ↔ `follow-active`), `PgUp`/`Shift+↑`/wheel `terminal.scrollback` & alt-screen scrolling |
+| `F3` | **Log** | 128-column word-wrapped `transcript.tail` reader with collapsible tool calls and turn jumping (`n`/`p`) |
+| `F4` | **Glish** | Embedded `glish` POSIX+Lisp shell & live SBCL CLOS object inspector (`Ctrl+O` full-TTY `glish -l`) |
+| `F5` | **Note** | Direct Switchyard Notes (SilverBullet) + offline `~/notes/cadrlet.md` scratchpad |
+| `F6` | **HW** | CPU temp/MHz, Power Profiles (`1`/`2`/`3`/`p`), BAT0 watts/sparkline, Backlight (`-`/`+`), Pointer Speed (`<`/`>` `0.30×–8.00×`) & Tap (`T`), Mouse UI (`M`), Room FX (`t`), Switchyard AI Quotas, & USB-Serial console |
+| `F7` | **Docs** | Built-in interactive manual (press `?` anywhere for context-sensitive help) |
+| `F10` | **Yard** | Switchyard Fleet Model Board (hosts, CPU/RAM/GPU VRAM, workloads, SQLite device locks) |
+
+## Quick Build & Run
+
+```sh
+# Build C shims (libcadrlet_tty.so + libcadrlet_input.so) and run all 256 tests
+make shim && make test
+
+# Build native x86_64 standalone SBCL executable (build/cadrlet)
+make build-image
+
+# Build 32-bit Alpine x86 binary + musl shims via podman (--arch 386)
+make build-alpine-x86
+
+# Run locally in any TrueColor terminal (demo mode or live side2ctl ws-serve)
+./build/cadrlet --demo --theme matrix
+./build/cadrlet --url ws://HOST:8782/v1 --token-file ~/.config/side2/phone_token
+```
+
+## Documentation & Mockups
+
+- **[`docs/DESIGN.md`](docs/DESIGN.md)** — Full hardware target, deployed Alpine `x86` + `greetd`/`cage`/`foot` stack, protocol & performance architecture, visual/juice system, mouse/input shim, and room specifications.
+- **`F7 DOCS`** — Always-available built-in manual inside `cadrlet` itself.
+- **`mockups/`** — Early interactive 1024×600 Eee PC 900A simulator (`mockups/cadrlet-simulator.html`) and terminal ANSI preview (`mockups/ansi-preview.py`).
