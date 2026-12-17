@@ -1473,7 +1473,34 @@
                                 (cl-side2:mock-transport-sent-messages tr)))
              (tail-req (find "terminal.scrollback" tail-msgs :key (lambda (m) (jget m "type")) :test #'string= :from-end t)))
         (check "v2-scrollback-tail-fetch-emitted"
-               (and tail-req (eql (jget tail-req "start_row") 400)))))))
+               (and tail-req (eql (jget tail-req "start_row") 400)))))
+    ;; Regression test: side2.v2 terminal.key must encode Ghostty integer key & mods (never string names)
+    (cl-side2:mock-transport-clear-sent tr)
+    (send-terminal-key st a1 "Backspace")
+    (send-terminal-key st a1 "Left")
+    (send-terminal-key st a1 "Right")
+    (send-terminal-key st a1 "Up")
+    (send-terminal-key st a1 "Down")
+    (send-terminal-key st a1 "Enter")
+    (send-terminal-key st a1 "Escape")
+    (send-terminal-key st a1 "Tab" "shift")
+    (send-terminal-key st a1 "c" "ctrl")
+    (send-terminal-key st a1 "b" "alt")
+    (let* ((kms (mapcar (lambda (p) (json-parse (cdr p)))
+                        (cl-side2:mock-transport-sent-messages tr)))
+           (keys (mapcar (lambda (m) (list (jget m "key") (jget m "mods") (jget m "action") (jget m "utf8"))) kms)))
+      (check "v2-terminal-key-ghostty-enums"
+             (equal keys
+                    '((53 0 1 "")    ; Backspace
+                      (76 0 1 "")    ; Left
+                      (77 0 1 "")    ; Right
+                      (78 0 1 "")    ; Up
+                      (75 0 1 "")    ; Down
+                      (58 0 1 "")    ; Enter
+                      (120 0 1 "")   ; Escape
+                      (64 1 1 "")    ; Shift+Tab
+                      (22 2 1 "c")   ; Ctrl+c
+                      (21 4 1 "b"))))))) ; Alt+b
 
 ;; 6m. End-to-end C-shim ws-connect multi-endpoint fallback (dead port -> live v2 loopback + Bearer header)
 (ensure-tty-shim)

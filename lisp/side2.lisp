@@ -1260,8 +1260,19 @@ Returns (values event-kind rpc-error-p)."
 (defun send-terminal-key (store agent key-name &optional mods)
   (when agent
     (touch-agent-activity! agent)
-    (let ((fields (list "session_id" (%wire-id store (agent-session-id agent)) "key" key-name)))
-      (when mods (setf fields (append fields (list "mods" mods))))
+    (let ((fields
+            (if (eq (store-protocol store) :v2)
+                (let ((mod-bits (cl-side2:encode-ghostty-mods mods)))
+                  (multiple-value-bind (kcode kutf8) (cl-side2:encode-ghostty-key key-name mod-bits)
+                    (list "session_id" (%wire-id store (agent-session-id agent))
+                          "key" kcode
+                          "action" 1
+                          "mods" mod-bits
+                          "utf8" kutf8)))
+                (let ((base (list "session_id" (%wire-id store (agent-session-id agent))
+                                  "key" key-name)))
+                  (when mods (setf base (append base (list "mods" mods))))
+                  base))))
       (when (store-is-fleet store)
         (setf fields (append fields (list "host" (agent-host agent)))))
       (send-side2-req store "terminal.key" fields))))
