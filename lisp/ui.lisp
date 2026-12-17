@@ -91,7 +91,6 @@
    ;; F6 Field hardware + serial
    (hw               :initform (make-hw-snapshot) :accessor app-hw)
    (last-hw-ms       :initform 0     :accessor app-last-hw-ms)
-   (last-ping-ms     :initform 0     :accessor app-last-ping-ms)
    (last-wall-sec    :initform (get-universal-time) :accessor app-last-wall-sec)
    (next-reconnect-ms :initform 0    :accessor app-next-reconnect-ms)
    (reattach-on-welcome :initform nil :accessor app-reattach-on-welcome)
@@ -5563,8 +5562,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                    (app-hw app) (read-hw-snapshot)
                    (app-last-hw-ms app) now
                    (app-last-anim-ms app) now
-                   (app-last-input-ms app) now
-                   (app-last-ping-ms app) now))
+                   (app-last-input-ms app) now))
            (record-hw-sample! app)
            (unless (app-no-intro app)
              (let ((hw (app-hw app))
@@ -5616,8 +5614,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
              (let* ((ws (store-ws (app-store app)))
                     (ws-fd (if (and ws (ws-client-connected ws)) (ws-client-fd ws) -1))
                     (ser-fd (app-serial-fd app))
-                    (timeout-ms (compute-poll-timeout-ms app))
-                    (revs (poll-fds (list 0 sig-fd ws-fd ser-fd) timeout-ms)))
+                    (timeout-ms (ws-wait-ms ws (compute-poll-timeout-ms app)))
+                    (write-fd (if (and ws (ws-client-stream ws)
+                                       (cl-side2:transport-wants-write-p (ws-client-stream ws)))
+                                  ws-fd -1))
+                    (revs (poll-fds (list 0 sig-fd ws-fd ser-fd) timeout-ms write-fd)))
                ;; 0: stdin
                (when (logtest (aref revs 0) +poll-in+)
                  (multiple-value-bind (n st) (fd-read-into 0 stdin-buf)
@@ -5638,7 +5639,8 @@ on primary-screen sessions (agy, claude, codex, bash)."
                       (setf (app-running app) nil)))))
                ;; 2: side2 WebSocket (text JSON + v2 S2F2 binary frames via cl-side2)
                (when (and (>= ws-fd 0)
-                          (logtest (aref revs 2) (logior +poll-in+ +poll-hup+ +poll-err+)))
+                          (eq ws (store-ws (app-store app)))
+                          (or (plusp (aref revs 2)) (zerop (ws-wait-ms ws 1))))
                  (handler-case
                      (dolist (ev (ws-poll-events ws))
                        (case (first ev)
@@ -5658,6 +5660,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                             (pulse-rx-led app)
                             (setf (app-dirty app) t)))))
                    (side2-error (c)
+                     (ws-close ws)
                      (store-handle-disconnect (app-store app) :reason (princ-to-string c) :now-ms (monotonic-ms))
                      (setf (app-restart-cond app) c
                            (app-reattach-on-welcome app)
@@ -5672,7 +5675,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                        (setf (app-serial-lines app)
                              (last (append (app-serial-lines app) (list s)) 120)
                              (app-dirty app) t)))))
-               ;; Periodic animation tick (~4.5 Hz), blocked bell, idle screensaver, HW refresh & WS ping
+               ;; Periodic animation tick (~4.5 Hz), blocked bell, idle screensaver, HW refresh
                (let ((now (monotonic-ms))
                      (now-wall (get-universal-time)))
                  ;; Detect S3 suspend/resume via wall-clock jump (CLOCK_MONOTONIC pauses during S3)
@@ -5686,7 +5689,6 @@ on primary-screen sessions (agy, claude, codex, bash)."
                    (if (ws-client-connected ws)
                        (setf (app-next-reconnect-ms app) 0
                              (app-restart-cond app) nil
-                             (app-last-ping-ms app) now
                              (app-last-echo app) "; reconnected to side2-ws"
                              (app-dirty app) t)
                        (setf (app-next-reconnect-ms app) (+ now 2500))))
@@ -5724,18 +5726,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                    (setf (app-hw app) (read-hw-snapshot)
                          (app-last-hw-ms app) now
                          (app-dirty app) t)
-                   (record-hw-sample! app))
-                 (when (and (>= ws-fd 0) (> (- now (app-last-ping-ms app)) 25000))
-                   (handler-case
-                       (ws-send-ping ws)
-                     (error ()
-                       (ws-close ws)
-                       (store-handle-disconnect (app-store app) :reason "ping write failed" :now-ms now)
-                       (setf (app-reattach-on-welcome app)
-                             (or (app-reattach-on-welcome app) (eq (app-room app) :terminal))
-                             (app-next-reconnect-ms app) (+ now 2000)
-                             (app-dirty app) t)))
-                   (setf (app-last-ping-ms app) now))))))
+                   (record-hw-sample! app))))))
       ;; Always restore terminal cleanly
       (when (>= (app-serial-fd app) 0) (%cadrlet-close-fd (app-serial-fd app)))
       (when (store-ws (app-store app)) (ws-close (store-ws (app-store app))))

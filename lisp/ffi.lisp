@@ -70,12 +70,19 @@
 (sb-alien:define-alien-routine ("cadrlet_set_nonblock" %cadrlet-set-nonblock)
     sb-alien:int (fd sb-alien:int) (enable sb-alien:int))
 
-(sb-alien:define-alien-routine ("cadrlet_poll_multi" %cadrlet-poll-multi)
+(sb-alien:define-alien-routine ("cadrlet_poll_io" %cadrlet-poll-io)
     sb-alien:int
   (fds (* sb-alien:int))
   (n sb-alien:int)
   (timeout-ms sb-alien:int)
-  (revents-out (* sb-alien:unsigned-short)))
+  (revents-out (* sb-alien:unsigned-short))
+  (write-fd sb-alien:int))
+
+(sb-alien:define-alien-routine ("cadrlet_socket_send" %cadrlet-socket-send)
+    sb-alien:int
+  (fd sb-alien:int)
+  (buf (* sb-alien:unsigned-char))
+  (len sb-alien:int))
 
 (sb-alien:define-alien-routine ("cadrlet_read_fd" %cadrlet-read-fd)
     sb-alien:int
@@ -154,8 +161,8 @@ Returns (values n status) where status is :ok (n > 0), :again (0), :eof (0), or 
           ((= n -2) (values #() :again))
           (t (values #() :error)))))))
 
-(defun poll-fds (fd-list timeout-ms)
-  "Poll FD-LIST for readability; returns vector of revents bitmasks."
+(defun poll-fds (fd-list timeout-ms &optional (write-fd -1))
+  "Poll FD-LIST for reads and optional WRITE-FD for writes. Return revent masks."
   (let ((n (length fd-list)))
     (if (zerop n)
         #()
@@ -165,10 +172,10 @@ Returns (values n status) where status is :ok (n > 0), :again (0), :eof (0), or 
             (loop for i below count
                   for fd in fd-list
                   do (setf (sb-alien:deref fds i) (or fd -1)))
-            (%cadrlet-poll-multi (sb-alien:cast fds (* sb-alien:int))
+            (%cadrlet-poll-io (sb-alien:cast fds (* sb-alien:int))
                                  count
                                  timeout-ms
-                                 (sb-alien:cast revs (* sb-alien:unsigned-short)))
+                                 (sb-alien:cast revs (* sb-alien:unsigned-short)) write-fd)
             (let ((out (make-array count :initial-element 0)))
               (loop for i below count
                     do (setf (aref out i) (sb-alien:deref revs i)))

@@ -32,6 +32,8 @@ int cadrlet_signal_drain(uint8_t *buf, int cap);
 /* Nonblocking I/O & poll */
 int cadrlet_set_nonblock(int fd, int enable);
 int cadrlet_poll_multi(const int *fds, int n, int timeout_ms, uint16_t *revents_out);
+int cadrlet_poll_io(const int *fds, int n, int timeout_ms, uint16_t *revents_out, int write_fd);
+int cadrlet_socket_send(int fd, const uint8_t *buf, int len);
 int cadrlet_read_fd(int fd, uint8_t *buf, int cap);
 int cadrlet_write_all(int fd, const uint8_t *buf, int len);
 int cadrlet_close_fd(int fd);

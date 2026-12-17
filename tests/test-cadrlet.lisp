@@ -4,6 +4,7 @@
                "src/ws-frame.lisp"
                "src/frame-binary.lisp"
                "src/model.lisp"
+               "src/transport.lisp"
                "src/client.lisp"
                "src/mock-transport.lisp"))
     (load (format nil "~A/~A" (string-right-trim "/" cl-side2-dir) f))))
@@ -483,7 +484,8 @@
         (gx-parse-rpc-response "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"offline\"}}")
       (check "gx-parse-rpc-err" (and (null res) (string= err "offline"))))
     ;; Optional live local Generix Lisp-to-Lisp smoke check
-    (when (and (probe-file "/run/user/1000/generix/generix-mcp.sock")
+    (when (and (not (sb-ext:posix-getenv "CADRLET_TEST_PORT"))
+               (probe-file "/run/user/1000/generix/generix-mcp.sock")
                (probe-file "/home/swatson/Repos/lilac/generix/scripts/generix-mcp"))
       (let* ((*gx* (make-instance 'gx-client
                                   :command '("/home/swatson/Repos/lilac/generix/scripts/generix-mcp"
@@ -1236,7 +1238,13 @@
          (check "v2-token-prefers-cadrlet-token"
                 (and (string= (resolve-default-token-file tmp-home) cadr-tok)
                      (string= (read-token-file cadr-tok) "scoped-cadrlet-v2-tok")))
-         ;; 2. Multi-endpoint URL parsing (comma-separated string and plist list)
+         ;; 2. Multi-endpoint URL parsing and the native dialer's TLS boundary.
+         (check "Cadrlet rejects TLS URLs even among fallback endpoints"
+                (handler-case (progn (parse-ws-url-list "ws://local/v2,wss://remote/v2") nil)
+                  (simple-error () t)))
+         (check "invalid ports do not silently select the default daemon"
+                (handler-case (progn (parse-ws-url-list "ws://localhost:65536/v2") nil)
+                  (cl-side2:side2-protocol-error () t)))
          (let ((eps-csv (parse-ws-url-list "ws://192.168.1.32:8786/v2, ws://100.96.43.31:8786/v2"))
                (eps-lst (parse-ws-url-list '("ws://192.168.1.32:8786/v2" "ws://100.96.43.31:8786/v2"))))
            (check "v2-multi-url-csv"
@@ -2031,6 +2039,47 @@
                     (string= (or (jget att-msg "type") "") "terminal.attach")
                     (string= (or (jget att-msg "host") "") "chungus2")
                     (string= (or (jget att-msg "session_id") "") "1")))))))
+
+;; Private integration fixture. Never consult the user's configured fleet here.
+(when (sb-ext:posix-getenv "CADRLET_TEST_PORT")
+  (let* ((port (parse-integer (sb-ext:posix-getenv "CADRLET_TEST_PORT")))
+         (ws (make-ws-client :host "127.0.0.1" :port port :path "/v2" :protocol :v2
+                             :token (sb-ext:posix-getenv "CADRLET_TEST_TOKEN")))
+         (store (make-instance 'side2-store :ws ws :protocol :v2)))
+    (dotimes (attempt 2)
+      (unwind-protect
+           (progn
+             (ws-connect ws)
+             (store-note-connected store)
+             (let ((welcome nil) (reply nil) (deadline (+ (safe-now-ms) 5000)))
+               (cl-side2:client-send-request
+                (store-client store) "ping" nil
+                :on-success (lambda (value) (declare (ignore value)) (setf reply t)))
+               (loop until (and welcome reply) do
+                 (assert (< (safe-now-ms) deadline) () "Timed out waiting for welcome and ping")
+                 (poll-fds (list (ws-client-fd ws)) (ws-wait-ms ws 100)
+                           (if (cl-side2:transport-wants-write-p (ws-client-stream ws))
+                               (ws-client-fd ws) -1))
+                 (dolist (raw (ws-poll-messages ws))
+                   (when (eq :welcome (handle-side2-raw-message store raw))
+                     (setf welcome t))))
+               (check "private v2 handshake and correlated ping"
+                      (and welcome reply (= (1+ attempt) (ws-client-generation ws))))
+               (when (= attempt 1)
+                 ;; Revocation exercises a server-initiated close.
+                 (uiop:run-program
+                  (list (sb-ext:posix-getenv "SIDE2D") "ctl" "--socket"
+                        (concatenate 'string (sb-ext:posix-getenv "HOME") "/ipc")
+                        "token" "revoke" (sb-ext:posix-getenv "CADRLET_TEST_TOKEN_ID") "--json"))
+                 (handler-case
+                     (loop while (< (safe-now-ms) deadline) do
+                       (poll-fds (list (ws-client-fd ws)) 100)
+                       (ws-poll-events ws))
+                   (side2-disconnected () nil))
+                 (check "daemon close releases the Cadrlet socket"
+                        (and (not (ws-client-connected ws)) (= -1 (ws-client-fd ws)))))))
+        (ws-close ws)
+        (store-handle-disconnect store)))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

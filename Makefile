@@ -16,6 +16,7 @@ CL_SIDE2_CORE_FILES := \
 	src/ws-frame.lisp \
 	src/frame-binary.lisp \
 	src/model.lisp \
+	src/transport.lisp \
 	src/client.lisp
 
 CL_SIDE2_CORE_SRCS := $(addprefix $(CL_SIDE2_DIR)/,$(CL_SIDE2_CORE_FILES))
@@ -92,7 +93,7 @@ build-alpine-x86:
 			--noinform --non-interactive --disable-debugger \
 			--eval "(require :asdf)" \
 			--eval "(when (probe-file \"/glish/glish.asd\") (asdf:load-asd (truename \"/glish/glish.asd\")) (asdf:load-system \"glish\"))" \
-			--eval "(dolist (f (list \"/cl-side2/src/package.lisp\" \"/cl-side2/src/json.lisp\" \"/cl-side2/src/ws-frame.lisp\" \"/cl-side2/src/frame-binary.lisp\" \"/cl-side2/src/model.lisp\" \"/cl-side2/src/client.lisp\" \"lisp/package.lisp\" \"lisp/ffi.lisp\" \"lisp/json.lisp\" \"lisp/grid.lisp\" \"lisp/ws.lisp\" \"lisp/hardware.lisp\" \"lisp/side2.lisp\" \"lisp/switchyard.lisp\" \"lisp/generix.lisp\" \"lisp/glish-bridge.lisp\" \"lisp/ui.lisp\" \"lisp/juice.lisp\" \"lisp/greeter.lisp\" \"lisp/main.lisp\")) (load f))" \
+			--eval "(dolist (f (list $(foreach f,$(CL_SIDE2_CORE_FILES),\"/cl-side2/$(f)\") $(foreach f,$(LISP_SRCS),\"$(f)\"))) (load f))" \
 			--eval "(setf cadrlet::*tty-shim-loaded* nil)" \
 			--eval "(let ((s (and (find-package \"GLISH.POSIX\") (find-symbol \"*SHIM-LOADED-P*\" \"GLISH.POSIX\")))) (when s (setf (symbol-value s) nil)))" \
 			--eval "(sb-ext:save-lisp-and-die \"build/alpine-x86/cadrlet\" :toplevel (function cadrlet::toplevel-entry) :executable t :compression t :save-runtime-options t)"; \

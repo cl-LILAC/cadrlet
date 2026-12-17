@@ -112,12 +112,17 @@ int cadrlet_set_nonblock(int fd, int enable) {
 }
 
 int cadrlet_poll_multi(const int *fds, int n, int timeout_ms, uint16_t *revents_out) {
+    return cadrlet_poll_io(fds, n, timeout_ms, revents_out, -1);
+}
+
+int cadrlet_poll_io(const int *fds, int n, int timeout_ms, uint16_t *revents_out, int write_fd) {
     struct pollfd pfds[64];
     if (n <= 0) return 0;
     if (n > 64) n = 64;
     for (int i = 0; i < n; i++) {
         pfds[i].fd = fds[i];
         pfds[i].events = (fds[i] >= 0) ? POLLIN : 0;
+        if (write_fd >= 0 && fds[i] == write_fd) pfds[i].events |= POLLOUT;
         pfds[i].revents = 0;
     }
     int rc = poll(pfds, (nfds_t)n, timeout_ms);
@@ -150,6 +155,17 @@ int cadrlet_read_fd(int fd, uint8_t *buf, int cap) {
         }
         return (int)n;
     }
+}
+
+/* The WebSocket transport owns the queue. Never block the UI on a slow peer. */
+int cadrlet_socket_send(int fd, const uint8_t *buf, int len) {
+    if (fd < 0 || len <= 0) return -1;
+    ssize_t n;
+    do {
+        n = send(fd, buf, (size_t)len, MSG_NOSIGNAL | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
+    return (int)n;
 }
 
 int cadrlet_write_all(int fd, const uint8_t *buf, int len) {

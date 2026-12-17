@@ -11,7 +11,7 @@ to its absolute path. Rebuild the Cadrlet image after updating the shared librar
 
 ## Highlights
 
-- **Native `side2d` network cockpit** uses the shared `cl-side2` request and event code for `side2.v2` and `side2.phone.v1`. Cadrlet handles its own socket loop and terminal UI. Zero local VT100 emulation (`side2d` runs Ghostty VT on the host and streams styled `runs`), server-side Kitty keyboard encoding (`terminal.key`), primary-screen `terminal.scrollback` viewer (`PgUp`/`PgDn`, `Shift+Up/Down`, mouse wheel), wake-aware S3 auto-reconnect, and 4-level collapsible Fleet Tree (`Host → Space → Tab → Agent/Shell`) with `[f]` Recently Active filter, `λ UNREAD` sync, and Add (`n`) / Rename (`R`) / Delete (`d`) modals.
+- **Native `side2d` network cockpit** uses the shared `cl-side2` request and event code for `side2.v2` and `side2.phone.v1`. Cadrlet owns the native TCP dialer, polling and terminal UI. The shared Lisp transport handles WebSocket handshakes, queued writes, frame decoding and keepalives. Zero local VT100 emulation (`side2d` runs Ghostty VT on the host and streams styled `runs`), server-side Kitty keyboard encoding (`terminal.key`), primary-screen `terminal.scrollback` viewer (`PgUp`/`PgDn`, `Shift+Up/Down`, mouse wheel), wake-aware S3 auto-reconnect, and 4-level collapsible Fleet Tree (`Host → Space → Tab → Agent/Shell`) with `[f]` Recently Active filter, `λ UNREAD` sync, and Add (`n`) / Rename (`R`) / Delete (`d`) modals.
 - **Embedded `F4 GLISH` + Live SBCL CLOS World:** Run POSIX pipelines (`ls | grep foo`), inline Lisp interpolation (`echo ,(+ 40 2)`), inspect/script live `*hosts*`/`*agents*`/`*inbox*`/`*current*` CLOS objects, or hit `Ctrl+O` to drop to a full-TTY interactive `glish -l` shell for `vim`/`htop`/`ssh`.
 - **Direct Switchyard & Generix Integration:** `F10 YARD` fleet model board (hosts, CPU/RAM/GPU VRAM, workloads, SQLite device locks), `F5 NOTE` direct Switchyard `/api/notes` editor (SilverBullet-backed with CAS conflict protection + offline local fallback), Switchyard AI Quotas (`/api/ai-quota`) in `F6 HW` and Row 0, and restricted Lisp-to-Lisp bridge to remote Generix (`(gx-eval)`, `(gx-status)`, `(gx-windows)`, `(gx-notify)`).
 - **Cyberdeck Juice & Zero-Waste Performance:**
@@ -39,8 +39,11 @@ to its absolute path. Rebuild the Cadrlet image after updating the shared librar
 ## Quick Build & Run
 
 ```sh
-# Build C shims (libcadrlet_tty.so + libcadrlet_input.so) and run all 256 tests
+# Build C shims (libcadrlet_tty.so + libcadrlet_input.so) and run the Cadrlet tests
 make shim && make test
+
+# Test a private, authenticated daemon under the 128 MB heap limit
+SIDE2D=../side2d/build/side2d python3 tests/side2-integration.py
 
 # Build native x86_64 standalone SBCL executable (build/cadrlet)
 make build-image
