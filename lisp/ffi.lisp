@@ -128,6 +128,21 @@
 (defun fd-write-string (fd str)
   (fd-write-octets fd (sb-ext:string-to-octets str :external-format :utf-8)))
 
+(defun fd-read-into (fd buf &optional (max-bytes (length buf)))
+  "Read up to MAX-BYTES from FD directly into preallocated octet vector BUF (zero allocation).
+Returns (values n status) where status is :ok (n > 0), :again (0), :eof (0), or :error (0)."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf)
+           (type fixnum max-bytes))
+  (let ((cap (min max-bytes (length buf))))
+    (declare (type fixnum cap))
+    (sb-sys:with-pinned-objects (buf)
+      (let ((n (%cadrlet-read-fd fd (sb-sys:vector-sap buf) cap)))
+        (cond
+          ((> n 0) (values n :ok))
+          ((= n 0) (values 0 :eof))
+          ((= n -2) (values 0 :again))
+          (t (values 0 :error)))))))
+
 (defun fd-read-octets (fd &optional (max-bytes 16384))
   "Returns (values octets status) where status is :ok, :again, :eof, or :error."
   (let ((buf (make-array max-bytes :element-type '(unsigned-byte 8))))

@@ -56,6 +56,7 @@
    (cursor-vis   :initarg :cursor-vis   :initform t  :accessor agent-cursor-vis)
    (active-screen :initarg :active-screen :initform 0 :accessor agent-active-screen)
    (screen-rows  :initarg :screen-rows  :initform nil :accessor agent-screen-rows)
+   (v2-grid      :initarg :v2-grid      :initform nil :accessor agent-v2-grid)
    ;; Primary-screen terminal scrollback cache (backed by terminal.scrollback)
    (sb-total     :initarg :sb-total     :initform 0   :accessor agent-sb-total)
    (sb-start     :initarg :sb-start     :initform 0   :accessor agent-sb-start)
@@ -126,6 +127,8 @@
    (ctx-last-error-p :initform nil :accessor %store-ctx-last-error-p)))
 
 (declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach)
+         (ftype (function (t &optional t) t) send-workspace-get send-terminal-list)
+         (ftype (function (t) t) refresh-all-fleet-hosts!)
          (ftype (function (t t t &optional t) t) send-side2-req)
          (ftype (function (t t t &optional t t) t) send-terminal-scrollback)
          (ftype (function (t t t) t) %on-cl-side2-event))
@@ -517,21 +520,18 @@
       (nreverse runs))))
 
 (defun %project-grid-to-agent! (store s &key is-snapshot)
-  "Project cl-side2:side2-session S's preallocated grid into CADRLET's side2-agent screen-rows."
+  "Project cl-side2:side2-session S's preallocated grid onto CADRLET's side2-agent.
+In side2.v2 mode, attaches S's live side2-grid directly (agent-v2-grid) for zero-churn
+direct painting in F2 TERM (zero %grid-row->runs hash-tables or hex strings).
+In v1 mode, preserves legacy agent-screen-rows run-list projection."
   (let* ((a (find-agent store (cl-side2:session-peer-id s) (cl-side2:session-id s)))
          (g (cl-side2:session-grid s)))
     (when (and a g (> (cl-side2:grid-rows g) 0) (> (cl-side2:grid-cols g) 0))
       (let ((cols (cl-side2:grid-cols g))
             (rows (cl-side2:grid-rows g)))
-        (when (or is-snapshot
-                  (null (agent-screen-rows a))
-                  (/= cols (agent-cols a))
-                  (/= rows (agent-rows a))
-                  (/= (length (agent-screen-rows a)) rows))
-          (setf (agent-cols a) cols
-                (agent-rows a) rows
-                (agent-screen-rows a) (make-array (max 1 rows) :initial-element nil)))
-        (setf (agent-generation a) (cl-side2:grid-generation g)
+        (setf (agent-cols a) cols
+              (agent-rows a) rows
+              (agent-generation a) (cl-side2:grid-generation g)
               (agent-active-screen a) (if (cl-side2:grid-alt-screen g) 1 0)
               (agent-cursor-x a) (cl-side2:grid-cursor-x g)
               (agent-cursor-y a) (cl-side2:grid-cursor-y g)
@@ -541,10 +541,17 @@
         ;; When sitting at live tail, invalidate cached scrollback so next scroll fetches fresh history
         (when (and (= (agent-sb-offset a) 0) (not (agent-sb-pending a)))
           (setf (agent-sb-rows a) nil))
-        (let ((srows (agent-screen-rows a)))
-          (dotimes (y rows)
-            (when (or is-snapshot (cl-side2:grid-row-dirty-p g y))
-              (setf (aref srows y) (%grid-row->runs g y)))))
+        (if (eq (store-protocol store) :v2)
+            (setf (agent-v2-grid a) g)
+            (progn
+              (when (or is-snapshot
+                        (null (agent-screen-rows a))
+                        (/= (length (agent-screen-rows a)) rows))
+                (setf (agent-screen-rows a) (make-array (max 1 rows) :initial-element nil)))
+              (let ((srows (agent-screen-rows a)))
+                (dotimes (y rows)
+                  (when (or is-snapshot (cl-side2:grid-row-dirty-p g y))
+                    (setf (aref srows y) (%grid-row->runs g y)))))))
         (cl-side2:grid-clear-dirty g)))
     a))
 
@@ -864,12 +871,12 @@
                                 :host sp-host :space-id sp-id :name sp-name
                                 :cwd (or (and (hash-table-p sp) (jget sp "cwd")) ""))))
          (setf (store-last-note store) (format nil "created space ~A @ ~A" sp-name sp-host))
-         (send-side2-req store (if (eq (store-protocol store) :v2) "terminal.list" "inbox.list") nil)))
+         (send-terminal-list store sp-host)))
       ((string= req-name "tab.create")
        (let* ((sid (and (hash-table-p res) (jget res "session_id")))
               (thost (or (and (hash-table-p res) (jget res "host")) (store-server-host store))))
          (setf (store-last-note store) (format nil "created tab/shell #~A @ ~A" (or sid "?") thost))
-         (send-side2-req store (if (eq (store-protocol store) :v2) "terminal.list" "inbox.list") nil)))
+         (send-terminal-list store thost)))
       ((string= req-name "tab.add_shell")
        (let* ((sid (and (hash-table-p res) (jget res "session_id")))
               (tid (or (and (hash-table-p res) (jget res "tab_id"))
@@ -878,8 +885,8 @@
                          (and (consp ctx) (car ctx))
                          (store-server-host store))))
          (setf (store-last-note store) (format nil "added shell #~A to tab #~A @ ~A" (or sid "?") (or tid "?") thost))
-         (send-side2-req store (if (eq (store-protocol store) :v2) "terminal.list" "inbox.list") nil)
-         (send-side2-req store "workspace.get" nil)))
+         (send-terminal-list store thost)
+         (send-workspace-get store thost)))
       ((string= req-name "tab.select_shell")
        (let* ((sid (or (and (hash-table-p res) (or (jget res "active_session_id") (jget res "session_id")))
                        (and (consp ctx) (third ctx))))
@@ -956,9 +963,9 @@
        (let* ((host (cl-side2:fleet-default-peer-id fleet))
               (hosts-vec (and (hash-table-p raw-msg) (jget raw-msg "hosts")))
               (fleet-p (cond
+                         ((> (hash-table-count (cl-side2:fleet-hosts fleet)) 1) t)
                          ((hash-table-p raw-msg)
                           (and (vectorp hosts-vec) (> (length hosts-vec) 0)))
-                         ((> (hash-table-count (cl-side2:fleet-hosts fleet)) 1) t)
                          ((and (stringp (%store-ctx-raw-text store))
                                (search "\"hosts\"" (%store-ctx-raw-text store)))
                           (let* ((parsed (ignore-errors (json-parse (%store-ctx-raw-text store))))
@@ -971,6 +978,8 @@
                (store-agents store) nil
                (store-questions store) nil)
          (%sync-hosts-from-fleet! store)
+         (when (> (length (store-hosts store)) 1)
+           (setf (store-is-fleet store) t))
          (%sync-spaces-from-fleet! store)
          (dolist (s (cl-side2:fleet-list-sessions fleet))
            (%project-session->agent! store s))
@@ -979,7 +988,9 @@
          (sort-agents! store)
          (setf (store-last-note store)
                (format nil "connected to ~A (~D agents, ~D prompts)"
-                       host (length (store-agents store)) (length (store-questions store))))))
+                       host (length (store-agents store)) (length (store-questions store))))
+         (when (eq (store-protocol store) :v2)
+           (refresh-all-fleet-hosts! store))))
 
       (:workspace-updated
        (%sync-spaces-from-fleet! store)
@@ -1026,7 +1037,11 @@
        (%sync-questions-from-fleet! store))
 
       (:fleet-updated
-       (%sync-hosts-from-fleet! store))
+       (when (> (hash-table-count (cl-side2:fleet-hosts fleet)) 1)
+         (setf (store-is-fleet store) t))
+       (%sync-hosts-from-fleet! store)
+       (when (eq (store-protocol store) :v2)
+         (refresh-all-fleet-hosts! store)))
 
       (:resync-required
        (setf (store-last-note store)
@@ -1339,17 +1354,45 @@ Returns (values event-kind rpc-error-p)."
       (setf fields (append fields (list "host" host))))
     (send-side2-req store "tab.create" fields)))
 
+(defun %host-connected-p (h)
+  "True when side2-host H is online/connected (not offline/disconnected/error)."
+  (let ((st (string-downcase (or (host-status h) ""))))
+    (and (> (length (host-id h)) 0)
+         (not (member st '("offline" "disconnected" "error" "unreachable" "dead")
+                      :test #'string=)))))
+
 (defun send-workspace-get (store &optional host)
   "Request current workspace snapshot (spaces + tabs/shells) via workspace.get."
-  (let ((fields (when (and (store-is-fleet store) (stringp host) (> (length host) 0))
+  (let ((fields (when (and (or (store-is-fleet store) (eq (store-protocol store) :v2))
+                           (stringp host) (> (length host) 0))
                   (list "host" host))))
     (send-side2-req store "workspace.get" fields)))
 
 (defun send-terminal-list (store &optional host)
   "Request terminal list via terminal.list (v2) or inbox.list (v1)."
-  (let ((fields (when (and (store-is-fleet store) (stringp host) (> (length host) 0))
+  (let ((fields (when (and (or (store-is-fleet store) (eq (store-protocol store) :v2))
+                           (stringp host) (> (length host) 0))
                   (list "host" host))))
     (send-side2-req store (if (eq (store-protocol store) :v2) "terminal.list" "inbox.list") fields)))
+
+(defun refresh-all-fleet-hosts! (store)
+  "Fan out workspace.get + terminal.list with \"host\" for every connected host in :v2 mode.
+Falls back to single-host refresh in :v1 mode."
+  (let ((cl (%sync-store-client-transport! store)))
+    (when (and cl (cl-side2:client-transport cl) (cl-side2:client-connected-p cl))
+      (if (eq (store-protocol store) :v2)
+          (let ((hosts (remove-if-not #'%host-connected-p (store-hosts store))))
+            (if hosts
+                (dolist (h hosts)
+                  (let ((pid (host-id h)))
+                    (send-workspace-get store pid)
+                    (send-terminal-list store pid)))
+                (progn
+                  (send-workspace-get store (store-server-host store))
+                  (send-terminal-list store (store-server-host store)))))
+          (progn
+            (send-terminal-list store)
+            (send-workspace-get store))))))
 
 (defun tab-shells-for (store host tab-id)
   "Return the flat list of CL-SIDE2:SIDE2-PANE shells for (HOST, TAB-ID), or NIL."

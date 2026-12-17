@@ -427,23 +427,45 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
   #(#x1b1712 #xeb6f5c #x92cc7e #xffb84d #x84c6d1 #xc89ec4 #x84c6d1 #xe8c588
     #x8a7352 #xf28b79 #xa9db98 #xffd080 #x9ed8e2 #xddb8da #x9ed8e2 #xf6dfb1))
 
+(defparameter *xterm-256-rgb*
+  (let ((tbl (make-array 256 :element-type '(unsigned-byte 32) :initial-element #xe8c588))
+        (levels #(0 95 135 175 215 255)))
+    (dotimes (i 16)
+      (setf (aref tbl i) (aref *ansi-16-rgb* i)))
+    (loop for idx from 16 below 232 do
+      (let* ((n (- idx 16))
+             (r (floor n 36))
+             (g (floor (mod n 36) 6))
+             (b (mod n 6)))
+        (setf (aref tbl idx)
+              (logior (ash (aref levels r) 16)
+                      (ash (aref levels g) 8)
+                      (aref levels b)))))
+    (loop for idx from 232 below 256 do
+      (let ((v (+ 8 (* (- idx 232) 10))))
+        (setf (aref tbl idx) (logior (ash v 16) (ash v 8) v))))
+    tbl))
+
+(declaim (inline palette-index-to-rgb decode-packed-v2-color))
+
 (defun palette-index-to-rgb (idx)
-  (cond
-    ((< idx 0) #xe8c588)
-    ((< idx 16) (aref *ansi-16-rgb* idx))
-    ((< idx 232)
-     (let* ((n (- idx 16))
-            (r (floor n 36))
-            (g (floor (mod n 36) 6))
-            (b (mod n 6))
-            (levels #(0 95 135 175 215 255)))
-       (logior (ash (aref levels r) 16)
-               (ash (aref levels g) 8)
-               (aref levels b))))
-    ((< idx 256)
-     (let ((v (+ 8 (* (- idx 232) 10))))
-       (logior (ash v 16) (ash v 8) v)))
-    (t #xe8c588)))
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum idx))
+  (if (and (>= idx 0) (< idx 256))
+      (aref (the (simple-array (unsigned-byte 32) (256)) *xterm-256-rgb*) idx)
+      #xe8c588))
+
+(defun decode-packed-v2-color (packed default-rgb)
+  "Decode cl-side2 packed u32 color directly into 24-bit RGB fixnum with zero allocation."
+  (declare (optimize (speed 3) (safety 1))
+           (type (unsigned-byte 32) packed default-rgb))
+  (let ((tag (ldb (byte 8 24) packed)))
+    (declare (type (unsigned-byte 8) tag))
+    (cond
+      ((= tag 0) default-rgb)
+      ((= tag 2) (logand packed #xFFFFFF))
+      ((= tag 1) (palette-index-to-rgb (ldb (byte 8 16) packed)))
+      (t default-rgb))))
 
 (defun parse-side2-color (val default-rgb)
   (cond
@@ -532,10 +554,9 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
          (t (list :csi params-str final)))
        consumed))))
 
-(defun decode-key-bytes (bytes)
+(defun decode-key-bytes (bytes &optional (len (length bytes)))
   "Decode raw stdin byte vector into a list of structured key events."
   (let ((i 0)
-        (len (length bytes))
         (out nil))
     (loop while (< i len) do
       (let ((b (aref bytes i)))

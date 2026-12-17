@@ -1021,7 +1021,7 @@
            (and (null (find-agent st-v2 "steam-machine1" 501))
                 (not (null (cl-side2:fleet-find-session (cl-side2:client-fleet cl-v2) 501
                                                         :peer-id "steam-machine1" :include-removed t)))))
-    ;; v2 S2F2 binary terminal frame -> projected into agent-screen-rows & renders cleanly
+    ;; v2 S2F2 binary terminal frame -> direct zero-churn agent-v2-grid (no agent-screen-rows churn)
     (let ((s2f2 (cl-side2:encode-s2f2-frame
                  :snapshot t :cols 40 :rows 6 :cursor-x 5 :cursor-y 1 :cursor-visible t
                  :session-id big-sid :generation 9
@@ -1031,11 +1031,10 @@
                               (cons 1 (list (list :text "line2")))))))
       (handle-side2-binary-frame st-v2 s2f2)
       (check "v2-s2f2-binary-projected"
-             (and (agent-screen-rows a)
-                  (= (length (agent-screen-rows a)) 6)
-                  (= (length (aref (agent-screen-rows a) 0)) 2)
-                  (string= (jget (first (aref (agent-screen-rows a) 0)) "t") "S2F2> ")
-                  (string= (jget (second (aref (agent-screen-rows a) 0)) "t") "ok")
+             (and (agent-v2-grid a)
+                  (= (cl-side2:grid-rows (agent-v2-grid a)) 6)
+                  (string= (cl-side2:grid-row-text (agent-v2-grid a) 0) "S2F2> ok")
+                  (string= (cl-side2:grid-row-text (agent-v2-grid a) 1) "line2")
                   (= (agent-generation a) 9)
                   (= (agent-cursor-x a) 5)
                   (= (agent-cursor-y a) 1))))
@@ -1594,12 +1593,345 @@
                                 (setf got-bin t)))))
                  (let ((a (find-agent st "mesh-hub" 777)))
                    (check "v2-e2e-s2f2-binary-frame-received"
-                          (and got-bin a (agent-screen-rows a)
-                               (string= (jget (first (aref (agent-screen-rows a) 0)) "t") "LIVE-S2F2")))))
+                          (and got-bin a (agent-v2-grid a)
+                               (string= (cl-side2:grid-row-text (agent-v2-grid a) 0) "LIVE-S2F2")))))
                (ws-close ws)))))
     (when server-thread (ignore-errors (sb-thread:join-thread server-thread :timeout 2)))
     (when closed-sock (ignore-errors (sb-bsd-sockets:socket-close closed-sock)))
     (ignore-errors (sb-bsd-sockets:socket-close live-sock))))
+
+;; 6b. Direct side2-grid zero-churn painting + allocation check (100 S2F2 frames)
+(let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
+       (cl (cl-side2:make-client :transport tr :protocol :v2))
+       (st (make-instance 'side2-store :protocol :v2 :transport tr :client cl))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 37))))
+  (cl-side2:client-connect cl)
+  (cl-side2:mock-transport-inject-open tr cl-side2:+ws-subprotocol-v2+)
+  (cl-side2:client-poll cl 10)
+  (handle-side2-raw-message
+   st
+   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"host\":\"steam-machine1\",\"epoch\":\"1\",\"cursor\":\"1\",
+     \"hosts\":[{\"host\":\"steam-machine1\",\"status\":\"connected\"}],
+     \"spaces\":[],\"tabs\":[],
+     \"terminals\":[{\"session_id\":\"42\",\"title\":\"bench\",\"harness\":\"claude\",\"state\":\"working\",\"alive\":true}]}")
+  (let* ((a (find-agent st "steam-machine1" 42))
+         (frame (cl-side2:encode-s2f2-frame
+                 :snapshot nil :cols 128 :rows 34 :cursor-x 12 :cursor-y 3 :cursor-visible t
+                 :session-id 42 :generation 50
+                 :dirty-rows
+                 (loop for y below 34
+                       collect (cons y (list (list :fg-tag 2 :fg-r #x84 :fg-g #xC6 :fg-b #xD1
+                                                   :bg-tag 1 :bg-r 16 :attrs 1 :underline 1
+                                                   :text (format nil "row ~2,'0D> " y))
+                                             (list :fg-tag 1 :fg-r 2 :bg-tag 0
+                                                   :text "zero-churn S2F2 direct grid paint ok")))))))
+    ;; Warm up grid arrays once
+    (handle-side2-binary-frame st frame)
+    (check "v2-direct-grid-attached" (and a (agent-v2-grid a) (null (agent-screen-rows a))))
+    ;; Render full F2 TERM and verify pixel/color/attr accuracy on cell-grid
+    (setf (app-room app) :terminal)
+    (select-agent app a)
+    (render-terminal app)
+    (let* ((g (app-grid app))
+           (cols (cell-grid-cols g))
+           (base (* 2 cols)))
+      (check "v2-paint-direct-chars"
+             (and (char= (aref (cell-grid-chars g) (+ base 0)) #\r)
+                  (char= (aref (cell-grid-chars g) (+ base 8)) #\z)))
+      (check "v2-paint-direct-rgb-fg"
+             (= (aref (cell-grid-fgs g) (+ base 0)) #x84C6D1))
+      (check "v2-paint-direct-palette-bg"
+             (= (aref (cell-grid-bgs g) (+ base 0)) (palette-index-to-rgb 16)))
+      (check "v2-paint-direct-attrs"
+             (= (aref (cell-grid-attrs g) (+ base 0)) (logior +attr-bold+ +attr-underline+))))
+    ;; Measure consing over 100 S2F2 frames: decode + project + paint all 34 rows
+    (let* ((g (app-grid app))
+           (fg (theme-color :amber :fg))
+           (bg (theme-color :amber :bg))
+           (sgrid (agent-v2-grid a)))
+      (let ((b0 (sb-ext:get-bytes-consed)))
+        (dotimes (i 100)
+          (dotimes (y 34)
+            (paint-v2-grid-row g (+ 2 y) sgrid y 0 128 fg bg)))
+        (let ((paint-consed (- (sb-ext:get-bytes-consed) b0)))
+          (check "v2-paint-row-zero-cons" (= paint-consed 0))
+          (format t "PERF BENCH (100x 128x34 paint-v2-grid-row): ~D bytes consed (~,1F B/frame)~%"
+                  paint-consed (/ paint-consed 100.0))))
+      (let ((b1 (sb-ext:get-bytes-consed)))
+        (dotimes (i 100)
+          (handle-side2-binary-frame st frame)
+          (dotimes (y 34)
+            (paint-v2-grid-row g (+ 2 y) sgrid y 0 128 fg bg)))
+        (let* ((total-consed (- (sb-ext:get-bytes-consed) b1))
+               (per-frame (/ total-consed 100.0)))
+          ;; Tiny event-hook cons cell (~32 B/frame) only — orders of magnitude below old ~250 KB/frame!
+          (check "v2-100-s2f2-frames-low-cons" (< per-frame 512.0))
+          (format t "PERF BENCH (100x 128x34 S2F2 decode+project+paint): ~D bytes consed (~,1F B/frame)~%"
+                  total-consed per-frame))))))
+
+;; 6c. Multi-host side2.v2 fleet fan-out, non-clobbering & host-targeted RPCs
+(let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
+       (cl (cl-side2:make-client :transport tr :protocol :v2))
+       (st (make-instance 'side2-store :protocol :v2 :transport tr :client cl))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 37))))
+  (cl-side2:client-connect cl)
+  (cl-side2:mock-transport-inject-open tr cl-side2:+ws-subprotocol-v2+)
+  (cl-side2:client-poll cl 10)
+  (cl-side2:mock-transport-clear-sent tr)
+  ;; Welcome lists steam-machine1 (connected), chungus2 (connected), and dead-box (offline)
+  (handle-side2-raw-message
+   st
+   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"host\":\"steam-machine1\",\"epoch\":\"1\",\"cursor\":\"1\",
+     \"hosts\":[{\"host\":\"steam-machine1\",\"status\":\"connected\"},
+                {\"host\":\"chungus2\",\"status\":\"connected\"},
+                {\"host\":\"dead-box\",\"status\":\"offline\"}],
+     \"spaces\":[{\"space_id\":\"10\",\"name\":\"local-sp\"}],
+     \"tabs\":[{\"tab_id\":\"100\",\"space_id\":\"10\",\"title\":\"local-tab\"}],
+     \"terminals\":[{\"session_id\":\"1\",\"space_id\":\"10\",\"tab_id\":\"100\",\"title\":\"local-sh\",\"alive\":true}]}")
+  (check "multihost-v2-is-fleet" (not (null (store-is-fleet st))))
+  ;; Verify welcome automatically fanned out workspace.get + terminal.list for steam-machine1 AND chungus2 (not dead-box)
+  (let* ((sent (mapcar (lambda (p) (json-parse (cdr p))) (cl-side2:mock-transport-sent-messages tr)))
+         (find-req (lambda (mtype host)
+                     (find-if (lambda (m) (and (string= (jget m "type" "") mtype)
+                                               (string= (jget m "host" "") host)))
+                              sent)))
+         (ws-local (funcall find-req "workspace.get" "steam-machine1"))
+         (tl-local (funcall find-req "terminal.list" "steam-machine1"))
+         (ws-rem   (funcall find-req "workspace.get" "chungus2"))
+         (tl-rem   (funcall find-req "terminal.list" "chungus2"))
+         (ws-dead  (funcall find-req "workspace.get" "dead-box")))
+    (check "multihost-v2-welcome-fanout"
+           (and ws-local tl-local ws-rem tl-rem (null ws-dead)))
+    ;; Deliver responses for BOTH hosts (without "host" in payload -> pending peer-id attributes cleanly!)
+    (handle-side2-raw-message
+     st
+     (format nil "{\"type\":\"response\",\"id\":~S,\"request\":\"workspace.get\",\"ok\":true,
+                   \"payload\":{\"spaces\":[{\"space_id\":\"20\",\"name\":\"gpu-sp\"}],
+                                \"tabs\":[{\"tab_id\":\"200\",\"space_id\":\"20\",\"title\":\"gpu-tab\"}]}}"
+             (jget ws-rem "id")))
+    (handle-side2-raw-message
+     st
+     (format nil "{\"type\":\"response\",\"id\":~S,\"request\":\"terminal.list\",\"ok\":true,
+                   \"payload\":{\"terminals\":[{\"session_id\":\"1\",\"space_id\":\"20\",\"tab_id\":\"200\",\"title\":\"gpu-sh\",\"harness\":\"claude\",\"alive\":true}]}}"
+             (jget tl-rem "id")))
+    (handle-side2-raw-message
+     st
+     (format nil "{\"type\":\"response\",\"id\":~S,\"request\":\"terminal.list\",\"ok\":true,
+                   \"payload\":{\"terminals\":[{\"session_id\":\"1\",\"space_id\":\"10\",\"tab_id\":\"100\",\"title\":\"local-sh\",\"harness\":\"codex\",\"alive\":true}]}}"
+             (jget tl-local "id")))
+    (let ((a-local (find-agent st "steam-machine1" 1))
+          (a-rem   (find-agent st "chungus2" 1)))
+      (check "multihost-v2-both-agents-coexist"
+             (and a-local a-rem
+                  (= (length (store-agents st)) 2)
+                  (string= (agent-space-name a-local) "local-sp")
+                  (string= (agent-space-name a-rem) "gpu-sp")
+                  (string= (agent-title a-local) "local-sh")
+                  (string= (agent-title a-rem) "gpu-sh")))
+      ;; Verify all terminal/tab RPCs for remote chungus2 agent include "host":"chungus2"
+      (cl-side2:mock-transport-clear-sent tr)
+      (setf (store-sizing-policy st) "follow-active")
+      (send-terminal-attach st a-rem 120 32 "follow-active")
+      (send-terminal-input st a-rem "ls")
+      (send-terminal-key st a-rem "Enter")
+      (send-terminal-resize st a-rem 120 32)
+      (send-terminal-scrollback st a-rem 0 50 nil)
+      (send-terminal-clear-flags st a-rem)
+      (send-tab-add-shell st 200 :host "chungus2" :name "sh2")
+      (send-tab-select-shell st 200 :host "chungus2" :session-id 1)
+      (send-terminal-detach st a-rem)
+      (let ((rpcs (mapcar (lambda (p) (json-parse (cdr p))) (cl-side2:mock-transport-sent-messages tr))))
+        (check "multihost-v2-all-rpcs-carry-host"
+               (and (= (length rpcs) 9)
+                    (every (lambda (m) (string= (jget m "host" "") "chungus2")) rpcs))))
+      ;; Re-attach chungus2 sid=1 and verify S2F2 binary frame routes to chungus2, NOT steam-machine1
+      (send-terminal-attach st a-rem 80 24 "desktop-primary")
+      (let ((bin (cl-side2:encode-s2f2-frame
+                  :snapshot t :cols 40 :rows 4 :session-id 1 :generation 11
+                  :dirty-rows (list (cons 0 (list (list :text "CHUNGUS2-GPU")))))))
+        (handle-side2-binary-frame st bin)
+        (check "multihost-v2-sid1-binary-routes-to-chungus2"
+               (and (agent-v2-grid a-rem)
+                    (string= (cl-side2:grid-row-text (agent-v2-grid a-rem) 0) "CHUNGUS2-GPU")
+                    (null (agent-v2-grid a-local)))))
+      ;; fleet.updated adding pop-os triggers fan-out including pop-os
+      (cl-side2:mock-transport-clear-sent tr)
+      (handle-side2-raw-message
+       st
+       "{\"type\":\"event\",\"event\":\"fleet.updated\",\"epoch\":\"1\",\"cursor\":\"2\",
+         \"payload\":{\"hosts\":[{\"host\":\"pop-os\",\"status\":\"connected\"}]}}")
+      (let ((f-sent (mapcar (lambda (p) (json-parse (cdr p))) (cl-side2:mock-transport-sent-messages tr))))
+        (check "multihost-v2-fleet-updated-fanout"
+               (and (find-if (lambda (m) (and (string= (jget m "type" "") "workspace.get")
+                                              (string= (jget m "host" "") "pop-os")))
+                             f-sent)
+                    (find-if (lambda (m) (and (string= (jget m "type" "") "terminal.list")
+                                              (string= (jget m "host" "") "pop-os")))
+                             f-sent))))
+      ;; Desk [r] refreshes all connected hosts
+      (cl-side2:mock-transport-clear-sent tr)
+      (setf (app-room app) :desk)
+      (handle-key app #\r)
+      (let ((r-sent (mapcar (lambda (p) (json-parse (cdr p))) (cl-side2:mock-transport-sent-messages tr))))
+        (check "multihost-v2-desk-r-fanout"
+               (and (find-if (lambda (m) (and (string= (jget m "type" "") "terminal.list")
+                                              (string= (jget m "host" "") "steam-machine1")))
+                             r-sent)
+                    (find-if (lambda (m) (and (string= (jget m "type" "") "terminal.list")
+                                              (string= (jget m "host" "") "chungus2")))
+                             r-sent)
+                    (find-if (lambda (m) (and (string= (jget m "type" "") "terminal.list")
+                                              (string= (jget m "host" "") "pop-os")))
+                             r-sent)))))))
+
+;; 6d. Full F5 NOTE Minimal Vim Modal Editing Suite
+(let* ((st (make-instance 'side2-store))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 120 34)))
+       (tmp-note (pathname (format nil "/tmp/cadrlet-vim-test-~D.md" (get-universal-time)))))
+  (flet ((send-keys (keys)
+           (dolist (k keys) (handle-key app k)))
+         (grid-row-str (g y)
+           (let* ((cols (cell-grid-cols g))
+                  (base (* y cols))
+                  (chars (cell-grid-chars g)))
+             (coerce (loop for x below cols collect (aref chars (+ base x))) 'string))))
+    (setf (app-room app) :notebook
+          (app-note-path app) tmp-note
+          (app-note-source app) :local
+          (app-note-focus app) :editor
+          (app-note-sidebar app) t
+          (app-note-vim-mode app) :normal
+          (app-note-lines app) (list "  alpha beta gamma" "second line" "third line")
+          (app-note-row app) 0
+          (app-note-col app) 0
+          (app-note-dirty app) nil
+          (app-note-undo-stack app) nil)
+    (check "vim-starts-normal" (eq (app-note-vim-mode app) :normal))
+    ;; NORMAL motions: ^, w, b, $, 0, j, k, G, gg
+    (send-keys '(#\^))
+    (check "vim-motion-caret" (= (app-note-col app) 2))
+    (send-keys '(#\w))
+    (check "vim-motion-w" (= (app-note-col app) 8))
+    (send-keys '(#\b))
+    (check "vim-motion-b" (= (app-note-col app) 2))
+    (send-keys '(#\$))
+    (check "vim-motion-dollar" (= (app-note-col app) 17))
+    (send-keys '(#\0))
+    (check "vim-motion-0" (= (app-note-col app) 0))
+    (send-keys '(#\j #\l #\l))
+    (check "vim-motion-j-l" (and (= (app-note-row app) 1) (= (app-note-col app) 2)))
+    (send-keys '(#\h #\k))
+    (check "vim-motion-h-k" (and (= (app-note-row app) 0) (= (app-note-col app) 1)))
+    (send-keys '(#\G))
+    (check "vim-motion-G" (= (app-note-row app) 2))
+    (send-keys '(#\g #\g))
+    (check "vim-motion-gg" (and (= (app-note-row app) 0) (= (app-note-col app) 0)))
+    ;; Enter INSERT with i, a, o, O, type text, return with :esc
+    (send-keys '(#\^ #\i #\! :esc))
+    (check "vim-insert-i-esc"
+           (and (eq (app-note-vim-mode app) :normal)
+                (string= (first (app-note-lines app)) "  !alpha beta gamma")))
+    (send-keys '(#\a #\? :esc))
+    (check "vim-insert-a-esc"
+           (string= (first (app-note-lines app)) "  !?alpha beta gamma"))
+    (send-keys '(#\o #\h #\i :esc))
+    (check "vim-insert-o"
+           (and (= (length (app-note-lines app)) 4)
+                (string= (nth 1 (app-note-lines app)) "hi")))
+    (send-keys '(#\O #\t #\o #\p :esc))
+    (check "vim-insert-O"
+           (and (= (length (app-note-lines app)) 5)
+                (string= (nth 1 (app-note-lines app)) "top")
+                (string= (nth 2 (app-note-lines app)) "hi")))
+    ;; x, dd, yy, p, P, u (undo)
+    (send-keys '(#\0 #\x))
+    (check "vim-x-delete-char" (string= (nth 1 (app-note-lines app)) "op"))
+    (send-keys '(#\u))
+    (check "vim-u-undo-x" (string= (nth 1 (app-note-lines app)) "top"))
+    (send-keys '(#\d #\d))
+    (check "vim-dd-delete-line"
+           (and (= (length (app-note-lines app)) 4)
+                (string= (nth 1 (app-note-lines app)) "hi")
+                (app-note-yank-linewise app)
+                (equal (app-note-yank-buf app) '("top"))))
+    (send-keys '(#\p))
+    (check "vim-p-paste-below"
+           (and (= (length (app-note-lines app)) 5)
+                (string= (nth 2 (app-note-lines app)) "top")))
+    (send-keys '(#\y #\y #\P))
+    (check "vim-yy-P-paste-above"
+           (and (= (length (app-note-lines app)) 6)
+                (string= (nth 2 (app-note-lines app)) "top")
+                (string= (nth 3 (app-note-lines app)) "top")))
+    ;; Undo stack cap <= 64
+    (dotimes (i 70) (note-push-undo! app))
+    (check "vim-undo-stack-capped-64" (<= (length (app-note-undo-stack app)) 64))
+    ;; Character VISUAL (v): yank + delete + render highlight
+    (setf (app-note-lines app) (list "abcdef" "123456" "uvwxyz")
+          (app-note-row app) 0 (app-note-col app) 1)
+    (send-keys '(#\v #\l #\l))
+    (check "vim-visual-mode-active" (eq (app-note-vim-mode app) :visual))
+    (render-notebook app)
+    (let* ((g (app-grid app))
+           (r1 (grid-row-str g 1))
+           (sel-bg (theme-color (app-theme app) :sel)))
+      (check "vim-render-visual-badge" (not (null (search "VISUAL" r1))))
+      ;; Check at least one cell on text row 3 has sel-bg highlight
+      (check "vim-render-visual-highlight"
+             (loop for x below (cell-grid-cols g)
+                   thereis (= (aref (cell-grid-bgs g) (+ (* 3 (cell-grid-cols g)) x)) sel-bg))))
+    (send-keys '(#\y))
+    (check "vim-visual-yank"
+           (and (eq (app-note-vim-mode app) :normal)
+                (not (app-note-yank-linewise app))
+                (string= (app-note-yank-buf app) "bcd")))
+    (send-keys '(#\v #\l #\l #\d))
+    (check "vim-visual-delete"
+           (and (eq (app-note-vim-mode app) :normal)
+                (string= (first (app-note-lines app)) "aef")))
+    ;; Line VISUAL (V): yank + delete + render
+    (setf (app-note-row app) 0 (app-note-col app) 0)
+    (send-keys '(#\V #\j))
+    (check "vim-vline-mode-active" (eq (app-note-vim-mode app) :vline))
+    (render-notebook app)
+    (check "vim-render-vline-badge" (not (null (search "V-LINE" (grid-row-str (app-grid app) 1)))))
+    (send-keys '(#\y))
+    (check "vim-vline-yank"
+           (and (eq (app-note-vim-mode app) :normal)
+                (app-note-yank-linewise app)
+                (equal (app-note-yank-buf app) '("aef" "123456"))))
+    (send-keys '(#\V #\j #\d))
+    (check "vim-vline-delete"
+           (and (= (length (app-note-lines app)) 1)
+                (string= (first (app-note-lines app)) "uvwxyz")))
+    ;; Render INSERT and EX modes cleanly
+    (send-keys '(#\i))
+    (render-notebook app)
+    (check "vim-render-insert-badge" (not (null (search "INSERT" (grid-row-str (app-grid app) 1)))))
+    (send-keys '(:esc))
+    (render-notebook app)
+    (check "vim-render-normal-badge" (not (null (search "NORMAL" (grid-row-str (app-grid app) 1)))))
+    ;; Ex mode: :q when dirty refuses, :w saves, :q leaves to :list, :wq saves+leaves
+    (setf (app-note-dirty app) t)
+    (send-keys '(#\: #\q))
+    (render-notebook app)
+    (check "vim-render-ex-prompt" (not (null (search ":q" (grid-row-str (app-grid app) (- (cell-grid-rows (app-grid app)) 2))))))
+    (send-keys '(:enter))
+    (check "vim-ex-q-dirty-warns"
+           (and (eq (app-note-focus app) :editor)
+                (not (null (search "unsaved changes" (or (app-note-status app) ""))))))
+    (send-keys '(#\: #\w :enter))
+    (check "vim-ex-w-saves"
+           (and (not (app-note-dirty app))
+                (probe-file tmp-note)))
+    (send-keys '(#\: #\q :enter))
+    (check "vim-ex-q-clean-leaves-to-list" (eq (app-note-focus app) :list))
+    ;; Re-enter editor, edit, :wq saves and leaves
+    (send-keys '(:tab #\i #\* :esc #\: #\w #\q :enter))
+    (check "vim-ex-wq-saves-and-leaves"
+           (and (not (app-note-dirty app))
+                (eq (app-note-focus app) :list)))
+    (ignore-errors (delete-file tmp-note))))
 
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)

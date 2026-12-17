@@ -79,6 +79,15 @@
    (note-row         :initform 2     :accessor app-note-row)
    (note-col         :initform 0     :accessor app-note-col)
    (note-dirty       :initform nil   :accessor app-note-dirty)
+   ;; F5 Notebook Vim modal editing state
+   (note-vim-mode      :initform :normal :accessor app-note-vim-mode)      ; :normal | :insert | :visual | :vline | :ex
+   (note-pending-key   :initform nil     :accessor app-note-pending-key)   ; nil | #\g | #\d | #\y
+   (note-vis-start-row :initform 0       :accessor app-note-vis-start-row)
+   (note-vis-start-col :initform 0       :accessor app-note-vis-start-col)
+   (note-yank-buf      :initform ""      :accessor app-note-yank-buf)
+   (note-yank-linewise :initform nil     :accessor app-note-yank-linewise)
+   (note-ex-buf        :initform ""      :accessor app-note-ex-buf)
+   (note-undo-stack    :initform nil     :accessor app-note-undo-stack)
    ;; F6 Field hardware + serial
    (hw               :initform (make-hw-snapshot) :accessor app-hw)
    (last-hw-ms       :initform 0     :accessor app-last-hw-ms)
@@ -362,6 +371,10 @@
                 (app-note-col app) 0
                 (app-note-dirty app) nil
                 (app-note-focus app) :editor
+                (app-note-vim-mode app) :normal
+                (app-note-pending-key app) nil
+                (app-note-ex-buf app) ""
+                (app-note-undo-stack app) nil
                 (app-note-status app) (format nil "loaded rev:~A" (sy-note-revision note))
                 (app-last-echo app) (format nil "(sy-note-open ~S)" (sy-note-id note))
                 (app-dirty app) t)
@@ -744,6 +757,10 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (app-note-id app) nil
           (app-note-rev app) nil
           (app-note-title app) "cadrlet.md (local)"
+          (app-note-vim-mode app) :normal
+          (app-note-pending-key app) nil
+          (app-note-ex-buf app) ""
+          (app-note-undo-stack app) nil
           (app-note-status app) "local")
     (if (probe-file path)
         (ignore-errors
@@ -870,6 +887,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                  (send-transcript-tail st a)
                  (send-transcript-find st a)))))
         (:notebook
+         (setf (app-note-vim-mode app) :normal
+               (app-note-pending-key app) nil
+               (app-note-ex-buf app) "")
          (let ((sy (app-sy app)))
            (when (and (sy-configured-p sy) (null (sy-store-notes sy)))
              (multiple-value-bind (notes err) (sy-notes-refresh-store sy)
@@ -1029,28 +1049,39 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
               (grid-put g 0 lx "▸" (if tx-on amber-c rule-c) bar-bg (if tx-on +attr-bold+ 0) 1)
               (grid-put g 0 (1+ lx) "◂" (if rx-on green rule-c) bar-bg (if rx-on +attr-bold+ 0) 1)
               (setf sx lx))))
-        (let ((bl (blocked-agents))
-              (att (attention-agents))
-              (unr (unread-agents)))
+        (let ((st (app-store app))
+              (bl-n 0) (bl-first nil)
+              (att-n 0) (att-first nil)
+              (unr-n 0) (unr-first nil))
+          (declare (type fixnum bl-n att-n unr-n))
+          (dolist (a (store-agents st))
+            (let ((has-q (not (null (agent-question st a))))
+                  (is-blk (string= (agent-state a) "blocked")))
+              (when (or has-q is-blk)
+                (unless bl-first (setf bl-first a))
+                (incf bl-n))
+              (when (or has-q is-blk (agent-attention a))
+                (unless att-first (setf att-first a))
+                (incf att-n))
+              (when (and (agent-alive a) (agent-done-unread-p st a))
+                (unless unr-first (setf unr-first a))
+                (incf unr-n))))
           (multiple-value-bind (wstr wcol)
               (cond
                 ((and (app-prev-room app) (member (app-room app) '(:desk :docs)))
                  (values (format nil "↩ ~A [Alt+;]" (symbol-name (app-prev-room app))) cyan))
-                ((> (length bl) 0)
-                 (let ((a (first bl)))
-                   (values (format nil "▲ ~D BLOCKED: ~A@~A [Alt+A]"
-                                   (length bl) (agent-harness a) (agent-host a))
-                           (whisper-pulse-color th (app-anim-tick app)))))
-                ((> (length att) 0)
-                 (let ((a (first att)))
-                   (values (format nil "◆ ~D BELL: ~A@~A [Alt+A]"
-                                   (length att) (agent-harness a) (agent-host a))
-                           cyan)))
-                ((> (length unr) 0)
-                 (let ((a (first unr)))
-                   (values (format nil "λ ~D UNREAD: ~A@~A [Alt+U]"
-                                   (length unr) (agent-harness a) (agent-host a))
-                           green)))
+                ((> bl-n 0)
+                 (values (format nil "▲ ~D BLOCKED: ~A@~A [Alt+A]"
+                                 bl-n (agent-harness bl-first) (agent-host bl-first))
+                         (whisper-pulse-color th (app-anim-tick app))))
+                ((> att-n 0)
+                 (values (format nil "◆ ~D BELL: ~A@~A [Alt+A]"
+                                 att-n (agent-harness att-first) (agent-host att-first))
+                         cyan))
+                ((> unr-n 0)
+                 (values (format nil "λ ~D UNREAD: ~A@~A [Alt+U]"
+                                 unr-n (agent-harness unr-first) (agent-host unr-first))
+                         green))
                 (t (values "● CLEAR" green)))
             (let* ((avail (- sx x 3)))
               (when (> avail 8)
@@ -1669,6 +1700,72 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 
 (declaim (ftype (function (t &optional t) t) tab-sibling-agents))
 
+(defun agent-live-row-count (a)
+  "Return live terminal row count for AGENT (preferring side2.v2 direct grid)."
+  (cond
+    ((null a) 0)
+    ((and (agent-v2-grid a) (> (cl-side2:grid-rows (agent-v2-grid a)) 0))
+     (cl-side2:grid-rows (agent-v2-grid a)))
+    ((agent-screen-rows a) (length (agent-screen-rows a)))
+    (t (agent-rows a))))
+
+(defun paint-v2-grid-row (g gy sgrid sy pan cols fg bg)
+  "Paint row SY of cl-side2:side2-grid SGRID directly onto cell-grid G at row GY.
+Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
+  (declare (optimize (speed 3) (safety 1))
+           (type fixnum gy sy pan cols)
+           (type (unsigned-byte 32) fg bg))
+  (let ((grows (cell-grid-rows g))
+        (gcols (cell-grid-cols g))
+        (scols (the fixnum (cl-side2:grid-cols sgrid)))
+        (srows (the fixnum (cl-side2:grid-rows sgrid))))
+    (declare (type fixnum grows gcols scols srows))
+    (when (and (>= gy 0) (< gy grows) (>= sy 0) (< sy srows) (> scols 0))
+      (let* ((max-dx (min cols gcols (max 0 (- scols pan))))
+             (sbase (the fixnum (* sy scols)))
+             (dbase (the fixnum (* gy gcols)))
+             (cps (the (simple-array (unsigned-byte 32) (*)) (cl-side2:grid-codepoints sgrid)))
+             (sfg (the (simple-array (unsigned-byte 32) (*)) (cl-side2:grid-fg sgrid)))
+             (sbg (the (simple-array (unsigned-byte 32) (*)) (cl-side2:grid-bg sgrid)))
+             (sst (the (simple-array (unsigned-byte 32) (*)) (cl-side2:grid-style sgrid)))
+             (dchars (the (simple-array character (*)) (cell-grid-chars g)))
+             (dfgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-fgs g)))
+             (dbgs   (the (simple-array (unsigned-byte 32) (*)) (cell-grid-bgs g)))
+             (dattrs (the (simple-array (unsigned-byte 8) (*)) (cell-grid-attrs g)))
+             (last-pfg 0)
+             (last-rfg fg)
+             (last-pbg 0)
+             (last-rbg bg))
+        (declare (type fixnum max-dx sbase dbase)
+                 (type (unsigned-byte 32) last-pfg last-rfg last-pbg last-rbg))
+        (loop for dx fixnum from 0 below max-dx do
+          (let* ((sidx (the fixnum (+ sbase pan dx)))
+                 (didx (the fixnum (+ dbase dx)))
+                 (cp (aref cps sidx))
+                 (pfg (aref sfg sidx))
+                 (pbg (aref sbg sidx))
+                 (st (aref sst sidx)))
+            (declare (type fixnum sidx didx)
+                     (type (unsigned-byte 32) cp pfg pbg st))
+            (unless (= pfg last-pfg)
+              (setf last-pfg pfg
+                    last-rfg (decode-packed-v2-color pfg fg)))
+            (unless (= pbg last-pbg)
+              (setf last-pbg pbg
+                    last-rbg (decode-packed-v2-color pbg bg)))
+            (let* ((ra (logand st #xFF))
+                   (ru (ldb (byte 8 8) st))
+                   (attr (the (unsigned-byte 8)
+                              (logior (logand ra 31)
+                                      (if (> ru 0) +attr-underline+ 0))))
+                   (ch (if (or (= cp 0) (< cp 32) (= cp 127))
+                           #\Space
+                           (code-char cp))))
+              (setf (aref dchars didx) ch
+                    (aref dfgs didx)   last-rfg
+                    (aref dbgs didx)   last-rbg
+                    (aref dattrs didx) attr))))))))
+
 (defun paint-terminal-runs (g gy runs pan cols fg bg)
   "Paint side2d Ghostty runs onto row GY directly into cell-grid G with zero per-char allocations."
   (declare (optimize (speed 3) (safety 1))
@@ -1740,13 +1837,18 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (grid-put g 1 1 left fg-s bg2 +attr-bold+ (max 10 (- cols (length right) 4)))
           (grid-put g 1 (max 1 (- cols (length right) 1)) right
                     (if scrolling amber cyan) bg2 +attr-bold+)
-          ;; Paint runs from Ghostty terminal snapshot/diff (plus scrollback when sb-off > 0)
-          (let ((srows (agent-screen-rows a))
-                (pan (if follow 0 (app-pan-x app))))
-            (if (null srows)
+          ;; Paint live rows directly from cl-side2:side2-grid in v2 mode (zero GC churn),
+          ;; falling back cleanly to agent-screen-rows for v1 and primary-screen scrollback.
+          (let* ((v2g (agent-v2-grid a))
+                 (use-v2 (and v2g (> (cl-side2:grid-rows v2g) 0) (> (cl-side2:grid-cols v2g) 0)))
+                 (srows (agent-screen-rows a))
+                 (live-len (cond (use-v2 (cl-side2:grid-rows v2g))
+                                 (srows (length srows))
+                                 (t 0)))
+                 (pan (if follow 0 (app-pan-x app))))
+            (if (zerop live-len)
                 (grid-put g 3 2 "Attaching to side2d terminal stream..." dim bg)
-                (let* ((live-len (length srows))
-                       (max-py (if follow 0 (max 0 (- live-len view-rows))))
+                (let* ((max-py (if follow 0 (max 0 (- live-len view-rows))))
                        (py (max 0 (min max-py (app-pan-y app)))))
                   (setf (app-pan-y app) py)
                   (if (and scrolling (> sb-tot 0))
@@ -1765,23 +1867,28 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                                          (when (= vy 0)
                                            (grid-put g gy 2 "… loading scrollback …" dim bg 0 (- cols 4))))))
                                   (t
-                                   (let* ((sy (- virt sb-tot))
-                                          (runs (and (< sy live-len) (aref srows sy))))
-                                     (when runs
-                                       (paint-terminal-runs g gy runs pan cols fg bg)))))))
+                                   (let ((sy (- virt sb-tot)))
+                                     (when (< sy live-len)
+                                       (if use-v2
+                                           (paint-v2-grid-row g gy v2g sy pan cols fg bg)
+                                           (let ((runs (aref srows sy)))
+                                             (when runs
+                                               (paint-terminal-runs g gy runs pan cols fg bg))))))))))
                       ;; Standard live screen render
                       (let ((scroll-y (max 0 (- live-len view-rows py))))
                         (loop for vy below view-rows
                               for sy = (+ scroll-y vy)
                               for gy = (+ 2 vy)
                               when (< sy live-len) do
-                                (paint-terminal-runs g gy (aref srows sy) pan cols fg bg))))))
+                                (if use-v2
+                                    (paint-v2-grid-row g gy v2g sy pan cols fg bg)
+                                    (paint-terminal-runs g gy (aref srows sy) pan cols fg bg)))))))
             ;; Position cursor when visible, at live tail, and not obscured by F12 overlay
-            (when (and (not scrolling) (agent-cursor-vis a)
+            (when (and (not scrolling) (agent-cursor-vis a) (> live-len 0)
                        (not (app-f12-open app)) (not (app-interactor-open app)))
-              (let* ((max-py (if (or follow (null srows)) 0 (max 0 (- (length srows) view-rows))))
+              (let* ((max-py (if follow 0 (max 0 (- live-len view-rows))))
                      (py (max 0 (min max-py (app-pan-y app))))
-                     (scroll-y (if srows (max 0 (- (length srows) view-rows py)) 0))
+                     (scroll-y (max 0 (- live-len view-rows py)))
                      (cy (+ 2 (- (agent-cursor-y a) scroll-y)))
                      (cx (- (agent-cursor-x a) pan)))
                 (when (and (>= cy 2) (< cy (1- rows)) (>= cx 0) (< cx cols))
@@ -2072,6 +2179,586 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
 (defun notebook-entries-count (app)
   (1+ (length (sy-store-notes (app-sy app)))))
 
+;;; ============================================================================
+;;; F5 Notebook Minimal Vim Modal Helpers
+;;; ============================================================================
+
+(defun note-ensure-nonempty! (app)
+  "Guarantee note-lines has at least one string and note-row is in bounds."
+  (when (null (app-note-lines app))
+    (setf (app-note-lines app) (list "")))
+  (let ((n (length (app-note-lines app))))
+    (setf (app-note-row app) (max 0 (min (1- n) (app-note-row app))))))
+
+(defun note-clamp-col! (app &optional insert-p)
+  "Clamp note-col to valid range for current line (allowing len in INSERT, max(0, len-1) in NORMAL/VISUAL)."
+  (note-ensure-nonempty! app)
+  (let* ((cur (nth (app-note-row app) (app-note-lines app)))
+         (len (length cur))
+         (max-c (if insert-p len (max 0 (1- len)))))
+    (setf (app-note-col app) (max 0 (min max-c (app-note-col app))))))
+
+(defun note-push-undo! (app)
+  "Snapshot current note buffer + cursor onto undo stack (capped at 64 snapshots)."
+  (note-ensure-nonempty! app)
+  (let* ((snap (list (mapcar #'copy-seq (app-note-lines app))
+                     (app-note-row app)
+                     (app-note-col app)))
+         (stk (cons snap (app-note-undo-stack app))))
+    (setf (app-note-undo-stack app)
+          (if (> (length stk) 64) (subseq stk 0 64) stk))))
+
+(defun note-pop-undo! (app)
+  "Restore most recent undo snapshot, if any."
+  (let ((stk (app-note-undo-stack app)))
+    (if (null stk)
+        (setf (app-note-status app) "already at oldest change"
+              (app-dirty app) t)
+        (destructuring-bind (lines r c) (car stk)
+          (setf (app-note-undo-stack app) (cdr stk)
+                (app-note-lines app) (or (mapcar #'copy-seq lines) (list ""))
+                (app-note-row app) r
+                (app-note-col app) c
+                (app-note-dirty app) t
+                (app-note-status app) "undo"
+                (app-dirty app) t)
+          (note-clamp-col! app nil)))))
+
+(defun note-first-nonblank-col (line)
+  (let ((pos (position-if-not (lambda (ch) (or (char= ch #\Space) (char= ch #\Tab))) line)))
+    (or pos 0)))
+
+(defun %note-word-char-p (ch)
+  (or (alphanumericp ch) (char= ch #\_)))
+
+(defun %note-space-p (ch)
+  (or (char= ch #\Space) (char= ch #\Tab)))
+
+(defun note-move-word-forward! (app)
+  "Vim 'w' motion: advance to start of next word."
+  (note-ensure-nonempty! app)
+  (let* ((lines (app-note-lines app))
+         (nlines (length lines))
+         (r (app-note-row app))
+         (c (app-note-col app))
+         (cur (nth r lines))
+         (len (length cur)))
+    (cond
+      ((< c len)
+       (let ((ch (char cur c)))
+         (cond
+           ((%note-word-char-p ch)
+            (loop while (and (< c len) (%note-word-char-p (char cur c))) do (incf c)))
+           ((not (%note-space-p ch))
+            (loop while (and (< c len)
+                             (not (%note-word-char-p (char cur c)))
+                             (not (%note-space-p (char cur c))))
+                  do (incf c))))
+         (loop while (and (< c len) (%note-space-p (char cur c))) do (incf c))
+         (if (< c len)
+             (setf (app-note-col app) c)
+             (if (< (1+ r) nlines)
+                 (let ((nxt (nth (1+ r) lines)))
+                   (setf (app-note-row app) (1+ r)
+                         (app-note-col app) (note-first-nonblank-col nxt)))
+                 (setf (app-note-col app) (max 0 (1- len)))))))
+      ((< (1+ r) nlines)
+       (let ((nxt (nth (1+ r) lines)))
+         (setf (app-note-row app) (1+ r)
+               (app-note-col app) (note-first-nonblank-col nxt)))))
+    (note-clamp-col! app nil)
+    (setf (app-dirty app) t)))
+
+(defun note-move-word-backward! (app)
+  "Vim 'b' motion: move backward to start of previous word."
+  (note-ensure-nonempty! app)
+  (let* ((lines (app-note-lines app))
+         (r (app-note-row app))
+         (c (app-note-col app)))
+    ;; Step left one position (wrapping to end of previous line if at col 0)
+    (cond
+      ((> c 0) (decf c))
+      ((> r 0)
+       (decf r)
+       (let ((plen (length (nth r lines))))
+         (setf c (max 0 (1- plen)))))
+      (t
+       (setf (app-note-row app) 0 (app-note-col app) 0 (app-dirty app) t)
+       (return-from note-move-word-backward!)))
+    ;; Skip whitespace backward across lines
+    (loop
+      (let* ((ln (nth r lines))
+             (len (length ln)))
+        (when (zerop len)
+          (if (> r 0)
+              (progn (decf r) (setf c (max 0 (1- (length (nth r lines))))))
+              (progn (setf c 0) (return))))
+        (setf c (min c (max 0 (1- len))))
+        (if (%note-space-p (char ln c))
+            (cond
+              ((> c 0) (decf c))
+              ((> r 0) (decf r) (setf c (max 0 (1- (length (nth r lines))))))
+              (t (return)))
+            (return))))
+    ;; Walk back to start of word or punct run
+    (let* ((ln (nth r lines))
+           (len (length ln)))
+      (when (> len 0)
+        (let ((word-p (%note-word-char-p (char ln c))))
+          (if word-p
+              (loop while (and (> c 0) (%note-word-char-p (char ln (1- c)))) do (decf c))
+              (loop while (and (> c 0)
+                               (not (%note-word-char-p (char ln (1- c))))
+                               (not (%note-space-p (char ln (1- c)))))
+                    do (decf c))))))
+    (setf (app-note-row app) r
+          (app-note-col app) c
+          (app-dirty app) t)
+    (note-clamp-col! app nil)))
+
+(defun note-visual-bounds (app)
+  "Return normalized (values r0 c0 r1 c1) for active :visual or :vline selection."
+  (note-ensure-nonempty! app)
+  (let* ((lines (app-note-lines app))
+         (n (length lines))
+         (sr (max 0 (min (1- n) (app-note-vis-start-row app))))
+         (sc (app-note-vis-start-col app))
+         (cr (app-note-row app))
+         (cc (app-note-col app)))
+    (if (eq (app-note-vim-mode app) :vline)
+        (let ((r0 (min sr cr))
+              (r1 (max sr cr)))
+          (values r0 0 r1 (length (nth r1 lines))))
+        (if (or (< sr cr) (and (= sr cr) (<= sc cc)))
+            (values sr sc cr cc)
+            (values cr cc sr sc)))))
+
+(defun note-apply-motion! (app key page)
+  "Apply a Vim motion key in :normal, :visual, or :vline mode. Returns T if handled."
+  (note-ensure-nonempty! app)
+  (let* ((lines (app-note-lines app))
+         (n (length lines))
+         (r (app-note-row app))
+         (c (app-note-col app))
+         (cur (nth r lines)))
+    (cond
+      ((or (eql key #\h) (eq key :left))
+       (when (> c 0) (setf (app-note-col app) (1- c) (app-dirty app) t))
+       t)
+      ((or (eql key #\l) (eq key :right))
+       (when (< (1+ c) (length cur)) (setf (app-note-col app) (1+ c) (app-dirty app) t))
+       t)
+      ((or (eql key #\j) (eq key :down))
+       (when (< (1+ r) n)
+         (setf (app-note-row app) (1+ r) (app-dirty app) t)
+         (note-clamp-col! app nil))
+       t)
+      ((or (eql key #\k) (eq key :up))
+       (when (> r 0)
+         (setf (app-note-row app) (1- r) (app-dirty app) t)
+         (note-clamp-col! app nil))
+       t)
+      ((or (eql key #\0) (eq key :home))
+       (setf (app-note-col app) 0 (app-dirty app) t)
+       t)
+      ((eql key #\^)
+       (setf (app-note-col app) (note-first-nonblank-col cur) (app-dirty app) t)
+       t)
+      ((or (eql key #\$) (eq key :end))
+       (setf (app-note-col app) (max 0 (1- (length cur))) (app-dirty app) t)
+       t)
+      ((eql key #\w)
+       (note-move-word-forward! app)
+       t)
+      ((eql key #\b)
+       (note-move-word-backward! app)
+       t)
+      ((eql key #\G)
+       (setf (app-note-row app) (max 0 (1- n)) (app-note-col app) 0 (app-dirty app) t)
+       (note-clamp-col! app nil)
+       t)
+      ((eq key :pgup)
+       (setf (app-note-row app) (max 0 (- r page)) (app-dirty app) t)
+       (note-clamp-col! app nil)
+       t)
+      ((eq key :pgdn)
+       (setf (app-note-row app) (min (1- n) (+ r page)) (app-dirty app) t)
+       (note-clamp-col! app nil)
+       t)
+      (t nil))))
+
+(defun note-paste! (app &key before)
+  "Paste note-yank-buf linewise (below/above) or characterwise (after/before)."
+  (note-ensure-nonempty! app)
+  (let ((ybuf (app-note-yank-buf app))
+        (linewise (app-note-yank-linewise app))
+        (lines (app-note-lines app))
+        (r (app-note-row app))
+        (c (app-note-col app)))
+    (cond
+      ((and linewise (listp ybuf) ybuf)
+       (note-push-undo! app)
+       (let* ((copies (mapcar #'copy-seq ybuf))
+              (ins-at (if before r (1+ r))))
+         (setf (app-note-lines app)
+               (append (subseq lines 0 ins-at) copies (nthcdr ins-at lines))
+               (app-note-row app) ins-at
+               (app-note-col app) 0
+               (app-note-dirty app) t
+               (app-dirty app) t)
+         (note-clamp-col! app nil)))
+      ((and (not linewise) (stringp ybuf) (> (length ybuf) 0))
+       (note-push-undo! app)
+       (let* ((cur (nth r lines))
+              (len (length cur))
+              (ins-c (if before
+                         (min len c)
+                         (if (zerop len) 0 (min len (1+ c)))))
+              (head (subseq cur 0 ins-c))
+              (tail (subseq cur ins-c))
+              (parts (split-lines-lf ybuf)))
+         (if (= (length parts) 1)
+             (let ((p0 (first parts)))
+               (setf (nth r lines) (concatenate 'string head p0 tail)
+                     (app-note-col app) (max 0 (+ ins-c (length p0) -1))
+                     (app-note-dirty app) t
+                     (app-dirty app) t))
+             (let* ((first-ln (concatenate 'string head (first parts)))
+                    (mid-lns (butlast (rest parts)))
+                    (last-part (car (last parts)))
+                    (last-ln (concatenate 'string last-part tail))
+                    (inserted (append (list first-ln) mid-lns (list last-ln))))
+               (setf (app-note-lines app)
+                     (append (subseq lines 0 r) inserted (nthcdr (1+ r) lines))
+                     (app-note-row app) (+ r (1- (length inserted)))
+                     (app-note-col app) (max 0 (1- (length last-part)))
+                     (app-note-dirty app) t
+                     (app-dirty app) t)))
+         (note-clamp-col! app nil))))))
+
+(defun note-leave-editor! (app)
+  "Leave F5 NOTE editor cleanly: switch to notes sidebar if visible, else return to Desk."
+  (setf (app-note-vim-mode app) :normal
+        (app-note-pending-key app) nil
+        (app-note-ex-buf app) "")
+  (if (app-note-sidebar app)
+      (setf (app-note-focus app) :list (app-dirty app) t)
+      (switch-room app :desk)))
+
+(defun note-exec-ex-command! (app raw-cmd)
+  "Execute minimal Vim Ex command (:w, :q, :q!, :wq, :x)."
+  (let ((cmd (string-trim '(#\Space #\Tab) raw-cmd)))
+    (setf (app-note-vim-mode app) :normal
+          (app-note-pending-key app) nil
+          (app-note-ex-buf app) ""
+          (app-dirty app) t)
+    (cond
+      ((zerop (length cmd)) nil)
+      ((string= cmd "w")
+       (save-notebook app))
+      ((string= cmd "q")
+       (if (app-note-dirty app)
+           (setf (app-note-status app) "; unsaved changes (use :w or :q!)"
+                 (app-last-echo app) "; unsaved changes (use :w or :q!)")
+           (note-leave-editor! app)))
+      ((string= cmd "q!")
+       (setf (app-note-status app) "closed (unsaved)")
+       (note-leave-editor! app))
+      ((or (string= cmd "wq") (string= cmd "x"))
+       (save-notebook app)
+       (unless (app-note-dirty app)
+         (note-leave-editor! app)))
+      (t
+       (setf (app-note-status app) (format nil "E492: Not an editor command: :~A" cmd)
+             (app-last-echo app) (format nil "; unknown :~A" cmd))))))
+
+(defun note-yank-or-delete-visual! (app &key delete-p)
+  "Yank (and optionally delete) active :visual or :vline selection and return to :normal."
+  (note-ensure-nonempty! app)
+  (multiple-value-bind (r0 c0 r1 c1) (note-visual-bounds app)
+    (let* ((lines (app-note-lines app))
+           (mode (app-note-vim-mode app)))
+      (if (eq mode :vline)
+          (let ((selected (loop for i from r0 to r1 collect (copy-seq (nth i lines)))))
+            (setf (app-note-yank-buf app) selected
+                  (app-note-yank-linewise app) t)
+            (when delete-p
+              (note-push-undo! app)
+              (let ((remaining (append (subseq lines 0 r0) (nthcdr (1+ r1) lines))))
+                (setf (app-note-lines app) (or remaining (list ""))
+                      (app-note-dirty app) t)))
+            (setf (app-note-row app) (min r0 (1- (length (app-note-lines app))))
+                  (app-note-col app) 0
+                  (app-note-vim-mode app) :normal
+                  (app-note-pending-key app) nil
+                  (app-note-status app) (format nil "~D line~P ~A"
+                                                (length selected) (length selected)
+                                                (if delete-p "deleted" "yanked"))
+                  (app-dirty app) t)
+            (note-clamp-col! app nil))
+          ;; Characterwise :visual
+          (let* ((l0 (nth r0 lines))
+                 (l1 (nth r1 lines))
+                 (sc0 (max 0 (min (length l0) c0)))
+                 (ec1 (max 0 (min (length l1) (1+ c1))))
+                 (yanked
+                   (if (= r0 r1)
+                       (subseq l0 sc0 (max sc0 ec1))
+                       (with-output-to-string (out)
+                         (write-string (subseq l0 sc0) out)
+                         (loop for i from (1+ r0) below r1 do
+                           (write-char #\Newline out)
+                           (write-string (nth i lines) out))
+                         (write-char #\Newline out)
+                         (write-string (subseq l1 0 ec1) out)))))
+            (setf (app-note-yank-buf app) yanked
+                  (app-note-yank-linewise app) nil)
+            (when delete-p
+              (note-push-undo! app)
+              (let* ((merged (concatenate 'string (subseq l0 0 sc0) (subseq l1 ec1)))
+                     (new-lines (append (subseq lines 0 r0)
+                                        (list merged)
+                                        (nthcdr (1+ r1) lines))))
+                (setf (app-note-lines app) (or new-lines (list ""))
+                      (app-note-dirty app) t)))
+            (setf (app-note-row app) (min r0 (1- (length (app-note-lines app))))
+                  (app-note-col app) sc0
+                  (app-note-vim-mode app) :normal
+                  (app-note-pending-key app) nil
+                  (app-note-status app) (if delete-p "deleted selection" "yanked selection")
+                  (app-dirty app) t)
+            (note-clamp-col! app nil))))))
+
+(defun handle-notebook-editor-key (app key page)
+  "Handle Vim modal keys (:normal, :insert, :visual, :vline, :ex) in F5 NOTE editor."
+  (note-ensure-nonempty! app)
+  (let* ((mode (or (app-note-vim-mode app) :normal))
+         (lines (app-note-lines app))
+         (r (app-note-row app))
+         (c (app-note-col app))
+         (cur (nth r lines)))
+    (case mode
+      ;; --- Ex command prompt (:w, :q, :q!, :wq, :x) ---
+      (:ex
+       (cond
+         ((eq key :esc)
+          (setf (app-note-vim-mode app) :normal
+                (app-note-ex-buf app) ""
+                (app-dirty app) t))
+         ((eq key :enter)
+          (note-exec-ex-command! app (app-note-ex-buf app)))
+         ((eq key :backspace)
+          (let ((buf (app-note-ex-buf app)))
+            (if (> (length buf) 0)
+                (setf (app-note-ex-buf app) (subseq buf 0 (1- (length buf)))
+                      (app-dirty app) t)
+                (setf (app-note-vim-mode app) :normal
+                      (app-dirty app) t))))
+         ((characterp key)
+          (setf (app-note-ex-buf app)
+                (concatenate 'string (app-note-ex-buf app) (string key))
+                (app-dirty app) t))))
+
+      ;; --- INSERT mode ---
+      (:insert
+       (cond
+         ((eq key :esc)
+          (setf (app-note-vim-mode app) :normal
+                (app-note-pending-key app) nil
+                (app-note-col app) (max 0 (min (max 0 (1- (length cur)))
+                                               (if (> c 0) (1- c) 0)))
+                (app-dirty app) t))
+         ((eq key :up)
+          (when (> r 0)
+            (setf (app-note-row app) (1- r)
+                  (app-note-col app) (min c (length (nth (1- r) lines)))
+                  (app-dirty app) t)))
+         ((eq key :down)
+          (when (< (1+ r) (length lines))
+            (setf (app-note-row app) (1+ r)
+                  (app-note-col app) (min c (length (nth (1+ r) lines)))
+                  (app-dirty app) t)))
+         ((eq key :pgup)
+          (let ((nr (max 0 (- r page))))
+            (setf (app-note-row app) nr
+                  (app-note-col app) (min c (length (nth nr lines)))
+                  (app-dirty app) t)))
+         ((eq key :pgdn)
+          (let ((nr (min (1- (length lines)) (+ r page))))
+            (setf (app-note-row app) nr
+                  (app-note-col app) (min c (length (nth nr lines)))
+                  (app-dirty app) t)))
+         ((eq key :home)  (setf (app-note-col app) 0 (app-dirty app) t))
+         ((eq key :end)   (setf (app-note-col app) (length cur) (app-dirty app) t))
+         ((eq key :left)  (when (> c 0) (setf (app-note-col app) (1- c) (app-dirty app) t)))
+         ((eq key :right) (when (< c (length cur)) (setf (app-note-col app) (1+ c) (app-dirty app) t)))
+         ((eq key :tab)
+          (setf (nth r lines) (concatenate 'string (subseq cur 0 c) "  " (subseq cur c))
+                (app-note-col app) (+ c 2)
+                (app-note-dirty app) t
+                (app-dirty app) t))
+         ((eq key :enter)
+          (let ((head (subseq cur 0 c))
+                (tail (subseq cur c)))
+            (setf (nth r lines) head
+                  (app-note-lines app) (append (subseq lines 0 (1+ r)) (list tail) (nthcdr (1+ r) lines))
+                  (app-note-row app) (1+ r)
+                  (app-note-col app) 0
+                  (app-note-dirty app) t
+                  (app-dirty app) t)))
+         ((eq key :backspace)
+          (cond
+            ((> c 0)
+             (setf (nth r lines) (concatenate 'string (subseq cur 0 (1- c)) (subseq cur c))
+                   (app-note-col app) (1- c)
+                   (app-note-dirty app) t (app-dirty app) t))
+            ((> r 0)
+             (let* ((prev (nth (1- r) lines))
+                    (new-c (length prev)))
+               (setf (nth (1- r) lines) (concatenate 'string prev cur)
+                     (app-note-lines app) (append (subseq lines 0 r) (nthcdr (1+ r) lines))
+                     (app-note-row app) (1- r)
+                     (app-note-col app) new-c
+                     (app-note-dirty app) t (app-dirty app) t)))))
+         ((eq key :delete)
+          (cond
+            ((< c (length cur))
+             (setf (nth r lines) (concatenate 'string (subseq cur 0 c) (subseq cur (1+ c)))
+                   (app-note-dirty app) t (app-dirty app) t))
+            ((< (1+ r) (length lines))
+             (let ((nxt (nth (1+ r) lines)))
+               (setf (nth r lines) (concatenate 'string cur nxt)
+                     (app-note-lines app) (append (subseq lines 0 (1+ r)) (nthcdr (+ r 2) lines))
+                     (app-note-dirty app) t (app-dirty app) t)))))
+         ((characterp key)
+          (setf (nth r lines) (concatenate 'string (subseq cur 0 c) (string key) (subseq cur c))
+                (app-note-col app) (1+ c)
+                (app-note-dirty app) t (app-dirty app) t))))
+
+      ;; --- VISUAL & V-LINE modes ---
+      ((:visual :vline)
+       (let ((pend (app-note-pending-key app)))
+         (when pend
+           (setf (app-note-pending-key app) nil (app-dirty app) t)
+           (when (and (eql pend #\g) (eql key #\g))
+             (setf (app-note-row app) 0 (app-note-col app) 0 (app-dirty app) t)
+             (note-clamp-col! app nil))
+           (return-from handle-notebook-editor-key)))
+       (cond
+         ((eq key :esc)
+          (setf (app-note-vim-mode app) :normal (app-note-pending-key app) nil (app-dirty app) t))
+         ((eql key #\v)
+          (setf (app-note-vim-mode app) (if (eq mode :visual) :normal :visual)
+                (app-dirty app) t))
+         ((eql key #\V)
+          (setf (app-note-vim-mode app) (if (eq mode :vline) :normal :vline)
+                (app-dirty app) t))
+         ((eql key #\g)
+          (setf (app-note-pending-key app) #\g (app-dirty app) t))
+         ((or (eql key #\d) (eql key #\x) (eq key :delete))
+          (note-yank-or-delete-visual! app :delete-p t))
+         ((eql key #\y)
+          (note-yank-or-delete-visual! app :delete-p nil))
+         (t
+          (note-apply-motion! app key page))))
+
+      ;; --- NORMAL mode ---
+      (otherwise
+       (let ((pend (app-note-pending-key app)))
+         (when pend
+           (setf (app-note-pending-key app) nil (app-dirty app) t)
+           (cond
+             ((and (eql pend #\g) (eql key #\g))
+              (setf (app-note-row app) 0 (app-note-col app) 0 (app-dirty app) t)
+              (note-clamp-col! app nil))
+             ((and (eql pend #\d) (eql key #\d))
+              (note-push-undo! app)
+              (setf (app-note-yank-buf app) (list (copy-seq cur))
+                    (app-note-yank-linewise app) t)
+              (let ((rem (append (subseq lines 0 r) (nthcdr (1+ r) lines))))
+                (setf (app-note-lines app) (or rem (list ""))
+                      (app-note-row app) (min r (1- (length (or rem (list "")))))
+                      (app-note-col app) 0
+                      (app-note-dirty app) t
+                      (app-note-status app) "1 line deleted"
+                      (app-dirty app) t)
+                (note-clamp-col! app nil)))
+             ((and (eql pend #\y) (eql key #\y))
+              (setf (app-note-yank-buf app) (list (copy-seq cur))
+                    (app-note-yank-linewise app) t
+                    (app-note-status app) "1 line yanked"
+                    (app-dirty app) t)))
+           (return-from handle-notebook-editor-key)))
+       (cond
+         ((note-apply-motion! app key page) nil)
+         ((member key '(#\g #\d #\y))
+          (setf (app-note-pending-key app) key (app-dirty app) t))
+         ((eql key #\i)
+          (note-push-undo! app)
+          (setf (app-note-vim-mode app) :insert (app-dirty app) t))
+         ((eql key #\a)
+          (note-push-undo! app)
+          (setf (app-note-col app) (if (zerop (length cur)) 0 (min (length cur) (1+ c)))
+                (app-note-vim-mode app) :insert
+                (app-dirty app) t))
+         ((eql key #\I)
+          (note-push-undo! app)
+          (setf (app-note-col app) (note-first-nonblank-col cur)
+                (app-note-vim-mode app) :insert
+                (app-dirty app) t))
+         ((eql key #\A)
+          (note-push-undo! app)
+          (setf (app-note-col app) (length cur)
+                (app-note-vim-mode app) :insert
+                (app-dirty app) t))
+         ((eql key #\o)
+          (note-push-undo! app)
+          (setf (app-note-lines app) (append (subseq lines 0 (1+ r)) (list "") (nthcdr (1+ r) lines))
+                (app-note-row app) (1+ r)
+                (app-note-col app) 0
+                (app-note-dirty app) t
+                (app-note-vim-mode app) :insert
+                (app-dirty app) t))
+         ((eql key #\O)
+          (note-push-undo! app)
+          (setf (app-note-lines app) (append (subseq lines 0 r) (list "") (nthcdr r lines))
+                (app-note-row app) r
+                (app-note-col app) 0
+                (app-note-dirty app) t
+                (app-note-vim-mode app) :insert
+                (app-dirty app) t))
+         ((or (eql key #\x) (eq key :delete))
+          (when (and (> (length cur) 0) (< c (length cur)))
+            (note-push-undo! app)
+            (setf (app-note-yank-buf app) (subseq cur c (1+ c))
+                  (app-note-yank-linewise app) nil
+                  (nth r lines) (concatenate 'string (subseq cur 0 c) (subseq cur (1+ c)))
+                  (app-note-dirty app) t
+                  (app-dirty app) t)
+            (note-clamp-col! app nil)))
+         ((eql key #\p)
+          (note-paste! app :before nil))
+         ((eql key #\P)
+          (note-paste! app :before t))
+         ((eql key #\u)
+          (note-pop-undo! app))
+         ((eql key #\v)
+          (setf (app-note-vim-mode app) :visual
+                (app-note-vis-start-row app) r
+                (app-note-vis-start-col app) c
+                (app-dirty app) t))
+         ((eql key #\V)
+          (setf (app-note-vim-mode app) :vline
+                (app-note-vis-start-row app) r
+                (app-note-vis-start-col app) c
+                (app-dirty app) t))
+         ((eql key #\:)
+          (setf (app-note-vim-mode app) :ex
+                (app-note-ex-buf app) ""
+                (app-dirty app) t))
+         ((eq key :esc)
+          (setf (app-note-pending-key app) nil (app-dirty app) t)))))))
+
 (defun render-notebook (app)
   (let* ((g (app-grid app))
          (cols (cell-grid-cols g))
@@ -2079,6 +2766,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
          (th (app-theme app))
          (bg (theme-color th :bg))
          (bg2 (theme-color th :bg2))
+         (bar-bg (theme-color th :bar))
          (sel-bg (theme-color th :sel))
          (fg (theme-color th :fg))
          (fg-s (theme-color th :fg-strong))
@@ -2087,11 +2775,13 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
          (cyan (theme-color th :cyan))
          (amber (theme-color th :amber))
          (green (theme-color th :green))
+         (tag-fg (theme-color th :tag-fg))
          (sy (app-sy app))
          (notes (sy-store-notes sy))
          (show-side (and (app-note-sidebar app) (>= cols 76)))
          (split (if show-side (max 26 (min 34 (floor (* cols 28) 100))) 0))
-         (focus-list (and show-side (eq (app-note-focus app) :list))))
+         (focus-list (and show-side (eq (app-note-focus app) :list)))
+         (vmode (or (app-note-vim-mode app) :normal)))
     ;; Left Switchyard Notes sidebar
     (when show-side
       (grid-vline g split 1 (1- rows) rule bg)
@@ -2129,34 +2819,89 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                 (if focus-list "Enter open  n new  r sync  Tab edit" "Tab list  Ctrl+B hide")
                 dim bg 0 (- split 3)))
 
-    ;; Right (or full-width) Markdown Editor pane
-    (let* ((ex (if show-side (+ split 2) 2))
-           (ew (- cols ex 1))
-           (src-tag (if (eq (app-note-source app) :switchyard)
-                        (format nil "SY:~A" (app-note-id app))
-                        "LOCAL"))
-           (hdr (format nil "~A · ~A~A~@[ · ~A~]"
-                        src-tag
-                        (or (app-note-title app) "untitled")
-                        (if (app-note-dirty app) " [mod]" "")
-                        (app-note-status app)))
-           (hints "Ctrl+S save  Ctrl+R reload  Tab list  PgUp/Dn"))
-      (grid-put g 1 ex hdr (if (app-note-dirty app) amber cyan) bg +attr-bold+
-                (max 10 (- ew (length hints) 2)))
-      (when (> ew (+ (length hints) 14))
-        (grid-put g 1 (- (+ ex ew) (length hints)) hints dim bg))
-      (grid-hline g 2 (if show-side (1+ split) 0) (if show-side (- cols split 1) cols) rule bg)
-      (let* ((lines (app-note-lines app))
-             (avail (max 1 (- rows 4)))
-             (start (max 0 (- (app-note-row app) (max 0 (- avail 4))))))
-        (loop for i below avail
-              for li = (+ start i)
-              while (< li (length lines)) do
-                (grid-put g (+ 3 i) ex (nth li lines) fg-s bg 0 ew))
-        (when (and (not focus-list) (not (app-interactor-open app)) (not (app-fuzzy-open app)))
-          (setf (cell-grid-cursor-x g) (min (- cols 2) (+ ex (app-note-col app)))
-                (cell-grid-cursor-y g) (+ 3 (- (app-note-row app) start))
-                (cell-grid-cursor-visible g) t))))))
+    ;; Right (or full-width) Vim Modal Markdown Editor pane
+    (multiple-value-bind (badge-lbl badge-bg)
+        (case vmode
+          (:insert (values " INSERT " green))
+          (:visual (values " VISUAL " amber))
+          (:vline  (values " V-LINE " amber))
+          (:ex     (values " :CMD "   fg-s))
+          (otherwise (values " NORMAL " cyan)))
+      (let* ((ex (if show-side (+ split 2) 2))
+             (ew (max 8 (- cols ex 1)))
+             (src-tag (if (eq (app-note-source app) :switchyard)
+                          (format nil "SY:~A" (app-note-id app))
+                          "LOCAL"))
+             (hdr (format nil "~A · ~A~A~@[ · ~A~]"
+                          src-tag
+                          (or (app-note-title app) "untitled")
+                          (if (app-note-dirty app) " [mod]" "")
+                          (app-note-status app)))
+             (badge-w (length badge-lbl)))
+        ;; Header row: color-coded Vim mode badge + document header
+        (grid-put g 1 ex badge-lbl tag-fg badge-bg +attr-bold+)
+        (grid-put g 1 (+ ex badge-w 1) hdr (if (app-note-dirty app) amber cyan) bg +attr-bold+
+                  (max 4 (- ew badge-w 1)))
+        (grid-hline g 2 (if show-side (1+ split) 0) (if show-side (- cols split 1) cols) rule bg)
+        ;; Text body with visual selection highlighting
+        (note-ensure-nonempty! app)
+        (let* ((lines (app-note-lines app))
+               (avail (max 1 (- rows 5)))
+               (start (max 0 (- (app-note-row app) (max 0 (- avail 4)))))
+               (in-vis (and (not focus-list) (member vmode '(:visual :vline)))))
+          (multiple-value-bind (vr0 vc0 vr1 vc1)
+              (if in-vis (note-visual-bounds app) (values -1 0 -1 0))
+            (loop for i below avail
+                  for li = (+ start i)
+                  for y = (+ 3 i)
+                  while (< li (length lines)) do
+                    (let ((ln (nth li lines)))
+                      (cond
+                        ((and in-vis (>= li vr0) (<= li vr1) (eq vmode :vline))
+                         (grid-fill g y ex ew sel-bg fg-s)
+                         (grid-put g y ex ln fg-s sel-bg 0 ew))
+                        ((and in-vis (>= li vr0) (<= li vr1) (eq vmode :visual))
+                         (let* ((llen (length ln))
+                                (s0 (if (= li vr0) (min llen vc0) 0))
+                                (s1 (if (= li vr1) (min llen (1+ vc1)) llen)))
+                           (when (> s0 0)
+                             (grid-put g y ex (subseq ln 0 s0) fg-s bg 0 (min ew s0)))
+                           (if (> s1 s0)
+                               (when (< s0 ew)
+                                 (grid-put g y (+ ex s0) (subseq ln s0 s1)
+                                           fg-s sel-bg +attr-bold+ (min (- ew s0) (- s1 s0))))
+                               (when (< s0 ew)
+                                 (grid-fill g y (+ ex s0) 1 sel-bg fg-s)))
+                           (when (and (< s1 llen) (< s1 ew))
+                             (grid-put g y (+ ex s1) (subseq ln s1) fg-s bg 0 (- ew s1)))))
+                        (t
+                         (grid-put g y ex ln fg-s bg 0 ew))))))
+          ;; Footer row (rows - 2): Ex command prompt OR Vim mode status & hints
+          (let ((fy (- rows 2)))
+            (grid-fill g fy (if show-side (1+ split) 0) (if show-side (- cols split 1) cols) bar-bg fg)
+            (if (and (not focus-list) (eq vmode :ex))
+                (let ((ex-str (format nil ":~A" (app-note-ex-buf app))))
+                  (grid-put g fy ex ex-str fg-s bar-bg +attr-bold+ ew)
+                  (when (and (not (app-interactor-open app)) (not (app-fuzzy-open app)))
+                    (setf (cell-grid-cursor-x g) (min (- cols 2) (+ ex (length ex-str)))
+                          (cell-grid-cursor-y g) fy
+                          (cell-grid-cursor-visible g) t)))
+                (let* ((pend (app-note-pending-key app))
+                       (pos-str (format nil "Ln ~D,Col ~D~@[ [~C]~]"
+                                        (1+ (app-note-row app)) (1+ (app-note-col app)) pend))
+                       (hints (case vmode
+                                (:insert "Esc normal  Ctrl+S save")
+                                ((:visual :vline) "d del  y yank  Esc cancel")
+                                (otherwise "i/a/o ins  v/V vis  dd/yy/p  u undo  :w/:q  Tab list"))))
+                  (grid-put g fy ex badge-lbl tag-fg badge-bg +attr-bold+)
+                  (grid-put g fy (+ ex badge-w 1) pos-str fg-s bar-bg 0 (max 4 (- ew badge-w 2)))
+                  (let ((hx (- (+ ex ew) (length hints))))
+                    (when (> hx (+ ex badge-w (length pos-str) 3))
+                      (grid-put g fy hx hints dim bar-bg)))
+                  (when (and (not focus-list) (not (app-interactor-open app)) (not (app-fuzzy-open app)))
+                    (setf (cell-grid-cursor-x g) (min (- cols 2) (+ ex (app-note-col app)))
+                          (cell-grid-cursor-y g) (+ 3 (- (app-note-row app) start))
+                          (cell-grid-cursor-visible g) t))))))))))
 
 ;;; ============================================================================
 ;;; Room F6: Hardware Sensors & USB-Serial Field Console
@@ -3844,7 +4589,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
          (let* ((sb-tot (agent-sb-total a))
                 (sb-start (agent-sb-start a))
                 (sb-end (+ sb-start (length sb-rows)))
-                (live-len (if (agent-screen-rows a) (length (agent-screen-rows a)) (agent-rows a)))
+                (live-len (agent-live-row-count a))
                 (follow (string= (store-sizing-policy st) "follow-active"))
                 (py (if follow 0 (app-pan-y app)))
                 (need-top (max 0 (- (+ sb-tot live-len) view-rows py (agent-sb-offset a))))
@@ -4236,8 +4981,8 @@ on primary-screen sessions (agy, claude, codex, bash)."
            (view-rows (max 1 (- (cell-grid-rows (app-grid app)) 3)))
            (page-step (max 4 (- view-rows 4)))
            (follow (string= (store-sizing-policy st) "follow-active"))
-           (srows (and a (agent-screen-rows a)))
-           (max-py (if (or follow (null srows)) 0 (max 0 (- (length srows) view-rows))))
+           (live-rows (agent-live-row-count a))
+           (max-py (if (or follow (zerop live-rows)) 0 (max 0 (- live-rows view-rows))))
            (scrolled (and a (> (agent-sb-offset a) 0))))
       (cond
         ((app-f12-open app)
@@ -4373,7 +5118,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                (app-dirty app) t))))
     (return-from handle-key))
 
-  ;; 7. F5 Notebook (Direct Switchyard Notes sidebar + Markdown editor)
+  ;; 7. F5 Notebook (Direct Switchyard Notes sidebar + Minimal Vim Modal Editor)
   (when (eq (app-room app) :notebook)
     (let ((page (max 4 (- (cell-grid-rows (app-grid app)) 6))))
       (cond
@@ -4382,12 +5127,17 @@ on primary-screen sessions (agy, claude, codex, bash)."
                (app-note-focus app) :editor
                (app-dirty app) t)
          (return-from handle-key))
-        ((eq key :tab)
+        ((and (eq key :tab)
+              (or (and (app-note-sidebar app) (eq (app-note-focus app) :list))
+                  (eq (or (app-note-vim-mode app) :normal) :normal)))
          (if (app-note-sidebar app)
              (setf (app-note-focus app)
                    (if (eq (app-note-focus app) :list) :editor :list))
              (setf (app-note-sidebar app) t
                    (app-note-focus app) :list))
+         (when (eq (app-note-focus app) :editor)
+           (setf (app-note-vim-mode app) :normal
+                 (app-note-pending-key app) nil))
          (setf (app-dirty app) t)
          (return-from handle-key))
         ((equal key '(:ctrl #\s))
@@ -4407,7 +5157,10 @@ on primary-screen sessions (agy, claude, codex, bash)."
                (total (1+ (length notes))))
           (cond
             ((eq key :esc)
-             (setf (app-note-focus app) :editor (app-dirty app) t))
+             (setf (app-note-focus app) :editor
+                   (app-note-vim-mode app) :normal
+                   (app-note-pending-key app) nil
+                   (app-dirty app) t))
             ((or (eql key #\j) (eq key :down))
              (setf (app-note-list-idx app) (mod (1+ (app-note-list-idx app)) total)
                    (app-dirty app) t))
@@ -4436,68 +5189,15 @@ on primary-screen sessions (agy, claude, codex, bash)."
                (if (zerop idx)
                    (progn
                      (load-notebook app)
-                     (setf (app-note-focus app) :editor (app-dirty app) t))
+                     (setf (app-note-focus app) :editor
+                           (app-note-vim-mode app) :normal
+                           (app-dirty app) t))
                    (let ((chosen (nth (1- idx) notes)))
                      (when chosen (open-sy-note-into-app app (sy-note-id chosen)))))))))
         (return-from handle-key))
 
-      ;; Editor focus
-      (let* ((lines (app-note-lines app))
-             (r (app-note-row app))
-             (c (app-note-col app))
-             (cur (nth r lines)))
-        (cond
-          ((eq key :up)
-           (when (> r 0)
-             (setf (app-note-row app) (1- r)
-                   (app-note-col app) (min c (length (nth (1- r) lines)))
-                   (app-dirty app) t)))
-          ((eq key :down)
-           (when (< (1+ r) (length lines))
-             (setf (app-note-row app) (1+ r)
-                   (app-note-col app) (min c (length (nth (1+ r) lines)))
-                   (app-dirty app) t)))
-          ((eq key :pgup)
-           (let ((nr (max 0 (- r page))))
-             (setf (app-note-row app) nr
-                   (app-note-col app) (min c (length (nth nr lines)))
-                   (app-dirty app) t)))
-          ((eq key :pgdn)
-           (let ((nr (min (1- (length lines)) (+ r page))))
-             (setf (app-note-row app) nr
-                   (app-note-col app) (min c (length (nth nr lines)))
-                   (app-dirty app) t)))
-          ((eq key :home)  (setf (app-note-col app) 0 (app-dirty app) t))
-          ((eq key :end)   (setf (app-note-col app) (length cur) (app-dirty app) t))
-          ((eq key :left)  (when (> c 0) (setf (app-note-col app) (1- c) (app-dirty app) t)))
-          ((eq key :right) (when (< c (length cur)) (setf (app-note-col app) (1+ c) (app-dirty app) t)))
-          ((eq key :enter)
-           (let ((head (subseq cur 0 c))
-                 (tail (subseq cur c)))
-             (setf (nth r lines) head
-                   (app-note-lines app) (append (subseq lines 0 (1+ r)) (list tail) (nthcdr (1+ r) lines))
-                   (app-note-row app) (1+ r)
-                   (app-note-col app) 0
-                   (app-note-dirty app) t
-                   (app-dirty app) t)))
-          ((eq key :backspace)
-           (cond
-             ((> c 0)
-              (setf (nth r lines) (concatenate 'string (subseq cur 0 (1- c)) (subseq cur c))
-                    (app-note-col app) (1- c)
-                    (app-note-dirty app) t (app-dirty app) t))
-             ((> r 0)
-              (let* ((prev (nth (1- r) lines))
-                     (new-c (length prev)))
-                (setf (nth (1- r) lines) (concatenate 'string prev cur)
-                      (app-note-lines app) (append (subseq lines 0 r) (nthcdr (1+ r) lines))
-                      (app-note-row app) (1- r)
-                      (app-note-col app) new-c
-                      (app-note-dirty app) t (app-dirty app) t)))))
-          ((characterp key)
-           (setf (nth r lines) (concatenate 'string (subseq cur 0 c) (string key) (subseq cur c))
-                 (app-note-col app) (1+ c)
-                 (app-note-dirty app) t (app-dirty app) t)))))
+      ;; Editor focus (Vim modal editing)
+      (handle-notebook-editor-key app key page))
     (return-from handle-key))
 
   ;; 8. Cockpit Navigation Mode (F1 Desk, F3 Transcript, F6 Field, F7 Docs)
@@ -4638,8 +5338,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ((eql key #\R)
           (open-rename-dialog app))
          ((eql key #\r)
-          (send-terminal-list (app-store app))
-          (send-workspace-get (app-store app)))
+          (refresh-all-fleet-hosts! (app-store app)))
          ((and (characterp key) (char<= #\1 key #\9))
           (answer (- (char-code key) (char-code #\1)))))))
     ((eq (app-room app) :transcript)
@@ -4807,6 +5506,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
   (ensure-tty-shim)
   (%cadrlet-signals-init)
   (let ((sig-fd (%cadrlet-signal-fd))
+        (stdin-buf (make-array 256 :element-type '(unsigned-byte 8)))
         (raw-ok (zerop (%cadrlet-tty-enter-raw 0))))
     (unwind-protect
          (progn
@@ -4877,9 +5577,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
                     (revs (poll-fds (list 0 sig-fd ws-fd ser-fd) timeout-ms)))
                ;; 0: stdin
                (when (logtest (aref revs 0) +poll-in+)
-                 (multiple-value-bind (bytes st) (fd-read-octets 0 256)
+                 (multiple-value-bind (n st) (fd-read-into 0 stdin-buf)
                    (when (eq st :ok)
-                     (dolist (k (decode-key-bytes bytes))
+                     (dolist (k (decode-key-bytes stdin-buf n))
                        (handle-key app k)))))
                ;; 1: signals (SIGWINCH / SIGTERM)
                (when (logtest (aref revs 1) +poll-in+)

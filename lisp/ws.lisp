@@ -74,6 +74,8 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
   (fd -1 :type fixnum)
   (connected nil)
   (decoder (cl-side2:make-ws-decoder))
+  (read-buf (make-array 32768 :element-type '(unsigned-byte 8))
+            :type (simple-array (unsigned-byte 8) (*)))
   (pending-events nil))
 
 (defun parse-ws-url (url)
@@ -325,26 +327,30 @@ Iterates configured fallback endpoints (e.g. LAN + Tailscale) until one succeeds
 
 (defun ws-poll-events (client)
   "Non-blockingly read from socket and return list of (:text STRING) and (:binary OCTETS) events.
+Uses CLIENT's preallocated 32 KB scratch buffer to avoid per-poll buffer allocation.
 Signals SIDE2-DISCONNECTED on EOF/close/protocol-error."
   (let ((events (ws-client-pending-events client)))
     (setf (ws-client-pending-events client) nil)
     (when (and (ws-client-connected client) (>= (ws-client-fd client) 0))
-      (loop
-        (multiple-value-bind (chunk status) (fd-read-octets (ws-client-fd client) 32768)
-          (cond
-            ((eq status :ok)
-             (let ((decoded (handler-case
-                                (cl-side2:ws-decoder-feed (ws-client-decoder client) chunk)
-                              (side2-error (e)
-                                (ws-close client)
-                                (error 'side2-disconnected
-                                       :host (ws-client-host client)
-                                       :reason (cl-side2:side2-error-reason e))))))
-               (setf events (nconc events (%ws-dispatch-decoded-events client decoded)))))
-            ((eq status :again) (return))
-            (t
-             (ws-close client)
-             (error 'side2-disconnected :host (ws-client-host client) :reason "connection closed"))))))
+      (let ((rbuf (ws-client-read-buf client))
+            (fd (ws-client-fd client))
+            (dec (ws-client-decoder client)))
+        (loop
+          (multiple-value-bind (n status) (fd-read-into fd rbuf)
+            (cond
+              ((eq status :ok)
+               (let ((decoded (handler-case
+                                  (cl-side2:ws-decoder-feed dec rbuf :start 0 :end n)
+                                (side2-error (e)
+                                  (ws-close client)
+                                  (error 'side2-disconnected
+                                         :host (ws-client-host client)
+                                         :reason (cl-side2:side2-error-reason e))))))
+                 (setf events (nconc events (%ws-dispatch-decoded-events client decoded)))))
+              ((eq status :again) (return))
+              (t
+               (ws-close client)
+               (error 'side2-disconnected :host (ws-client-host client) :reason "connection closed")))))))
     events))
 
 (defun ws-poll-messages (client)

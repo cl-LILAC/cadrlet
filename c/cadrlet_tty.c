@@ -5,6 +5,8 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -217,6 +219,10 @@ int cadrlet_tcp_connect(const char *host, int port, int timeout_ms) {
         sock = -1;
     }
     freeaddrinfo(res);
+    if (sock >= 0) {
+        int one = 1;
+        (void)setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    }
     return sock;
 }
 
