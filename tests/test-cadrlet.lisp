@@ -1204,6 +1204,349 @@
     (ignore-errors (delete-file tok-path))
     (ignore-errors (delete-file cfg-path))))
 
+;; 6k. Flat Spaces -> Tabs -> Shells & Scoped side2.v2 Multi-Host Mesh Plumbing
+(let* ((tmp-home (format nil "/tmp/cadrlet-v2-mesh-~D" (get-universal-time)))
+       (cadr-dir (format nil "~A/.config/cadrlet/" tmp-home))
+       (s2-dir   (format nil "~A/.config/side2/" tmp-home))
+       (cadr-tok (format nil "~Atoken" cadr-dir))
+       (old-tok  (format nil "~Aphone_token" s2-dir))
+       (env-tok  (format nil "~Aenv_token" cadr-dir))
+       (cfg-lisp (format nil "~Aconfig.lisp" cadr-dir))
+       (s2-conf  (format nil "~Aside2.conf" cadr-dir)))
+  (unwind-protect
+       (progn
+         (ensure-directories-exist cadr-tok)
+         (ensure-directories-exist old-tok)
+         (with-open-file (out cadr-tok :direction :output :if-exists :supersede)
+           (format out "  scoped-cadrlet-v2-tok  ~%"))
+         (with-open-file (out old-tok :direction :output :if-exists :supersede)
+           (format out "legacy-phone-tok~%"))
+         (with-open-file (out env-tok :direction :output :if-exists :supersede)
+           (format out "env-scoped-v2-tok~%"))
+         ;; 1. Default token file prefers ~/.config/cadrlet/token over legacy phone_token
+         (check "v2-token-prefers-cadrlet-token"
+                (and (string= (resolve-default-token-file tmp-home) cadr-tok)
+                     (string= (read-token-file cadr-tok) "scoped-cadrlet-v2-tok")))
+         ;; 2. Multi-endpoint URL parsing (comma-separated string and plist list)
+         (let ((eps-csv (parse-ws-url-list "ws://192.168.1.32:8786/v2, ws://100.96.43.31:8786/v2"))
+               (eps-lst (parse-ws-url-list '("ws://192.168.1.32:8786/v2" "ws://100.96.43.31:8786/v2"))))
+           (check "v2-multi-url-csv"
+                  (and (= (length eps-csv) 2)
+                       (equal (first eps-csv) '("192.168.1.32" 8786 "/v2"))
+                       (equal (second eps-csv) '("100.96.43.31" 8786 "/v2"))))
+           (check "v2-multi-url-list" (equal eps-csv eps-lst))
+           (let ((ws (make-ws-client-from-urls eps-lst :token "scoped-tok" :protocol :v2)))
+             (check "v2-ws-client-summary"
+                    (and (string= (ws-client-host ws) "192.168.1.32")
+                         (= (ws-client-port ws) 8786)
+                         (string= (ws-client-path ws) "/v2")
+                         (= (length (ws-client-endpoints ws)) 2)
+                         (string= (ws-client-url-summary ws) "192.168.1.32:8786 (+1)")))))
+         ;; 3. config.lisp with :protocol :v2, :urls list, and :token-file (no argv secrets!)
+         (with-open-file (out cfg-lisp :direction :output :if-exists :supersede)
+           (format out "(:protocol :v2 :urls (\"ws://192.168.1.32:8786/v2\" \"ws://100.96.43.31:8786/v2\") :token-file ~S :theme :matrix)~%" cadr-tok))
+         (let ((cfg (resolve-launch-config nil :home tmp-home :env-fn (constantly nil))))
+           (check "v2-config-lisp-mesh"
+                  (and (eq (getf cfg :protocol) :v2)
+                       (= (length (getf cfg :endpoints)) 2)
+                       (string= (getf cfg :token) "scoped-cadrlet-v2-tok")
+                       (eq (getf cfg :theme) :matrix))))
+         ;; 4. side2.conf key=value fallback (protocol=v2, urls=..., token_file=...)
+         (delete-file cfg-lisp)
+         (with-open-file (out s2-conf :direction :output :if-exists :supersede)
+           (format out "# side2 v2 mesh config~%protocol=v2~%urls=ws://192.168.1.32:8786/v2,ws://100.96.43.31:8786/v2~%token_file=~A~%" cadr-tok))
+         (let ((s2-pl (load-side2-conf s2-conf))
+               (cfg (resolve-launch-config nil :home tmp-home :env-fn (constantly nil))))
+           (check "v2-side2-conf-parse"
+                  (and (string= (getf s2-pl :protocol) "v2")
+                       (search "100.96.43.31:8786/v2" (getf s2-pl :urls))))
+           (check "v2-side2-conf-launch"
+                  (and (eq (getf cfg :protocol) :v2)
+                       (= (length (getf cfg :endpoints)) 2)
+                       (string= (getf cfg :token) "scoped-cadrlet-v2-tok"))))
+         ;; 5. SIDE2_TOKEN_FILE env var & CLI --protocol v2 / --token-file override cleanly
+         (let ((cfg-env (resolve-launch-config nil :home tmp-home
+                                               :env-fn (lambda (k)
+                                                         (cond ((string= k "SIDE2_TOKEN_FILE") env-tok)
+                                                               ((string= k "SIDE2_URLS") "ws://10.0.0.1:8786/v2")
+                                                               (t nil)))))
+               (cfg-cli (resolve-launch-config (list "--protocol" "v2" "--token-file" cadr-tok
+                                                     "--url" "ws://192.168.1.32:8786/v2,ws://100.96.43.31:8786/v2")
+                                               :home tmp-home :env-fn (constantly nil))))
+           (check "v2-env-token-file-and-auto-proto"
+                  (and (eq (getf cfg-env :protocol) :v2)
+                       (string= (getf cfg-env :token) "env-scoped-v2-tok")
+                       (equal (first (getf cfg-env :endpoints)) '("10.0.0.1" 8786 "/v2"))))
+           (check "v2-cli-token-file-and-multi-url"
+                  (and (eq (getf cfg-cli :protocol) :v2)
+                       (string= (getf cfg-cli :token) "scoped-cadrlet-v2-tok")
+                       (= (length (getf cfg-cli :endpoints)) 2))))
+         ;; 6. PAM --greeter isolation refuses env SIDE2_TOKEN_FILE and side2.conf completely
+         (let ((cfg-gr (resolve-launch-config '("--greeter") :home tmp-home
+                                              :env-fn (lambda (k)
+                                                        (when (string= k "SIDE2_TOKEN_FILE") env-tok)))))
+           (check "v2-greeter-ignores-env-and-side2-conf"
+                  (and (getf cfg-gr :greeter)
+                       (null (getf cfg-gr :token))
+                       (null (getf cfg-gr :endpoints)))))
+         ;; 7. Query-string tokens are forbidden on side2.v2; Bearer header emitted cleanly
+         (check "v2-rejects-query-string-token"
+                (handler-case
+                    (progn
+                      (cl-side2:ws-build-handshake-request :path "/v2?token=bad" :host "192.168.1.32"
+                                                           :port 8786 :subprotocol cl-side2:+ws-subprotocol-v2+)
+                      nil)
+                  (cl-side2:side2-protocol-error () t)))
+         (multiple-value-bind (req-bytes key acc)
+             (cl-side2:ws-build-handshake-request :path "/v2" :host "192.168.1.32" :port 8786
+                                                  :subprotocol cl-side2:+ws-subprotocol-v2+
+                                                  :token "scoped-cadrlet-v2-tok")
+           (declare (ignore key acc))
+           (let ((req-str (sb-ext:octets-to-string req-bytes :external-format :latin-1)))
+             (check "v2-emits-bearer-header-not-query"
+                    (and (search "GET /v2 HTTP/1.1" req-str)
+                         (search "Sec-WebSocket-Protocol: side2.v2" req-str)
+                         (search "Authorization: Bearer scoped-cadrlet-v2-tok" req-str)
+                         (null (search "?token=" req-str)))))))
+    (ignore-errors (delete-file cadr-tok))
+    (ignore-errors (delete-file old-tok))
+    (ignore-errors (delete-file env-tok))
+    (ignore-errors (delete-file cfg-lisp))
+    (ignore-errors (delete-file s2-conf))))
+
+;; 6l. Flat shells UX (tab.add_shell / tab.select_shell), v2 full RPC parity, & S2F2 cell-grid render
+(let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
+       (st (make-instance 'side2-store :transport tr :protocol :v2))
+       (cl (store-client st))
+       (g  (make-grid 120 30))
+       (app (make-instance 'cadrlet-app :store st :grid g :theme :amber)))
+  (setf *app* app)
+  (cl-side2:client-connect cl)
+  (cl-side2:client-poll cl 100)
+  ;; Flat "shells" tab with 2 shells + legacy "panes" tab with is_split skipped
+  (handle-side2-raw-message
+   st
+   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"peer_id\":\"steam-machine1\",\"daemon_id\":\"42\",\"epoch\":\"1\",\"cursor\":\"10\",
+     \"spaces\":[{\"space_id\":\"1\",\"name\":\"mesh\",\"cwd\":\"/src\"}],
+     \"tabs\":[{\"tab_id\":\"10\",\"space_id\":\"1\",\"title\":\"dev\",\"active_shell_index\":0,\"active_session_id\":\"1001\",
+                \"shells\":[{\"kind\":\"terminal\",\"session_id\":\"1001\",\"name\":\"main\",\"harness\":\"claude\"},
+                            {\"kind\":\"terminal\",\"session_id\":\"1002\",\"name\":\"logs\",\"harness\":\"shell\"}]},
+               {\"tab_id\":\"11\",\"space_id\":\"1\",\"title\":\"legacy\",
+                \"panes\":[{\"is_split\":true,\"vertical\":true,\"first\":1,\"second\":2},
+                           {\"kind\":\"terminal\",\"session_id\":\"1003\",\"pane_name\":\"leaf\",\"harness\":\"codex\"}]}],
+     \"terminals\":[{\"session_id\":\"1001\",\"space_id\":\"1\",\"tab_id\":\"10\",\"cols\":120,\"rows\":27,\"alive\":true,\"harness\":\"claude\"},
+                    {\"session_id\":\"1002\",\"space_id\":\"1\",\"tab_id\":\"10\",\"cols\":120,\"rows\":27,\"alive\":true,\"harness\":\"shell\"},
+                    {\"session_id\":\"1003\",\"space_id\":\"1\",\"tab_id\":\"11\",\"cols\":120,\"rows\":27,\"alive\":true,\"harness\":\"codex\"}],
+     \"questions\":[{\"prompt_id\":\"7\",\"prompt_epoch\":\"2\",\"session_id\":\"1001\",\"question\":\"Deploy?\",\"options\":[\"Yes\",\"No\"]}]}")
+  (sync-globals app)
+  (let ((a1 (find-agent st "steam-machine1" 1001))
+        (a2 (find-agent st "steam-machine1" 1002))
+        (a3 (find-agent st "steam-machine1" 1003)))
+    (check "flat-shells-parsed-both-formats"
+           (and a1 a2 a3
+                (string= (agent-pane-name a1) "main")
+                (string= (agent-pane-name a2) "logs")
+                (string= (agent-pane-name a3) "leaf")
+                (= (length (tab-shells-for st "steam-machine1" 10)) 2)
+                (= (length (tab-shells-for st "steam-machine1" 11)) 1)
+                (= (tab-active-session-id-for st "steam-machine1" 10) 1001)))
+    ;; F1 Desk [s] opens Create dialog in :shell mode targeting tab 10; Enter submits tab.add_shell!
+    (setf (app-room app) :desk (app-desk-view app) :tree)
+    (select-agent app a1)
+    (cl-side2:mock-transport-clear-sent tr)
+    (handle-key app #\s)
+    (check "desk-s-opens-shell-create-dialog"
+           (and (eq (app-dialog-mode app) :create)
+                (eq (app-dlg-kind app) :shell)
+                (= (app-dlg-tab-id app) 10)
+                (member :tab (create-dialog-fields app))))
+    (check "shell-create-dialog-renders" (progn (render-desk-dialog app) t))
+    (setf (app-dlg-name app) "worker")
+    (handle-key app :enter)
+    (let ((m-add (json-parse (cdr (first (cl-side2:mock-transport-sent-messages tr))))))
+      (check "create-dialog-emits-tab-add-shell"
+             (and (null (app-dialog-mode app))
+                  (string= (jget m-add "type") "tab.add_shell")
+                  (string= (jget m-add "tab_id") "10")
+                  (string= (jget m-add "name") "worker"))))
+    ;; Desk ']' and F2 Alt+']' switch between sibling shells via tab.select_shell!
+    (cl-side2:mock-transport-clear-sent tr)
+    (handle-key app #\])
+    (let ((m-sel (json-parse (cdr (first (cl-side2:mock-transport-sent-messages tr))))))
+      (check "desk-bracket-switches-shell-via-rpc"
+             (and (eq (current-agent app) a2)
+                  (string= (jget m-sel "type") "tab.select_shell")
+                  (string= (jget m-sel "tab_id") "10")
+                  (string= (jget m-sel "session_id") "1002")
+                  (= (jget m-sel "index") 1))))
+    ;; F2 Terminal Alt+'[' switches back to a1, emits tab.select_shell + terminal.detach(1002) + terminal.attach(1001, binary_frames: true)
+    (switch-room app :terminal)
+    (cl-side2:mock-transport-clear-sent tr)
+    (handle-key app '(:alt #\[))
+    (let* ((msgs (mapcar (lambda (p) (json-parse (cdr p)))
+                         (cl-side2:mock-transport-sent-messages tr)))
+           (m-sel (first msgs))
+           (m-det (second msgs))
+           (m-att (third msgs)))
+      (check "f2-alt-bracket-selects-and-reattaches"
+             (and (eq (current-agent app) a1)
+                  (string= (jget m-sel "type") "tab.select_shell")
+                  (string= (jget m-sel "session_id") "1001")
+                  (= (jget m-sel "index") 0)
+                  (string= (jget m-det "type") "terminal.detach")
+                  (string= (jget m-det "session_id") "1002")
+                  (string= (jget m-att "type") "terminal.attach")
+                  (string= (jget m-att "session_id") "1001")
+                  (eq (jget m-att "binary_frames") :true))))
+    ;; F2 Terminal F12 '+' quick-adds a shell inside the current tab
+    (cl-side2:mock-transport-clear-sent tr)
+    (setf (app-f12-open app) t)
+    (handle-key app #\+)
+    (let ((m-qadd (json-parse (cdr (first (cl-side2:mock-transport-sent-messages tr))))))
+      (check "f2-f12-plus-emits-tab-add-shell"
+             (and (not (app-f12-open app))
+                  (string= (jget m-qadd "type") "tab.add_shell")
+                  (string= (jget m-qadd "tab_id") "10"))))
+    ;; S2F2 binary frame paints cleanly into cadrlet's actual cell-grid in F2 Terminal!
+    (let ((s2f2 (cl-side2:encode-s2f2-frame
+                 :snapshot t :cols 80 :rows 12 :cursor-x 11 :cursor-y 0 :cursor-visible t
+                 :session-id 1001 :generation 33
+                 :dirty-rows (list
+                              (cons 0 (list (list :fg-tag 2 :fg-r #x50 :fg-g #xFA :fg-b #x7B :text "MESH-V2-OK!")))
+                              (cons 1 (list (list :text "second-row")))))))
+      (handle-side2-binary-frame st s2f2)
+      (setf (app-room app) :terminal)
+      (render-app-to-grid app)
+      (let* ((header-row (with-output-to-string (out)
+                           (dotimes (x 80)
+                             (write-char (aref (cell-grid-chars g) (+ (* 1 (cell-grid-cols g)) x)) out))))
+             (term-row0 (with-output-to-string (out)
+                          (dotimes (x 20)
+                            (write-char (aref (cell-grid-chars g) (+ (* 2 (cell-grid-cols g)) x)) out)))))
+        (check "v2-f2-header-shows-shell-counter" (search "[1/2]" header-row))
+        (check "v2-s2f2-rendered-into-cell-grid" (search "MESH-V2-OK!" term-row0))))
+    ;; Full v2 RPC parity check (all required methods use string IDs and valid types)
+    (cl-side2:mock-transport-clear-sent tr)
+    (send-workspace-get st)
+    (send-terminal-list st)
+    (send-terminal-input st a1 "ls\r")
+    (send-terminal-key st a1 "Enter" "ctrl")
+    (let ((orig-pol (store-sizing-policy st)))
+      (setf (store-sizing-policy st) "follow-active")
+      (send-terminal-resize st a1 100 30)
+      (setf (store-sizing-policy st) orig-pol))
+    (send-terminal-scrollback st a1 0 50 nil)
+    (send-terminal-clear-flags st a1)
+    (send-question-answer st (first (store-questions st)) 0)
+    (let* ((sent (mapcar (lambda (p) (json-parse (cdr p)))
+                         (cl-side2:mock-transport-sent-messages tr)))
+           (types (mapcar (lambda (m) (jget m "type")) sent)))
+      (check "v2-full-rpc-parity-methods"
+             (equal types '("workspace.get" "terminal.list" "terminal.input" "terminal.key"
+                            "terminal.resize" "terminal.scrollback" "terminal.clear_flags"
+                            "question.answer")))
+      (check "v2-full-rpc-parity-string-ids"
+             (every (lambda (m) (stringp (jget m "id"))) sent)))))
+
+;; 6m. End-to-end C-shim ws-connect multi-endpoint fallback (dead port -> live v2 loopback + Bearer header)
+(ensure-tty-shim)
+(require :sb-bsd-sockets)
+(let* ((closed-sock (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+       (live-sock   (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp))
+       (seen-auth (list nil))
+       (seen-req  (list nil))
+       (server-thread nil))
+  (setf (sb-bsd-sockets:sockopt-reuse-address live-sock) t)
+  (unwind-protect
+       (progn
+         (sb-bsd-sockets:socket-bind closed-sock #(127 0 0 1) 0)
+         (let ((dead-port (nth-value 1 (sb-bsd-sockets:socket-name closed-sock))))
+           (sb-bsd-sockets:socket-close closed-sock)
+           (setf closed-sock nil)
+           (sb-bsd-sockets:socket-bind live-sock #(127 0 0 1) 0)
+           (sb-bsd-sockets:socket-listen live-sock 4)
+           (let ((live-port (nth-value 1 (sb-bsd-sockets:socket-name live-sock))))
+             (setf server-thread
+                   (sb-thread:make-thread
+                    (lambda ()
+                      (let ((cs (sb-bsd-sockets:socket-accept live-sock)))
+                        (unwind-protect
+                             (let ((buf (make-array 0 :element-type '(unsigned-byte 8) :adjustable t :fill-pointer 0))
+                                   (scratch (make-array 4096 :element-type '(unsigned-byte 8))))
+                               (loop
+                                 (multiple-value-bind (rb n)
+                                     (sb-bsd-sockets:socket-receive cs scratch 4096 :element-type '(unsigned-byte 8))
+                                   (when (or (null rb) (null n) (<= n 0)) (return))
+                                   (let ((old (length buf)))
+                                     (adjust-array buf (+ old n) :fill-pointer (+ old n))
+                                     (replace buf scratch :start1 old :end2 n))
+                                   (when (search #(13 10 13 10) buf) (return))))
+                               (let* ((req (sb-ext:octets-to-string buf :external-format :latin-1))
+                                      (req-line (subseq req 0 (or (position #\Return req) (length req))))
+                                      (key-pos (search "Sec-WebSocket-Key:" req :test #'char-equal))
+                                      (key-end (and key-pos (position #\Return req :start key-pos)))
+                                      (key (and key-pos key-end
+                                                (string-trim '(#\Space #\Tab) (subseq req (+ key-pos 18) key-end))))
+                                      (auth-pos (search "Authorization:" req :test #'char-equal))
+                                      (auth-end (and auth-pos (position #\Return req :start auth-pos)))
+                                      (auth (and auth-pos auth-end
+                                                 (string-trim '(#\Space #\Tab) (subseq req (+ auth-pos 14) auth-end))))
+                                      (acc (ws-expected-accept (or key "")))
+                                      (crlf (format nil "~C~C" #\Return #\Newline))
+                                      (resp (format nil "HTTP/1.1 101 Switching Protocols~AUpgrade: websocket~AConnection: Upgrade~ASec-WebSocket-Accept: ~A~ASec-WebSocket-Protocol: side2.v2~A~A"
+                                                    crlf crlf crlf acc crlf crlf crlf))
+                                      (rb (sb-ext:string-to-octets resp :external-format :latin-1)))
+                                 (setf (car seen-req) req-line
+                                       (car seen-auth) auth)
+                                 (sb-bsd-sockets:socket-send cs rb (length rb))
+                                 ;; Send a v2 welcome text frame followed by a binary S2F2 frame!
+                                 (let* ((wel "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"peer_id\":\"mesh-hub\",\"daemon_id\":\"9\",\"epoch\":\"1\",\"cursor\":\"1\",\"spaces\":[],\"tabs\":[],\"terminals\":[{\"session_id\":\"777\",\"cols\":40,\"rows\":4,\"alive\":true}],\"questions\":[]}")
+                                        (wframe (cl-side2:ws-encode-frame cl-side2:+ws-opcode-text+
+                                                                          (cl-side2:string-to-utf8-octets wel)
+                                                                          :mask nil :fin t))
+                                        (s2f2 (cl-side2:encode-s2f2-frame
+                                               :snapshot t :cols 40 :rows 4 :cursor-x 2 :cursor-y 0
+                                               :session-id 777 :generation 5
+                                               :dirty-rows (list (cons 0 (list (list :text "LIVE-S2F2"))))))
+                                        (bframe (cl-side2:ws-encode-frame cl-side2:+ws-opcode-binary+ s2f2 :mask nil :fin t)))
+                                   (sb-bsd-sockets:socket-send cs wframe (length wframe))
+                                   (sb-bsd-sockets:socket-send cs bframe (length bframe))
+                                   (sleep 0.1))))
+                          (ignore-errors (sb-bsd-sockets:socket-close cs)))))
+                    :name "cadrlet-v2-loopback-test"))
+             (let* ((ws (make-ws-client-from-urls
+                         (list (format nil "ws://127.0.0.1:~D/v2" dead-port)
+                               (format nil "ws://127.0.0.1:~D/v2" live-port))
+                         :token "e2e-mesh-bearer-tok"
+                         :protocol :v2))
+                    (st (make-instance 'side2-store :ws ws :protocol :v2)))
+               (ws-connect ws :timeout-ms 2500)
+               (store-note-connected st)
+               (check "v2-e2e-fallback-won-second-endpoint"
+                      (and (ws-client-connected ws)
+                           (= (ws-client-port ws) live-port)
+                           (= (ws-client-active-endpoint-idx ws) 1)
+                           (string= (ws-client-negotiated-protocol ws) "side2.v2")))
+               (check "v2-e2e-bearer-header-and-no-query"
+                      (and (string= (car seen-req) "GET /v2 HTTP/1.1")
+                           (string= (car seen-auth) "Bearer e2e-mesh-bearer-tok")))
+               (let ((got-bin nil))
+                 (loop repeat 20 until got-bin do
+                   (poll-fds (list (ws-client-fd ws)) 50)
+                   (dolist (ev (ws-poll-events ws))
+                     (case (first ev)
+                       (:text   (handle-side2-raw-message st (second ev)))
+                       (:binary (handle-side2-binary-frame st (second ev))
+                                (setf got-bin t)))))
+                 (let ((a (find-agent st "mesh-hub" 777)))
+                   (check "v2-e2e-s2f2-binary-frame-received"
+                          (and got-bin a (agent-screen-rows a)
+                               (string= (jget (first (aref (agent-screen-rows a) 0)) "t") "LIVE-S2F2")))))
+               (ws-close ws)))))
+    (when server-thread (ignore-errors (sb-thread:join-thread server-thread :timeout 2)))
+    (when closed-sock (ignore-errors (sb-bsd-sockets:socket-close closed-sock)))
+    (ignore-errors (sb-bsd-sockets:socket-close live-sock))))
+
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)
 (let* ((tok-path (merge-pathnames ".config/side2/phone_token"

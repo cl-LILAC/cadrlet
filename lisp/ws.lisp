@@ -65,6 +65,8 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
   (host "" :type string)
   (port 8782 :type fixnum)
   (path "/v1" :type string)
+  (endpoints nil) ; list of (host port path) fallback candidates (e.g. LAN + Tailscale)
+  (active-endpoint-idx 0 :type fixnum)
   (token "" :type string)
   (protocol :v1)
   (negotiated-protocol nil)
@@ -91,6 +93,54 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
                 (or (ignore-errors (parse-integer hostport :start (1+ colon))) 8782)
                 path)
         (values (string-trim "[]" hostport) 8782 path))))
+
+(defun parse-ws-url-list (spec)
+  "Parse SPEC (single URL string, comma/whitespace-separated URL string, or list of URL strings /
+(host port path) triples) into a normalized list of (host port path) endpoints."
+  (labels ((split-str (s)
+             (let ((out nil)
+                   (len (length s))
+                   (start 0))
+               (loop while (< start len) do
+                 (let ((sep (position-if (lambda (c) (member c '(#\, #\Space #\Tab #\Return #\Newline)))
+                                         s :start start)))
+                   (let ((part (subseq s start (or sep len))))
+                     (when (> (length part) 0)
+                       (multiple-value-bind (h p path) (parse-ws-url part)
+                         (push (list h p path) out))))
+                   (if sep
+                       (setf start (1+ sep))
+                       (return))))
+               (nreverse out))))
+    (cond
+      ((null spec) nil)
+      ((stringp spec) (split-str spec))
+      ((and (consp spec) (stringp (first spec)) (integerp (second spec)) (stringp (third spec)))
+       (list spec))
+      ((listp spec)
+       (loop for item in spec
+             nconc (parse-ws-url-list item)))
+      (t nil))))
+
+(defun make-ws-client-from-urls (urls &key (token "") (protocol :v1))
+  "Create a WS-CLIENT with one or more fallback endpoints (e.g. LAN + Tailscale)."
+  (let ((eps (parse-ws-url-list urls)))
+    (when (null eps)
+      (error 'side2-disconnected :reason "no WebSocket endpoint URLs configured"))
+    (destructuring-bind (h p path) (first eps)
+      (make-ws-client :host h :port p :path path
+                      :endpoints eps
+                      :active-endpoint-idx 0
+                      :token (or token "")
+                      :protocol protocol))))
+
+(defun ws-client-url-summary (client)
+  "Human-readable endpoint label (shows active endpoint + fallback count)."
+  (let* ((eps (ws-client-endpoints client))
+         (extra (max 0 (1- (length eps)))))
+    (if (> extra 0)
+        (format nil "~A:~D (+~D)" (ws-client-host client) (ws-client-port client) extra)
+        (format nil "~A:~D" (ws-client-host client) (ws-client-port client)))))
 
 (defun octets-concat (a b)
   (let ((out (make-array (+ (length a) (length b)) :element-type '(unsigned-byte 8))))
@@ -123,32 +173,28 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
          (push ev out))))
     (nreverse out)))
 
-(defun ws-connect (client &key (timeout-ms 4000))
-  "Connect WS-CLIENT TCP socket and perform RFC 6455 HTTP/1.1 Upgrade handshake via cl-side2."
-  (ws-close client)
-  (incf (ws-client-generation client))
-  (let* ((proto (or (ws-client-protocol client) *side2-default-protocol* :v1))
-         (subproto (protocol-subprotocol-string proto))
-         (require-subproto (eq proto :v2))
-         (fd (%cadrlet-tcp-connect (ws-client-host client)
-                                   (ws-client-port client)
-                                   timeout-ms)))
+(defun %ws-connect-one-endpoint (client host port path subproto require-subproto timeout-ms)
+  "Attempt TCP connect + RFC 6455 HTTP/1.1 Upgrade on one endpoint. Returns CLIENT or signals."
+  (let ((fd (%cadrlet-tcp-connect host port timeout-ms)))
     (when (< fd 0)
       (error 'side2-disconnected
-             :host (ws-client-host client)
-             :reason (format nil "TCP connect failed (~A:~D)"
-                             (ws-client-host client) (ws-client-port client))))
+             :host host
+             :reason (format nil "TCP connect failed (~A:~D)" host port)))
     (multiple-value-bind (req-bytes key expected)
-        (cl-side2:ws-build-handshake-request :path (ws-client-path client)
-                                             :host (ws-client-host client)
-                                             :port (ws-client-port client)
-                                             :subprotocol subproto
-                                             :token (when (> (length (ws-client-token client)) 0)
-                                                      (ws-client-token client)))
+        (handler-case
+            (cl-side2:ws-build-handshake-request :path path
+                                                 :host host
+                                                 :port port
+                                                 :subprotocol subproto
+                                                 :token (when (> (length (ws-client-token client)) 0)
+                                                          (ws-client-token client)))
+          (side2-error (e)
+            (%cadrlet-close-fd fd)
+            (error e)))
       (declare (ignore key))
       (when (< (fd-write-octets fd req-bytes) 0)
         (%cadrlet-close-fd fd)
-        (error 'side2-disconnected :host (ws-client-host client) :reason "handshake write failed"))
+        (error 'side2-disconnected :host host :reason "handshake write failed"))
       ;; Read HTTP upgrade response headers within timeout and verify via cl-side2
       (let ((buf (make-array 0 :element-type '(unsigned-byte 8)))
             (deadline (+ (monotonic-ms) timeout-ms))
@@ -173,24 +219,27 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
                                  negotiated neg-proto))))
                       ((member status '(:eof :error))
                        (%cadrlet-close-fd fd)
-                       (error 'side2-disconnected :host (ws-client-host client) :reason "EOF during handshake")))))))
+                       (error 'side2-disconnected :host host :reason "EOF during handshake")))))))
           (side2-auth-error (e)
             (%cadrlet-close-fd fd)
             (error 'side2-auth-error
-                   :host (ws-client-host client)
+                   :host host
                    :reason (cl-side2:side2-error-reason e)))
           (side2-error (e)
             (%cadrlet-close-fd fd)
             (if (typep e 'side2-disconnected)
                 (error e)
                 (error 'side2-disconnected
-                       :host (ws-client-host client)
+                       :host host
                        :reason (cl-side2:side2-error-reason e)))))
         (unless body-off
           (%cadrlet-close-fd fd)
-          (error 'side2-disconnected :host (ws-client-host client) :reason "handshake timeout"))
+          (error 'side2-disconnected :host host :reason "handshake timeout"))
         (cl-side2:ws-decoder-reset (ws-client-decoder client))
-        (setf (ws-client-fd client) fd
+        (setf (ws-client-host client) host
+              (ws-client-port client) port
+              (ws-client-path client) path
+              (ws-client-fd client) fd
               (ws-client-connected client) t
               (ws-client-negotiated-protocol client) (or negotiated subproto)
               (ws-client-pending-events client) nil)
@@ -202,11 +251,45 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
                        (side2-error (e)
                          (ws-close client)
                          (error 'side2-disconnected
-                                :host (ws-client-host client)
+                                :host host
                                 :reason (cl-side2:side2-error-reason e))))))
             (setf (ws-client-pending-events client)
                   (%ws-dispatch-decoded-events client evs))))
         client))))
+
+(defun ws-connect (client &key (timeout-ms 4000))
+  "Connect WS-CLIENT TCP socket and perform RFC 6455 HTTP/1.1 Upgrade handshake via cl-side2.
+Iterates configured fallback endpoints (e.g. LAN + Tailscale) until one succeeds."
+  (ws-close client)
+  (incf (ws-client-generation client))
+  (let* ((proto (or (ws-client-protocol client) *side2-default-protocol* :v1))
+         (subproto (protocol-subprotocol-string proto))
+         (require-subproto (eq proto :v2))
+         (eps (or (ws-client-endpoints client)
+                  (list (list (ws-client-host client)
+                              (ws-client-port client)
+                              (ws-client-path client)))))
+         (n-eps (length eps))
+         (last-err nil))
+    (loop for ep in eps
+          for idx from 0
+          for ep-timeout = (if (< idx (1- n-eps)) (min timeout-ms 1800) timeout-ms) do
+            (destructuring-bind (h p path) ep
+              (handler-case
+                  (progn
+                    (%ws-connect-one-endpoint client h p path subproto require-subproto ep-timeout)
+                    (setf (ws-client-active-endpoint-idx client) idx)
+                    (return-from ws-connect client))
+                (side2-auth-error (e)
+                  ;; Never mask 401/403 auth errors by falling through silently
+                  (error e))
+                (side2-error (e)
+                  (setf last-err e)))))
+    (if last-err
+        (error last-err)
+        (error 'side2-disconnected
+               :host (ws-client-host client)
+               :reason "all WebSocket endpoints failed"))))
 
 (defun ws-close (client)
   (when (>= (ws-client-fd client) 0)

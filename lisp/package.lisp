@@ -43,6 +43,8 @@
    #:rename-space
    #:create-space
    #:create-tab
+   #:add-shell
+   #:select-shell
    #:close-terminal
    #:close-tab
    #:delete-space
@@ -80,6 +82,9 @@
    #:retry-connect
    #:work-offline
    ;; JSON & WS (tested directly by unit suite)
+   #:parse-ws-url-list
+   #:load-side2-conf
+   #:resolve-default-token-file
    #:json-parse
    #:json-stringify
    #:sha1-octets

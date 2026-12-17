@@ -574,6 +574,39 @@
             (app-dirty *app*) t)
       (list :tab.create h space-id template))))
 
+(defun add-shell (tab-id &key name cwd command cols rows host)
+  "Add a new shell inside existing TAB-ID via tab.add_shell."
+  (when *app*
+    (let* ((st (app-store *app*))
+           (a (current-agent *app*))
+           (tid (or tab-id (and a (agent-tab-id a))))
+           (h (or host (and a (agent-host a)) (store-server-host st))))
+      (when (integerp tid)
+        (send-tab-add-shell st tid :host h :name name :cwd cwd :command command :cols cols :rows rows)
+        (setf (app-last-echo *app*) (format nil "(add-shell #~D~@[ ~S~])" tid name)
+              (app-dirty *app*) t)
+        (list :tab.add_shell h tid name)))))
+
+(defun select-shell (tab-id &key session-id index host)
+  "Switch active shell inside TAB-ID via tab.select_shell."
+  (when *app*
+    (let* ((st (app-store *app*))
+           (a (current-agent *app*))
+           (tid (or tab-id (and a (agent-tab-id a))))
+           (h (or host (and a (agent-host a)) (store-server-host st))))
+      (when (integerp tid)
+        (send-tab-select-shell st tid :host h :session-id session-id :index index)
+        (when (integerp session-id)
+          (let ((target (find-agent st h session-id)))
+            (when target
+              (select-agent *app* target)
+              (when (eq (app-room *app*) :terminal)
+                (let ((g (app-grid *app*)))
+                  (send-terminal-attach st target (cell-grid-cols g) (max 10 (- (cell-grid-rows g) 3))))))))
+        (setf (app-last-echo *app*) (format nil "(select-shell #~D~@[ :sid ~D~]~@[ :idx ~D~])" tid session-id index)
+              (app-dirty *app*) t)
+        (list :tab.select_shell h tid session-id index)))))
+
 (defun close-terminal (&optional agent)
   "Close AGENT (or *current*) via terminal.close."
   (when *app*
@@ -771,7 +804,10 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (ws-connect ws :timeout-ms 4000)
           (store-note-connected (app-store app) (monotonic-ms))
           (setf (app-restart-cond app) nil
-                (app-last-echo app) (format nil "(connected ~A:~D)" (ws-client-host ws) (ws-client-port ws))
+                (app-last-echo app) (format nil "(connected ~A ~A)"
+                                            (ws-client-url-summary ws)
+                                            (or (ws-client-negotiated-protocol ws)
+                                                (protocol-subprotocol-string (ws-client-protocol ws))))
                 (app-dirty app) t)
           :connected)
       (side2-error (c)
@@ -1345,7 +1381,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                     (incf ry))))
               (incf ry)))))
     (grid-put g (- rows 2) rx
-              "[n] new  [R] rename  [d] del  [Enter/Space] fold  [c] tabs  [Tab] flat"
+              "[n] new  [s] +shell  [[]/[]] shell  [R] rename  [d] del  [Tab] flat"
               dim bg 0 rw)))
 
 (defun render-desk (app)
@@ -1631,6 +1667,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 ;;; Room F2: Attached Live side2 Terminal (Ghostty runs -> cell-grid)
 ;;; ============================================================================
 
+(declaim (ftype (function (t &optional t) t) tab-sibling-agents))
+
 (defun paint-terminal-runs (g gy runs pan cols fg bg)
   "Paint side2d Ghostty runs onto row GY directly into cell-grid G with zero per-char allocations."
   (declare (optimize (speed 3) (safety 1))
@@ -1679,9 +1717,12 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                (sb-rows (agent-sb-rows a))
                (sb-len (if sb-rows (length sb-rows) 0))
                (scrolling (> sb-off 0))
-               (left (format nil "~A @ ~A :: ~A"
+               (sibs (tab-sibling-agents app a))
+               (sib-pos (and (> (length sibs) 1) (position a sibs :test #'eq)))
+               (sib-tag (if sib-pos (format nil " [~D/~D]" (1+ sib-pos) (length sibs)) ""))
+               (left (format nil "~A @ ~A :: ~A~A"
                              (agent-harness a) (agent-host a)
-                             (agent-header-label a)))
+                             (agent-header-label a) sib-tag))
                (right (cond
                         (scrolling
                          (if (agent-sb-pending a)
@@ -1752,7 +1793,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
             (let ((oy (- rows 3)))
               (grid-fill g oy 2 (- cols 4) (theme-color th :bar) fg-s)
               (grid-put g oy 4 "F12 COCKPIT ESCAPE" cyan (theme-color th :bar) +attr-bold+)
-              (grid-put g oy 25 "[F1] Desk  [F3] Transcript  [F8] Toggle Sizing  [F9] Theme  [Esc] Resume"
+              (grid-put g oy 25 "[F1] Desk  [+] +Shell  [[/]] Shell  [F8] Sizing  [F9] Theme  [Esc] Resume"
                         amber (theme-color th :bar) 0 (- cols 27))))))))
 
 ;;; ============================================================================
@@ -2925,13 +2966,99 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
       (when (> (length nodes) 0)
         (aref nodes (desk-cursor-index app nodes))))))
 
+(defun tabs-for-space (store host-id space-id)
+  "Return ordered list of (tab-id . title) pairs belonging to (HOST-ID, SPACE-ID)."
+  (let ((seen (make-hash-table :test #'eql))
+        (out nil))
+    (when (integerp space-id)
+      (let ((fleet (cl-side2:client-fleet (store-client store))))
+        (dolist (tb (cl-side2:fleet-list-tabs fleet :peer-id host-id :space-id space-id))
+          (let ((tid (cl-side2:tab-id tb))
+                (tt (cl-side2:tab-title tb)))
+            (when (and (integerp tid) (> tid 0))
+              (setf (gethash tid seen) (if (> (length tt) 0) tt (format nil "tab-~D" tid)))))))
+      (dolist (a (store-agents store))
+        (when (and (or (null host-id) (string= host-id "") (string= (agent-host a) host-id))
+                   (eql (agent-space-id a) space-id)
+                   (integerp (agent-tab-id a))
+                   (> (agent-tab-id a) 0))
+          (unless (gethash (agent-tab-id a) seen)
+            (setf (gethash (agent-tab-id a) seen)
+                  (if (> (length (agent-tab-title a)) 0)
+                      (agent-tab-title a)
+                      (format nil "tab-~D" (agent-tab-id a)))))))
+      (maphash (lambda (tid title) (push (cons tid title) out)) seen))
+    (sort out #'< :key #'car)))
+
+(defun tab-sibling-agents (app &optional agent)
+  "Return ordered list of live/visible sibling agents sharing the same (host, tab-id) as AGENT."
+  (let* ((st (app-store app))
+         (a (or agent (current-agent app)))
+         (nd (when (null a) (desk-focused-node app)))
+         (h (cond (a (agent-host a))
+                  ((and nd (eq (desk-node-kind nd) :tab)) (second (desk-node-key nd)))
+                  (t nil)))
+         (tid (cond (a (agent-tab-id a))
+                    ((and nd (eq (desk-node-kind nd) :tab))
+                     (let ((v (fourth (desk-node-key nd)))) (when (integerp v) v)))
+                    (t nil))))
+    (when (and h (integerp tid) (> tid 0))
+      (let* ((shells (tab-shells-for st h tid))
+             (order (loop for sh in shells
+                          when (integerp (cl-side2:pane-session-id sh))
+                            collect (cl-side2:pane-session-id sh)))
+             (matches (remove-if-not (lambda (x)
+                                       (and (string= (agent-host x) h)
+                                            (eql (agent-tab-id x) tid)))
+                                     (store-agents st))))
+        (sort (copy-list matches)
+              (lambda (x y)
+                (let ((px (position (agent-session-id x) order :test #'eql))
+                      (py (position (agent-session-id y) order :test #'eql)))
+                  (cond
+                    ((and px py) (< px py))
+                    (px t)
+                    (py nil)
+                    (t (< (agent-session-id x) (agent-session-id y)))))))))))
+
+(defun cycle-tab-shell (app delta)
+  "Cycle sibling shells inside the current tab by DELTA (+1 or -1), emitting tab.select_shell."
+  (let* ((st (app-store app))
+         (cur (current-agent app))
+         (sibs (tab-sibling-agents app cur))
+         (n (length sibs)))
+    (when (> n 1)
+      (let* ((pos (or (and cur (position cur sibs :test #'eq)) 0))
+             (next-idx (mod (+ pos n delta) n))
+             (target (nth next-idx sibs))
+             (tid (agent-tab-id target))
+             (h (agent-host target)))
+        (select-agent app target)
+        (send-tab-select-shell st tid :host h :session-id (agent-session-id target) :index next-idx)
+        (pulse-tx-led app)
+        (when (eq (app-room app) :terminal)
+          (let ((g (app-grid app)))
+            (send-terminal-attach st target (cell-grid-cols g) (max 10 (- (cell-grid-rows g) 3)))))
+        (setf (app-last-echo app)
+              (format nil "(select-shell tab#~D [~D/~D] #~D ~A)"
+                      tid (1+ next-idx) n (agent-session-id target) (agent-display-name target))
+              (app-dirty app) t)
+        target))))
+
+(defun sync-create-dialog-tab! (app)
+  (let* ((tbs (tabs-for-space (app-store app) (app-dlg-host app) (app-dlg-space-id app)))
+         (cur (app-dlg-tab-id app)))
+    (unless (and (integerp cur) (find cur tbs :key #'car :test #'eql))
+      (setf (app-dlg-tab-id app) (when tbs (caar tbs))))))
+
 (defun sync-create-dialog-space! (app)
   (let* ((sps (spaces-for-host (app-store app) (app-dlg-host app)))
          (cur (app-dlg-space-id app)))
     (unless (and cur (find cur sps :key #'space-id :test #'eql))
-      (setf (app-dlg-space-id app) (when sps (space-id (first sps)))))))
+      (setf (app-dlg-space-id app) (when sps (space-id (first sps))))))
+  (sync-create-dialog-tab! app))
 
-(defun open-create-dialog (app)
+(defun open-create-dialog (app &key kind)
   "Open the Add Space / Add Tab / Add Shell modal pre-filled from the focused Desk tree node."
   (let* ((st (app-store app))
          (nd (desk-focused-node app))
@@ -2951,18 +3078,27 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                    (agent-space-id (desk-node-agent nd)))
                   (sel (agent-space-id sel))
                   (t nil)))
-         (kind (cond
-                 ((and nd (eq (desk-node-kind nd) :host)) :space)
-                 ((and nd (eq (desk-node-kind nd) :space)) :tab)
-                 ((and nd (member (desk-node-kind nd) '(:tab :agent))) :shell)
-                 ((null (spaces-for-host st h)) :space)
-                 (t :tab))))
+         (tb-id (cond
+                  ((and nd (eq (desk-node-kind nd) :tab))
+                   (let ((v (fourth (desk-node-key nd)))) (when (integerp v) v)))
+                  ((and nd (eq (desk-node-kind nd) :agent) (desk-node-agent nd))
+                   (agent-tab-id (desk-node-agent nd)))
+                  (sel (agent-tab-id sel))
+                  (t nil)))
+         (eff-kind (or kind
+                       (cond
+                         ((and nd (eq (desk-node-kind nd) :host)) :space)
+                         ((and nd (eq (desk-node-kind nd) :space)) :tab)
+                         ((and nd (member (desk-node-kind nd) '(:tab :agent))) :shell)
+                         ((null (spaces-for-host st h)) :space)
+                         (t :tab)))))
     (setf (app-dialog-mode app) :create
-          (app-dlg-kind app) kind
+          (app-dlg-kind app) eff-kind
           (app-dlg-field app) 0
           (app-dlg-host app) (or h (store-server-host st))
           (app-dlg-space-id app) sp-id
-          (app-dlg-template app) (if (eq kind :shell) "shell" "shell")
+          (app-dlg-tab-id app) tb-id
+          (app-dlg-template app) "shell"
           (app-dlg-name app) ""
           (app-dlg-cwd app) ""
           (app-jump-mode app) nil
@@ -3151,7 +3287,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
 (defun create-dialog-fields (app)
   (case (app-dlg-kind app)
     (:space '(:kind :host :template :name :cwd))
-    (:shell '(:kind :host :space :name :cwd))
+    (:shell '(:kind :host :space :tab :name :cwd))
     (t      '(:kind :host :space :template :name :cwd))))
 
 (defun render-desk-dialog (app)
@@ -3186,7 +3322,10 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
          (setf (app-dlg-field app) fidx)
          (grid-fill-rect g y0 x0 h w bg2 fg)
          (grid-draw-box g y0 x0 h w cyan bg2 :double t :shadow-bg bg)
-         (grid-put g (1+ y0) (+ x0 2) "ADD SPACE / TAB / SHELL  (side2.phone.v1)" cyan bg2 +attr-bold+ (- w 4))
+         (grid-put g (1+ y0) (+ x0 2)
+                   (format nil "ADD SPACE / TAB / SHELL  (~A)"
+                           (protocol-subprotocol-string (store-protocol st)))
+                   cyan bg2 +attr-bold+ (- w 4))
          (grid-hline g (+ y0 2) (1+ x0) (- w 2) rule bg2)
          (loop for fk in fields for i from 0
                for ry = (+ y0 4 (* i 2))
@@ -3196,8 +3335,12 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                               (:kind     "KIND")
                               (:host     "HOST")
                               (:space    "SPACE")
+                              (:tab      "TAB")
                               (:template "TEMPLATE")
-                              (:name     (if (eq (app-dlg-kind app) :space) "NAME*" "TITLE"))
+                              (:name     (case (app-dlg-kind app)
+                                           (:space "NAME*")
+                                           (:shell "NAME")
+                                           (t      "TITLE")))
                               (:cwd      "CWD")))
                        (val (case fk
                               (:kind
@@ -3213,6 +3356,13 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                                  (if spid
                                      (format nil "< ~A (#~D) >" (if (> (length sn) 0) sn "space") spid)
                                      "< (no spaces — pick KIND=Space) >")))
+                              (:tab
+                               (let* ((tid (app-dlg-tab-id app))
+                                      (tbs (tabs-for-space st (app-dlg-host app) (app-dlg-space-id app)))
+                                      (pair (and (integerp tid) (assoc tid tbs :test #'eql))))
+                                 (if pair
+                                     (format nil "< ~A (#~D) >" (cdr pair) (car pair))
+                                     "< (new tab) >")))
                               (:template
                                (format nil "< ~A >" (app-dlg-template app)))
                               (:name (app-dlg-name app))
@@ -3220,7 +3370,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                    (grid-put g ry (+ x0 2) lbl (if foc cyan dim) bg2 +attr-bold+ 10)
                    (grid-fill g ry (+ x0 13) (- w 15) vbg fg-s)
                    (grid-put g ry (+ x0 14) val
-                             (cond ((member fk '(:kind :template)) (if foc amber fg-s))
+                             (cond ((member fk '(:kind :template :tab)) (if foc amber fg-s))
                                    (foc fg-s)
                                    (t fg))
                              vbg (if foc +attr-bold+ 0) (- w 17))
@@ -3280,7 +3430,10 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
               (val (app-dlg-name app)))
          (grid-fill-rect g y0 x0 h w bg2 fg)
          (grid-draw-box g y0 x0 h w cyan bg2 :double t :shadow-bg bg)
-         (grid-put g (1+ y0) (+ x0 2) "RENAME SHELL / TAB / SPACE  (side2.phone.v1)" cyan bg2 +attr-bold+ (- w 4))
+         (grid-put g (1+ y0) (+ x0 2)
+                   (format nil "RENAME SHELL / TAB / SPACE  (~A)"
+                           (protocol-subprotocol-string (store-protocol (app-store app))))
+                   cyan bg2 +attr-bold+ (- w 4))
          (grid-hline g (+ y0 2) (1+ x0) (- w 2) rule bg2)
          (let ((vbg (if (= fidx 0) sel-bg bg)))
            (grid-put g (+ y0 4) (+ x0 2) "SCOPE" (if (= fidx 0) cyan dim) bg2 +attr-bold+ 9)
@@ -3331,6 +3484,28 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                    (app-last-echo app) (format nil "(space.create ~S @~A ~A)" name host tmpl)
                    (app-dirty app) t)
              (trigger-action-flash app))))
+      ((eq kind :shell)
+       (let ((tid (app-dlg-tab-id app))
+             (spid (app-dlg-space-id app)))
+         (cond
+           ((integerp tid)
+            (send-tab-add-shell st tid :host host :name name :cwd cwd)
+            (pulse-tx-led app)
+            (setf (app-dialog-mode app) nil
+                  (app-last-echo app) (format nil "(tab.add_shell tab#~D ~@[~S ~]@~A)"
+                                              tid (and (> (length name) 0) name) host)
+                  (app-dirty app) t)
+            (trigger-action-flash app))
+           ((integerp spid)
+            (send-tab-create st spid "shell" :host host :cwd cwd :title name)
+            (pulse-tx-led app)
+            (setf (app-dialog-mode app) nil
+                  (app-last-echo app) (format nil "(tab.create space#~D shell @~A)" spid host)
+                  (app-dirty app) t)
+            (trigger-action-flash app))
+           (t
+            (setf (app-last-echo app) "; No tab or space on this host — pick KIND=Space first"
+                  (app-dirty app) t)))))
       (t
        (let ((spid (app-dlg-space-id app)))
          (if (null spid)
@@ -3474,7 +3649,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           (setf (app-dlg-field app) (mod (+ fidx nf -1) nf) (app-dirty app) t))
          ((eq key :enter)
           (submit-create-dialog app))
-         ((and (member fk '(:kind :host :space :template))
+         ((and (member fk '(:kind :host :space :tab :template))
                (or (eq key :left) (eq key :right) (eql key #\Space)))
           (let ((delta (if (eq key :left) -1 1)))
             (case fk
@@ -3488,7 +3663,12 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
               (:space
                (let ((sp-ids (mapcar #'space-id (spaces-for-host st (app-dlg-host app)))))
                  (when sp-ids
-                   (setf (app-dlg-space-id app) (cycle-list-item sp-ids (app-dlg-space-id app) delta)))))
+                   (setf (app-dlg-space-id app) (cycle-list-item sp-ids (app-dlg-space-id app) delta))
+                   (sync-create-dialog-tab! app))))
+              (:tab
+               (let ((tb-ids (mapcar #'car (tabs-for-space st (app-dlg-host app) (app-dlg-space-id app)))))
+                 (when tb-ids
+                   (setf (app-dlg-tab-id app) (cycle-list-item tb-ids (app-dlg-tab-id app) delta)))))
               (:template
                (let ((tmpls (if (eq (app-dlg-kind app) :space)
                                 '("shell" "claude" "codex" "agy" "none")
@@ -3585,6 +3765,22 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
       ((string= lc "reconnect") (attempt-connect app))
       ((string= lc "attach") (attach))
       ((string= lc "sizing") (toggle-sizing app))
+      ((member lc '("add-shell" "+shell") :test #'string=)
+       (sync-globals app)
+       (add-shell nil))
+      ((and (> (length lc) 10) (string= lc "add-shell " :end1 10))
+       (sync-globals app)
+       (add-shell nil :name (string-trim '(#\Space #\Tab) (subseq s 10))))
+      ((and (> (length lc) 7) (string= lc "+shell " :end1 7))
+       (sync-globals app)
+       (add-shell nil :name (string-trim '(#\Space #\Tab) (subseq s 7))))
+      ((string= lc "next-shell") (cycle-tab-shell app 1))
+      ((string= lc "prev-shell") (cycle-tab-shell app -1))
+      ((and (> (length lc) 13) (string= lc "select-shell " :end1 13))
+       (sync-globals app)
+       (let ((idx (ignore-errors (parse-integer lc :start 13 :junk-allowed t))))
+         (when (integerp idx)
+           (select-shell nil :index idx))))
       ((or (string= lc "rename")
            (string= lc ":rename"))
        (sync-globals app)
@@ -3942,7 +4138,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
     ((and (consp key) (eq (first key) :alt) (member (second key) '(#\p #\P)))
      (open-fuzzy-picker app) (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (char= (second key) #\;))
-     (return-from-interrupt app) (return-from handle-key)))
+     (return-from-interrupt app) (return-from handle-key))
+    ((and (consp key) (eq (first key) :alt) (char= (second key) #\[))
+     (cycle-tab-shell app -1) (return-from handle-key))
+    ((and (consp key) (eq (first key) :alt) (char= (second key) #\]))
+     (cycle-tab-shell app 1) (return-from handle-key)))
 
   ;; 1a. F1 Desk Create / Delete modal capture
   (when (app-dialog-mode app)
@@ -4043,7 +4243,21 @@ on primary-screen sessions (agy, claude, codex, bash)."
         ((app-f12-open app)
          (cond
            ((eq key :esc) (setf (app-f12-open app) nil (app-dirty app) t))
-           ((or (eql key #\/) (eql key #\p)) (open-fuzzy-picker app))))
+           ((or (eql key #\/) (eql key #\p)) (open-fuzzy-picker app))
+           ((eql key #\+)
+            (setf (app-f12-open app) nil)
+            (when (and a (integerp (agent-tab-id a)))
+              (send-tab-add-shell st (agent-tab-id a) :host (agent-host a))
+              (pulse-tx-led app)
+              (setf (app-last-echo app) (format nil "(tab.add_shell tab#~D @~A)" (agent-tab-id a) (agent-host a))
+                    (app-dirty app) t)
+              (trigger-action-flash app)))
+           ((eql key #\[)
+            (setf (app-f12-open app) nil)
+            (cycle-tab-shell app -1))
+           ((eql key #\])
+            (setf (app-f12-open app) nil)
+            (cycle-tab-shell app 1))))
         ((or (eq key :pgup) (equal key '(:shift :pgup)))
          (terminal-scroll-view app page-step))
         ((or (eq key :pgdn) (equal key '(:shift :pgdn)))
@@ -4409,6 +4623,12 @@ on primary-screen sessions (agy, claude, codex, bash)."
               (switch-room app :terminal)))
          ((or (eql key #\n) (eql key #\+))
           (open-create-dialog app))
+         ((eql key #\s)
+          (open-create-dialog app :kind :shell))
+         ((eql key #\[)
+          (cycle-tab-shell app -1))
+         ((eql key #\])
+          (cycle-tab-shell app 1))
          ((or (eql key #\d) (eq key :delete))
           (open-delete-dialog app))
          ((eql key #\x)
@@ -4417,7 +4637,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ((eql key #\i)   (setf (app-inspector-open app) t) (switch-room app :listener))
          ((eql key #\R)
           (open-rename-dialog app))
-         ((eql key #\r)   (send-side2-req (app-store app) "inbox.list" nil))
+         ((eql key #\r)
+          (send-terminal-list (app-store app))
+          (send-workspace-get (app-store app)))
          ((and (characterp key) (char<= #\1 key #\9))
           (answer (- (char-code key) (char-code #\1)))))))
     ((eq (app-room app) :transcript)
@@ -4614,7 +4836,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
                               (cons "POWER"      (if (hw-snapshot-bat-pct hw)
                                                      (format nil "BAT0 ~D% (~A)" (hw-snapshot-bat-pct hw) (hw-snapshot-bat-status hw))
                                                      (format nil "MEM ~D / ~D MiB" (hw-snapshot-mem-used-mb hw) (hw-snapshot-mem-total-mb hw))))
-                              (cons "SIDE2"      (if ws (format nil "~A:~D" (ws-client-host ws) (ws-client-port ws)) "offline demo"))
+                              (cons "SIDE2"      (if ws
+                                                     (format nil "~A (~A)"
+                                                             (ws-client-url-summary ws)
+                                                             (protocol-subprotocol-string (ws-client-protocol ws)))
+                                                     "offline demo"))
                               (cons "SWITCHYARD" (if (sy-configured-p (app-sy app)) "configured (CA pinned)" "not configured"))
                               (cons "GENERIX"    (if (gx-configured-p (app-gx app)) (gx-client-label (app-gx app)) "not configured")))))
              (setf (cell-grid-force-full (app-grid app)) t))

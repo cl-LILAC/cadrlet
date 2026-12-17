@@ -423,7 +423,7 @@
             (tab-id (cl-side2:tab-id tab))
             (space-id (cl-side2:tab-space-id tab))
             (tab-title (cl-side2:tab-title tab)))
-        (dolist (pane (cl-side2:tab-panes tab))
+        (dolist (pane (cl-side2:tab-shells tab))
           (let ((kind (cl-side2:pane-kind pane))
                 (sid (cl-side2:pane-session-id pane)))
             (when (and (integerp sid)
@@ -870,6 +870,23 @@
               (thost (or (and (hash-table-p res) (jget res "host")) (store-server-host store))))
          (setf (store-last-note store) (format nil "created tab/shell #~A @ ~A" (or sid "?") thost))
          (send-side2-req store (if (eq (store-protocol store) :v2) "terminal.list" "inbox.list") nil)))
+      ((string= req-name "tab.add_shell")
+       (let* ((sid (and (hash-table-p res) (jget res "session_id")))
+              (tid (or (and (hash-table-p res) (jget res "tab_id"))
+                       (and (consp ctx) (cdr ctx))))
+              (thost (or (and (hash-table-p res) (jget res "host"))
+                         (and (consp ctx) (car ctx))
+                         (store-server-host store))))
+         (setf (store-last-note store) (format nil "added shell #~A to tab #~A @ ~A" (or sid "?") (or tid "?") thost))
+         (send-side2-req store (if (eq (store-protocol store) :v2) "terminal.list" "inbox.list") nil)
+         (send-side2-req store "workspace.get" nil)))
+      ((string= req-name "tab.select_shell")
+       (let* ((sid (or (and (hash-table-p res) (or (jget res "active_session_id") (jget res "session_id")))
+                       (and (consp ctx) (third ctx))))
+              (tid (or (and (hash-table-p res) (jget res "tab_id"))
+                       (and (consp ctx) (second ctx)))))
+         (setf (store-last-note store)
+               (format nil "selected shell #~A in tab #~A" (or sid "?") (or tid "?")))))
       ((string= req-name "terminal.close")
        (when (typep ctx 'side2-agent)
          (setf (store-agents store) (remove ctx (store-agents store))
@@ -1142,7 +1159,7 @@ Returns (values event-kind rpc-error-p)."
 
 (defparameter *non-idempotent-side2-methods*
   '("terminal.input" "terminal.key" "terminal.paste" "terminal.close"
-    "tab.create" "tab.close" "space.create" "space.delete" "question.answer")
+    "tab.create" "tab.add_shell" "tab.close" "space.create" "space.delete" "question.answer")
   "Methods marked non-idempotent in cl-side2 so disconnects report :outcome-unknown and never replay.")
 
 (defun %wire-id (store id)
@@ -1306,6 +1323,77 @@ Returns (values event-kind rpc-error-p)."
     (when (and (store-is-fleet store) host (> (length host) 0))
       (setf fields (append fields (list "host" host))))
     (send-side2-req store "tab.create" fields)))
+
+(defun send-workspace-get (store &optional host)
+  "Request current workspace snapshot (spaces + tabs/shells) via workspace.get."
+  (let ((fields (when (and (store-is-fleet store) (stringp host) (> (length host) 0))
+                  (list "host" host))))
+    (send-side2-req store "workspace.get" fields)))
+
+(defun send-terminal-list (store &optional host)
+  "Request terminal list via terminal.list (v2) or inbox.list (v1)."
+  (let ((fields (when (and (store-is-fleet store) (stringp host) (> (length host) 0))
+                  (list "host" host))))
+    (send-side2-req store (if (eq (store-protocol store) :v2) "terminal.list" "inbox.list") fields)))
+
+(defun tab-shells-for (store host tab-id)
+  "Return the flat list of CL-SIDE2:SIDE2-PANE shells for (HOST, TAB-ID), or NIL."
+  (when (integerp tab-id)
+    (let* ((fleet (cl-side2:client-fleet (store-client store)))
+           (tab (cl-side2:fleet-find-tab fleet tab-id :peer-id (or host (store-server-host store)))))
+      (when tab
+        (cl-side2:tab-shells tab)))))
+
+(defun tab-active-session-id-for (store host tab-id)
+  "Return active session ID for (HOST, TAB-ID) from cl-side2 fleet, or NIL."
+  (when (integerp tab-id)
+    (let* ((fleet (cl-side2:client-fleet (store-client store)))
+           (tab (cl-side2:fleet-find-tab fleet tab-id :peer-id (or host (store-server-host store)))))
+      (when tab
+        (cl-side2:tab-active-session-id tab)))))
+
+(defun send-tab-add-shell (store tab-id &key host name cwd command cols rows)
+  "Add a new shell inside existing TAB-ID via tab.add_shell."
+  (when (integerp tab-id)
+    (let* ((clean-name (string-trim '(#\Space #\Tab #\Return #\Newline) (or name "")))
+           (clean-cwd  (string-trim '(#\Space #\Tab #\Return #\Newline) (or cwd "")))
+           (clean-cmd  (string-trim '(#\Space #\Tab #\Return #\Newline) (or command "")))
+           (h (or host (store-server-host store)))
+           (fields (list "tab_id" (%wire-id store tab-id))))
+      (when (> (length clean-name) 0)
+        (setf fields (append fields (list "name" clean-name))))
+      (when (> (length clean-cwd) 0)
+        (setf fields (append fields (list "cwd" clean-cwd))))
+      (when (> (length clean-cmd) 0)
+        (setf fields (append fields (list "command" clean-cmd))))
+      (when (integerp cols)
+        (setf fields (append fields (list "cols" cols))))
+      (when (integerp rows)
+        (setf fields (append fields (list "rows" rows))))
+      (when (or (store-is-fleet store) (and (stringp host) (> (length host) 0)))
+        (setf fields (append fields (list "host" h))))
+      (send-side2-req store "tab.add_shell" fields (cons h tab-id)))))
+
+(defun send-tab-select-shell (store tab-id &key host session-id index)
+  "Switch the active shell inside TAB-ID via tab.select_shell."
+  (when (integerp tab-id)
+    (let* ((h (or host (store-server-host store)))
+           (fields (list "tab_id" (%wire-id store tab-id))))
+      (when (integerp session-id)
+        (setf fields (append fields (list "session_id" (%wire-id store session-id)))))
+      (when (integerp index)
+        (setf fields (append fields (list "index" index))))
+      (when (or (store-is-fleet store) (and (stringp host) (> (length host) 0)))
+        (setf fields (append fields (list "host" h))))
+      ;; Optimistically update local cl-side2 tab state
+      (let* ((fleet (cl-side2:client-fleet (store-client store)))
+             (tab (cl-side2:fleet-find-tab fleet tab-id :peer-id h)))
+        (when tab
+          (when (integerp session-id)
+            (setf (cl-side2:tab-active-session-id tab) session-id))
+          (when (integerp index)
+            (setf (cl-side2:tab-active-shell-index tab) index))))
+      (send-side2-req store "tab.select_shell" fields (list h tab-id session-id)))))
 
 (defun send-terminal-close (store agent)
   "Close a terminal session via terminal.close."
