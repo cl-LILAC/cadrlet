@@ -1446,7 +1446,34 @@
                             "terminal.resize" "terminal.scrollback" "terminal.clear_flags"
                             "question.answer")))
       (check "v2-full-rpc-parity-string-ids"
-             (every (lambda (m) (stringp (jget m "id"))) sent)))))
+             (every (lambda (m) (stringp (jget m "id"))) sent)))
+    ;; Regression test: side2.v2 terminal.scrollback returns decimal-string "total",
+    ;; "rows" (not "lines"), and omits "start_row" — PgUp must never crash with TYPE-ERROR!
+    (cl-side2:mock-transport-clear-sent tr)
+    (setf (agent-sb-offset a1) 15)
+    (let ((sb-id (send-terminal-scrollback st a1 10 20 t)))
+      (handle-side2-raw-message
+       st (json-stringify
+           (jhash "type" "response" "id" sb-id "request" "terminal.scrollback" "ok" :true
+                  "payload" (jhash "session_id" "1001" "total" "420"
+                                   "rows" (vector (jhash "y" 10 "text" "V2_SB_ROW_10")
+                                                  (jhash "y" 11 "text" "V2_SB_ROW_11"))))))
+      (check "v2-scrollback-string-total-parsed-int" (eql (agent-sb-total a1) 420))
+      (check "v2-scrollback-start-fallback-from-req" (eql (agent-sb-start a1) 10))
+      (check "v2-scrollback-rows-array-parsed"
+             (and (vectorp (agent-sb-rows a1))
+                  (= (length (agent-sb-rows a1)) 2)
+                  (string= (jget (first (aref (agent-sb-rows a1) 0)) "t" "") "V2_SB_ROW_10")))
+      ;; Rendering F2 TERM in scrollback mode must succeed cleanly with zero TYPE-ERROR
+      (setf (app-room app) :term)
+      (select-agent app a1)
+      (check "v2-scrollback-render-term-ok" (progn (render-terminal app) t))
+      ;; Follow-up tail chunk request must be emitted cleanly when want-tail=t and total > start+nlines
+      (let* ((tail-msgs (mapcar (lambda (p) (json-parse (cdr p)))
+                                (cl-side2:mock-transport-sent-messages tr)))
+             (tail-req (find "terminal.scrollback" tail-msgs :key (lambda (m) (jget m "type")) :test #'string= :from-end t)))
+        (check "v2-scrollback-tail-fetch-emitted"
+               (and tail-req (eql (jget tail-req "start_row") 400)))))))
 
 ;; 6m. End-to-end C-shim ws-connect multi-endpoint fallback (dead port -> live v2 loopback + Bearer header)
 (ensure-tty-shim)
