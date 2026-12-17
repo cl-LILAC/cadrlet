@@ -3167,7 +3167,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           "  When you are reading or writing in F3/F4/F5, the top Whisper Bar flags any"
           "  blocked agent (e.g. '▲ 1 BLOCKED: claude@steam-machine1 [Alt+A]')."
           "  1. Press Alt+A       -> jumps straight to the pending prompt in F1 Desk"
-          "  2. Press 1..9        -> sends atomic, stale-safe question.answer"
+          "  2. Press 1..9        -> answers the current prompt"
           "  3. Press Alt+;       -> bounces right back to your previous room"
           ""
           "CAPSLOCK = LEFT CTRL:"

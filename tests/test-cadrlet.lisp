@@ -176,6 +176,14 @@
                          (string= (agent-tab-title a1) "zsh")
                          (string= (agent-title a1) "zsh"))))
 
+           (handle-side2-message
+            st (jhash "type" "event" "event" "terminal.summary"
+                      "payload" (jhash "session_id" "11" "host" "steam-machine1"
+                                       "pane_name" "Build" "unread" :true)))
+           (let ((a1 (find-agent st "steam-machine1" 11)))
+             (check "v2-enveloped-title-and-unread"
+                    (and (string= (agent-pane-name a1) "Build") (agent-unread a1))))
+
            ;; welcome + workspace.updated live update and clear (both empty string and absent pane_name)
            (handle-side2-message
             st
@@ -618,7 +626,8 @@
       (check "exited-hidden-again-after-e" (not (member dead (visible-desk-agents app)))))))
 
 ;; 6c. F2 TERM primary-screen scrollback viewer (agy/claude/codex/bash)
-(let* ((st (make-instance 'side2-store))
+(let* ((tr (cl-side2:make-mock-transport :auto-open-p t :subprotocol cl-side2:+ws-subprotocol-v1+))
+       (st (make-instance 'side2-store :transport tr))
        (app (make-instance 'cadrlet-app :store st :grid (make-grid 100 20))))
   (setf *app* app)
   (seed-demo-store st)
@@ -635,11 +644,12 @@
     (handle-key app '(:shift :up))
     (check "shift-up-enters-scrollback" (= (agent-sb-offset a) 5))
     ;; Simulate terminal.scrollback response (total=40, start_row=0, 40 lines)
-    (let* ((req-id 777)
+    (cl-side2:client-connect (store-client st))
+    (cl-side2:client-poll (store-client st))
+    (let* ((req-id (send-terminal-scrollback st a 0 240 t))
            (lines (make-array 40)))
       (dotimes (i 40)
         (setf (aref lines i) (jhash "y" i "text" (format nil "HIST-~2,'0D" i))))
-      (setf (gethash req-id (store-pending-reqs st)) (list a t 240))
       (handle-side2-message
        st
        (jhash "type" "response" "id" req-id "ok" t "request" "terminal.scrollback"
@@ -1089,7 +1099,7 @@
       (check "v2-crud-string-ids"
              (and (stringp (jget m-sc "id"))
                   (string= (jget m-sc "type") "space.create")
-                  (string= (jget m-tc "space_id") "10")
+                  (string= (jget m-tc "type") "terminal.create")
                   (string= (jget m-sr "space_id") "10")
                   (string= (jget m-tr "tab_id") "20")
                   (string= (jget m-tcl "session_id") (format nil "~D" big-sid))
@@ -1443,9 +1453,15 @@
       (check "v2-full-rpc-parity-methods"
              (equal types '("workspace.get" "terminal.list" "terminal.input" "terminal.key"
                             "terminal.resize" "terminal.scrollback" "terminal.clear_flags"
-                            "question.answer")))
+                            "prompt.answer")))
       (check "v2-full-rpc-parity-string-ids"
-             (every (lambda (m) (stringp (jget m "id"))) sent)))
+             (every (lambda (m) (stringp (jget m "id"))) sent))
+      (let ((answer (car (last sent))))
+        (handle-side2-message st (jhash "type" "response" "ok" :false "id" (jget answer "id")
+                                        "error" (jhash "code" "busy" "message" "retry")))
+        (check "v2-rejected-answer-restores-pending-card"
+               (find (cl-side2:parse-u64-id (jget answer "prompt_id"))
+                     (store-questions st) :key #'question-prompt-id))))
     ;; Regression test: side2.v2 terminal.scrollback returns decimal-string "total",
     ;; "rows" (not "lines"), and omits "start_row" — PgUp must never crash with TYPE-ERROR!
     (cl-side2:mock-transport-clear-sent tr)

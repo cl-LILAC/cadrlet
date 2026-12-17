@@ -122,14 +122,12 @@
    (last-note   :initarg :last-note   :initform "" :accessor store-last-note)
    ;; Transient reduction context (never persisted across frames)
    (ctx-raw-msg :initform nil :accessor %store-ctx-raw-msg)
-   (ctx-raw-text :initform nil :accessor %store-ctx-raw-text)
    (ctx-last-kind :initform nil :accessor %store-ctx-last-kind)
    (ctx-last-error-p :initform nil :accessor %store-ctx-last-error-p)))
 
 (declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach)
          (ftype (function (t &optional t) t) send-workspace-get send-terminal-list)
          (ftype (function (t) t) refresh-all-fleet-hosts!)
-         (ftype (function (t t t &optional t) t) send-side2-req)
          (ftype (function (t t t &optional t t) t) send-terminal-scrollback)
          (ftype (function (t t t) t) %on-cl-side2-event))
 
@@ -183,7 +181,7 @@
   "Notify cl-side2:side2-client that (store-ws store) completed TCP+WS handshake."
   (let ((cl (%sync-store-client-transport! store)))
     (when cl
-      (cl-side2:backoff-note-connected (cl-side2::client-backoff cl) now-ms))
+      (cl-side2:backoff-note-connected (cl-side2:client-backoff cl) now-ms))
     store))
 
 (defun store-handle-disconnect (store &key (reason "disconnected") (now-ms (safe-now-ms)))
@@ -335,11 +333,7 @@
          (prev-att (when existing (agent-attention existing)))
          (prev-unr (when existing (agent-unread existing)))
          (a (or existing (make-instance 'side2-agent :host host :session-id sid)))
-         (saw-unread (cond
-                       ((hash-table-p raw-obj) (nth-value 1 (gethash "unread" raw-obj)))
-                       ((stringp (%store-ctx-raw-text store))
-                        (not (null (search "\"unread\"" (%store-ctx-raw-text store)))))
-                       (t nil))))
+         (saw-unread (and (hash-table-p raw-obj) (nth-value 1 (gethash "unread" raw-obj)))))
     (when (cl-side2:session-space-id s)
       (setf (agent-space-id a) (cl-side2:session-space-id s))
       (let ((sn (space-name-for store host (cl-side2:session-space-id s))))
@@ -765,7 +759,7 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
 (defun %handle-projected-response! (store req-name raw-id res)
   (let ((ctx (%pop-pending-ctx store raw-id)))
     (cond
-      ((string= req-name "question.answer")
+      ((member req-name '("question.answer" "prompt.answer") :test #'string=)
        (setf (store-last-note store)
              (format nil "answered prompt (~A)" (or (and (hash-table-p res) (jget res "status")) "ok"))))
       ((string= req-name "terminal.rename")
@@ -957,21 +951,13 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
   (setf (%store-ctx-last-kind store) kind)
   (let* ((cl (store-client store))
          (fleet (cl-side2:client-fleet cl))
-         (raw-msg (%store-ctx-raw-msg store)))
+         (raw-msg (cl-side2:event-payload (%store-ctx-raw-msg store))))
     (case kind
       (:welcome
        (let* ((host (cl-side2:fleet-default-peer-id fleet))
               (hosts-vec (and (hash-table-p raw-msg) (jget raw-msg "hosts")))
-              (fleet-p (cond
-                         ((> (hash-table-count (cl-side2:fleet-hosts fleet)) 1) t)
-                         ((hash-table-p raw-msg)
-                          (and (vectorp hosts-vec) (> (length hosts-vec) 0)))
-                         ((and (stringp (%store-ctx-raw-text store))
-                               (search "\"hosts\"" (%store-ctx-raw-text store)))
-                          (let* ((parsed (ignore-errors (json-parse (%store-ctx-raw-text store))))
-                                 (hv (and (hash-table-p parsed) (jget parsed "hosts"))))
-                            (and (vectorp hv) (> (length hv) 0))))
-                         (t nil))))
+              (fleet-p (or (> (hash-table-count (cl-side2:fleet-hosts fleet)) 1)
+                           (and (vectorp hosts-vec) (plusp (length hosts-vec))))))
          (setf (store-server-host store) host
                (store-protocol store) (cl-side2:client-protocol cl)
                (store-is-fleet store) fleet-p
@@ -1057,6 +1043,17 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
               (req-name (cl-side2:side2-rpc-error-method err))
               (raw-id (cl-side2:side2-rpc-error-request-id err))
               (ctx (%pop-pending-ctx store raw-id)))
+         ;; Restore the optimistic dismissal only while this exact question
+         ;; remains pending. A newer epoch may already have replaced it.
+         (when (and (typep ctx 'side2-question)
+                    (cl-side2:fleet-find-question fleet (question-prompt-id ctx)
+                                                 (question-prompt-epoch ctx)
+                                                 :peer-id (question-host ctx)))
+           (%sync-questions-from-fleet! store)
+           (let ((agent (find-agent store (question-host ctx) (question-session-id ctx))))
+             (when agent
+               (setf (agent-attention agent) t (agent-state agent) "blocked")
+               (sort-agents! store))))
          (when (and (string= req-name "terminal.scrollback") (consp ctx) (typep (first ctx) 'side2-agent))
            (setf (agent-sb-pending (first ctx)) nil))
          (setf (store-last-note store)
@@ -1108,114 +1105,58 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
               (cl-side2:session-generation s) (cl-side2:grid-generation (cl-side2:session-grid s)))
         (%project-grid-to-agent! store s :is-snapshot is-snapshot)))))
 
-(defun %ensure-client-pending-for-response! (store msg)
-  "Bridge manually-registered store-pending-reqs entries (and guard stale scrollback replies)
-into cl-side2:client-pending-reqs so cl-side2's terminal.scrollback response reducer never sees NIL pending."
-  (when (and (hash-table-p msg) (string= (or (jget msg "type") "") "response"))
-    (let* ((raw-id (jget msg "id"))
-           (req-name (or (jget msg "request") (jget msg "method") ""))
-           (cl (store-client store))
-           (key (when raw-id (cl-side2::%req-id-key raw-id))))
-      (when (and key (null (gethash key (cl-side2::client-pending-reqs cl)))
-                 (string= req-name "terminal.scrollback"))
-        (let* ((ctx (or (gethash raw-id (store-pending-reqs store))
-                        (gethash key (store-pending-reqs store))))
-               (a (and (consp ctx) (typep (first ctx) 'side2-agent) (first ctx)))
-               (cl-ctx (when a (cons (agent-host a) (agent-session-id a)))))
-          (setf (gethash key (cl-side2::client-pending-reqs cl))
-                (cl-side2::make-pending-request
-                 :id raw-id
-                 :method req-name
-                 :conn-generation (cl-side2:client-conn-generation cl)
-                 :context cl-ctx)))))))
+(defun handle-side2-message (store msg)
+  "Project a single decoded message while the shared client applies it."
+  (let ((decoded (if (stringp msg) (json-parse msg) msg)))
+    (setf (%store-ctx-raw-msg store) decoded
+          (%store-ctx-last-kind store) nil
+          (%store-ctx-last-error-p store) nil)
+    (unwind-protect
+         (progn
+           (cl-side2:client-handle-message (store-client store) decoded)
+           (values (%store-ctx-last-kind store) (%store-ctx-last-error-p store)))
+      (setf (%store-ctx-raw-msg store) nil))))
 
 (defun handle-side2-raw-message (store raw-text)
-  "Reduce one raw UTF-8 JSON WebSocket text message through cl-side2:side2-client (single parse).
-Returns (values event-kind rpc-error-p)."
-  (when (search "\"terminal.scrollback\"" raw-text)
-    (let ((parsed (ignore-errors (json-parse raw-text))))
-      (when (hash-table-p parsed)
-        (%ensure-client-pending-for-response! store parsed))))
-  (setf (%store-ctx-raw-msg store) nil
-        (%store-ctx-raw-text store) raw-text
-        (%store-ctx-last-kind store) nil
-        (%store-ctx-last-error-p store) nil)
-  (unwind-protect
-       (progn
-         (cl-side2:client-handle-text-message (store-client store) raw-text)
-         (values (%store-ctx-last-kind store) (%store-ctx-last-error-p store)))
-    (setf (%store-ctx-raw-msg store) nil
-          (%store-ctx-raw-text store) nil)))
+  "Reduce a text message once and return the event kind and error flag."
+  (handle-side2-message store raw-text))
 
 (defun handle-side2-binary-frame (store octets)
   "Reduce one side2.v2 S2F2 binary WebSocket frame through cl-side2:side2-client."
   (setf (%store-ctx-raw-msg store) nil
-        (%store-ctx-raw-text store) nil
         (%store-ctx-last-kind store) nil
         (%store-ctx-last-error-p store) nil)
   (cl-side2:client-handle-binary-frame (store-client store) octets))
 
-(defun handle-side2-message (store msg)
-  "Process one decoded JSON hash-table (or raw JSON string) message through cl-side2:side2-client."
-  (if (stringp msg)
-      (handle-side2-raw-message store msg)
-      (progn
-        (%ensure-client-pending-for-response! store msg)
-        (setf (%store-ctx-raw-msg store) msg
-              (%store-ctx-raw-text store) nil
-              (%store-ctx-last-kind store) nil
-              (%store-ctx-last-error-p store) nil)
-        (unwind-protect
-             (progn
-               (cl-side2:client-handle-text-message (store-client store) (json-stringify msg))
-               (values (%store-ctx-last-kind store) (%store-ctx-last-error-p store)))
-          (setf (%store-ctx-raw-msg store) nil
-                (%store-ctx-raw-text store) nil)))))
-
 ;;; ============================================================================
-;;; Request Emitters (routed through cl-side2:client-send-request)
-;;; ============================================================================
-
-(defparameter *non-idempotent-side2-methods*
-  '("terminal.input" "terminal.key" "terminal.paste" "terminal.close"
-    "tab.create" "tab.add_shell" "tab.close" "space.create" "space.delete" "question.answer")
-  "Methods marked non-idempotent in cl-side2 so disconnects report :outcome-unknown and never replay.")
-
-(defun %wire-id (store id)
-  "Encode uint64 ID for active wire protocol (decimal string for :v2, integer for :v1)."
-  (if (eq (store-protocol store) :v2)
-      (cl-side2:format-u64-id id)
-      (cl-side2:parse-u64-id id)))
-
-(defun send-side2-req (store type fields &optional ctx)
-  (let ((cl (%sync-store-client-transport! store)))
-    (when (and cl (cl-side2:client-transport cl) (cl-side2:client-connected-p cl))
-      (let* ((non-idemp (not (null (member type *non-idempotent-side2-methods* :test #'string=))))
-             (cl-ctx (when (and (string= type "terminal.scrollback")
-                                (consp ctx) (typep (first ctx) 'side2-agent))
-                       (cons (agent-host (first ctx)) (agent-session-id (first ctx)))))
-             (id (cl-side2:client-send-request cl type fields
-                                               :non-idempotent-p non-idemp
-                                               :context cl-ctx)))
-        (setf (store-next-req-id store) (cl-side2::client-next-req-id cl))
-        (when ctx
-          (setf (gethash id (store-pending-reqs store)) ctx))
+;;; UI context stays here. cl-side2 owns encoding, request ids and replay policy.
+(defun %request (store context operation &rest args)
+  (let ((client (%sync-store-client-transport! store)))
+    (when (and client (cl-side2:client-transport client) (cl-side2:client-connected-p client))
+      (let ((id (apply operation client args)))
+        (setf (store-next-req-id store) (cl-side2:client-next-req-id client))
+        (when context (setf (gethash id (store-pending-reqs store)) context))
         id))))
 
+(defun %agent-peer (store agent)
+  (when (store-is-fleet store) (agent-host agent)))
+
+(defun %clean-field (string)
+  (let ((clean (string-trim '(#\Space #\Tab #\Return #\Newline) (or string ""))))
+    (when (plusp (length clean)) clean)))
+
 (defun send-question-answer (store question option-index)
-  (when question
-    (let ((fields (list "prompt_id" (%wire-id store (question-prompt-id question))
-                        "prompt_epoch" (%wire-id store (question-prompt-epoch question))
-                        "option_index" option-index)))
-      (when (store-is-fleet store)
-        (setf fields (append fields (list "host" (question-host question)))))
-      (send-side2-req store "question.answer" fields question)
+  (when (and question
+             (%request store question #'cl-side2:answer-question
+                       (question-prompt-id question) (question-prompt-epoch question)
+                       :option-index option-index :cancel (minusp option-index)
+                       :peer-id (when (store-is-fleet store) (question-host question))))
       ;; Optimistically clear local question card
       (setf (store-questions store) (remove question (store-questions store)))
       (let ((a (find-agent store (question-host question) (question-session-id question))))
         (when a
           (setf (agent-attention a) nil
-                (agent-state a) "working"))))))
+                (agent-state a) "working")))))
 
 (defun send-terminal-attach (store agent cols rows &optional (policy (store-sizing-policy store)))
   (when agent
@@ -1234,125 +1175,71 @@ Returns (values event-kind rpc-error-p)."
                                        (agent-session-id agent)
                                        :peer-id (agent-host agent))
     (touch-agent-activity! agent)
-    (let ((fields (list "session_id" (%wire-id store (agent-session-id agent))
-                        "sizing_policy" policy)))
-      (when (string= policy "follow-active")
-        (setf fields (append fields (list "cols" cols "rows" rows))))
-      (when (eq (store-protocol store) :v2)
-        (setf fields (append fields (list "binary_frames" :true))))
-      (when (store-is-fleet store)
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (send-side2-req store "terminal.attach" fields agent))))
+
+    (%request store agent #'cl-side2:attach-terminal (agent-session-id agent)
+              :sizing-policy policy :binary-frames-p t
+              :cols (when (equal policy "follow-active") cols)
+              :rows (when (equal policy "follow-active") rows)
+              :peer-id (%agent-peer store agent))))
 
 (defun send-terminal-detach (store agent)
   (when agent
-    (let ((fields (list "session_id" (%wire-id store (agent-session-id agent)))))
-      (when (store-is-fleet store)
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (send-side2-req store "terminal.detach" fields))))
+    (%request store nil #'cl-side2:detach-terminal (agent-session-id agent)
+              :peer-id (%agent-peer store agent))))
 
 (defun send-terminal-scrollback (store agent start-row &optional (max-rows 240) want-tail)
-  "Request a chunk of Ghostty terminal scrollback rows via terminal.scrollback."
   (when agent
-    (let* ((sr (max 0 start-row))
-           (mr (max 1 (min 512 max-rows)))
-           (fields (list "session_id" (%wire-id store (agent-session-id agent))
-                         "start_row" sr
-                         "max_rows" mr)))
-      (when (store-is-fleet store)
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (setf (agent-sb-pending agent) t)
-      (send-side2-req store "terminal.scrollback" fields (list agent want-tail mr sr)))))
+    (let ((sr (max 0 start-row)) (mr (max 1 (min 512 max-rows))))
+      (let ((id (%request store (list agent want-tail mr sr) #'cl-side2:read-scrollback
+                          (agent-session-id agent) :start-row sr :max-rows mr
+                          :peer-id (%agent-peer store agent))))
+        (setf (agent-sb-pending agent) (not (null id)))
+        id))))
 
 (defun send-terminal-input (store agent text)
-  (when (and agent (> (length text) 0))
+  (when (and agent (plusp (length text)))
     (touch-agent-activity! agent)
-    (let ((fields (list "session_id" (%wire-id store (agent-session-id agent)) "text" text)))
-      (when (store-is-fleet store)
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (send-side2-req store "terminal.input" fields))))
+    (%request store nil #'cl-side2:send-input (agent-session-id agent) text
+              :peer-id (%agent-peer store agent))))
 
 (defun send-terminal-key (store agent key-name &optional mods)
   (when agent
     (touch-agent-activity! agent)
-    (let ((fields
-            (if (eq (store-protocol store) :v2)
-                (let ((mod-bits (cl-side2:encode-ghostty-mods mods)))
-                  (multiple-value-bind (kcode kutf8) (cl-side2:encode-ghostty-key key-name mod-bits)
-                    (list "session_id" (%wire-id store (agent-session-id agent))
-                          "key" kcode
-                          "action" 1
-                          "mods" mod-bits
-                          "utf8" kutf8)))
-                (let ((base (list "session_id" (%wire-id store (agent-session-id agent))
-                                  "key" key-name)))
-                  (when mods (setf base (append base (list "mods" mods))))
-                  base))))
-      (when (store-is-fleet store)
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (send-side2-req store "terminal.key" fields))))
+    (%request store nil #'cl-side2:send-key (agent-session-id agent) key-name
+              :mods mods :peer-id (%agent-peer store agent))))
 
 (defun send-terminal-resize (store agent cols rows)
-  (when (and agent (string= (store-sizing-policy store) "follow-active"))
-    (let ((fields (list "session_id" (%wire-id store (agent-session-id agent)) "cols" cols "rows" rows)))
-      (when (store-is-fleet store)
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (send-side2-req store "terminal.resize" fields))))
+  (when (and agent (equal (store-sizing-policy store) "follow-active"))
+    (%request store nil #'cl-side2:resize-terminal (agent-session-id agent) cols rows
+              :peer-id (%agent-peer store agent))))
 
 (defun send-transcript-find (store agent)
   (when agent
-    (if (eq (store-protocol store) :v2)
-        (let* ((s (cl-side2:fleet-find-session (cl-side2:client-fleet (store-client store))
-                                               (agent-session-id agent)
-                                               :peer-id (agent-host agent)))
-               (fields (list "session_id" (%wire-id store (agent-session-id agent)))))
-          (when (and s (cl-side2:session-transcript-epoch s))
-            (setf fields (append fields (list "epoch" (%wire-id store (cl-side2:session-transcript-epoch s))))))
-          (when (and s (> (cl-side2:session-transcript-cursor s) 0))
-            (setf fields (append fields (list "cursor" (%wire-id store (cl-side2:session-transcript-cursor s))))))
-          (when (store-is-fleet store)
-            (setf fields (append fields (list "host" (agent-host agent)))))
-          (send-side2-req store "transcript.subscribe" fields agent))
-        (let ((fields (list "session_id" (%wire-id store (agent-session-id agent)))))
-          (when (store-is-fleet store)
-            (setf fields (append fields (list "host" (agent-host agent)))))
-          (send-side2-req store "transcript.find" fields agent)))))
+    (let ((id (agent-session-id agent)) (peer (%agent-peer store agent)))
+      (if (eq (store-protocol store) :v2)
+          (let ((s (cl-side2:fleet-find-session (cl-side2:client-fleet (store-client store))
+                                                id :peer-id (agent-host agent))))
+            (%request store agent #'cl-side2:subscribe-transcript id :peer-id peer
+                      :epoch (and s (cl-side2:session-transcript-epoch s))
+                      :cursor (and s (plusp (cl-side2:session-transcript-cursor s))
+                                   (cl-side2:session-transcript-cursor s))))
+          (%request store agent #'cl-side2:find-transcript id :peer-id peer)))))
 
 (defun send-transcript-tail (store agent)
   (when (and agent (agent-tx-path agent))
-    (let ((fields (list "path" (agent-tx-path agent)
-                        "offset" (agent-tx-offset agent)
-                        "max_bytes" 131072)))
-      (when (store-is-fleet store)
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (send-side2-req store "transcript.tail" fields agent))))
+    (%request store agent #'cl-side2:tail-transcript (agent-tx-path agent) (agent-tx-offset agent)
+              :peer-id (%agent-peer store agent))))
 
 (defun send-space-create (store host name &key cwd (template "shell"))
-  "Create a new Space on HOST via space.create."
-  (let* ((clean-name (string-trim '(#\Space #\Tab #\Return #\Newline) (or name "")))
-         (clean-cwd  (string-trim '(#\Space #\Tab #\Return #\Newline) (or cwd "")))
-         (fields (list "name" clean-name)))
-    (when (> (length clean-name) 0)
-      (when (> (length clean-cwd) 0)
-        (setf fields (append fields (list "cwd" clean-cwd))))
-      (when (and (stringp template) (> (length template) 0))
-        (setf fields (append fields (list "template" template))))
-      (when (and (store-is-fleet store) host (> (length host) 0))
-        (setf fields (append fields (list "host" host))))
-      (send-side2-req store "space.create" fields))))
+  (when (%clean-field name)
+    (%request store nil #'cl-side2:create-space (%clean-field name)
+              :cwd (%clean-field cwd) :template (%clean-field template)
+              :peer-id (when (store-is-fleet store) host))))
 
 (defun send-tab-create (store space-id template &key host cwd title)
-  "Create a new Tab / Shell / Agent inside SPACE-ID via tab.create."
-  (let* ((clean-cwd   (string-trim '(#\Space #\Tab #\Return #\Newline) (or cwd "")))
-         (clean-title (string-trim '(#\Space #\Tab #\Return #\Newline) (or title "")))
-         (fields (list "space_id" (%wire-id store space-id) "template" (or template "shell"))))
-    (when (> (length clean-cwd) 0)
-      (setf fields (append fields (list "cwd" clean-cwd))))
-    (when (> (length clean-title) 0)
-      (setf fields (append fields (list "title" clean-title))))
-    (when (and (store-is-fleet store) host (> (length host) 0))
-      (setf fields (append fields (list "host" host))))
-    (send-side2-req store "tab.create" fields)))
+  (%request store nil #'cl-side2:create-shell-tab space-id :template (or template "shell")
+            :cwd (%clean-field cwd) :title (%clean-field title)
+            :peer-id (when (store-is-fleet store) host)))
 
 (defun %host-connected-p (h)
   "True when side2-host H is online/connected (not offline/disconnected/error)."
@@ -1361,19 +1248,12 @@ Returns (values event-kind rpc-error-p)."
          (not (member st '("offline" "disconnected" "error" "unreachable" "dead")
                       :test #'string=)))))
 
+
 (defun send-workspace-get (store &optional host)
-  "Request current workspace snapshot (spaces + tabs/shells) via workspace.get."
-  (let ((fields (when (and (or (store-is-fleet store) (eq (store-protocol store) :v2))
-                           (stringp host) (> (length host) 0))
-                  (list "host" host))))
-    (send-side2-req store "workspace.get" fields)))
+  (%request store nil #'cl-side2:get-workspace :peer-id host))
 
 (defun send-terminal-list (store &optional host)
-  "Request terminal list via terminal.list (v2) or inbox.list (v1)."
-  (let ((fields (when (and (or (store-is-fleet store) (eq (store-protocol store) :v2))
-                           (stringp host) (> (length host) 0))
-                  (list "host" host))))
-    (send-side2-req store (if (eq (store-protocol store) :v2) "terminal.list" "inbox.list") fields)))
+  (%request store nil #'cl-side2:list-terminals :peer-id host))
 
 (defun refresh-all-fleet-hosts! (store)
   "Fan out workspace.get + terminal.list with \"host\" for every connected host in :v2 mode.
@@ -1410,39 +1290,18 @@ Falls back to single-host refresh in :v1 mode."
       (when tab
         (cl-side2:tab-active-session-id tab)))))
 
+
 (defun send-tab-add-shell (store tab-id &key host name cwd command cols rows)
-  "Add a new shell inside existing TAB-ID via tab.add_shell."
   (when (integerp tab-id)
-    (let* ((clean-name (string-trim '(#\Space #\Tab #\Return #\Newline) (or name "")))
-           (clean-cwd  (string-trim '(#\Space #\Tab #\Return #\Newline) (or cwd "")))
-           (clean-cmd  (string-trim '(#\Space #\Tab #\Return #\Newline) (or command "")))
-           (h (or host (store-server-host store)))
-           (fields (list "tab_id" (%wire-id store tab-id))))
-      (when (> (length clean-name) 0)
-        (setf fields (append fields (list "name" clean-name))))
-      (when (> (length clean-cwd) 0)
-        (setf fields (append fields (list "cwd" clean-cwd))))
-      (when (> (length clean-cmd) 0)
-        (setf fields (append fields (list "command" clean-cmd))))
-      (when (integerp cols)
-        (setf fields (append fields (list "cols" cols))))
-      (when (integerp rows)
-        (setf fields (append fields (list "rows" rows))))
-      (when (or (store-is-fleet store) (and (stringp host) (> (length host) 0)))
-        (setf fields (append fields (list "host" h))))
-      (send-side2-req store "tab.add_shell" fields (cons h tab-id)))))
+    (let ((h (or host (store-server-host store))))
+      (%request store (cons h tab-id) #'cl-side2:add-shell tab-id
+                :peer-id (if (store-is-fleet store) h host)
+                :name (%clean-field name) :cwd (%clean-field cwd) :command (%clean-field command)
+                :cols cols :rows rows))))
 
 (defun send-tab-select-shell (store tab-id &key host session-id index)
-  "Switch the active shell inside TAB-ID via tab.select_shell."
   (when (integerp tab-id)
-    (let* ((h (or host (store-server-host store)))
-           (fields (list "tab_id" (%wire-id store tab-id))))
-      (when (integerp session-id)
-        (setf fields (append fields (list "session_id" (%wire-id store session-id)))))
-      (when (integerp index)
-        (setf fields (append fields (list "index" index))))
-      (when (or (store-is-fleet store) (and (stringp host) (> (length host) 0)))
-        (setf fields (append fields (list "host" h))))
+    (let ((h (or host (store-server-host store))))
       ;; Optimistically update local cl-side2 tab state
       (let* ((fleet (cl-side2:client-fleet (store-client store)))
              (tab (cl-side2:fleet-find-tab fleet tab-id :peer-id h)))
@@ -1451,43 +1310,32 @@ Falls back to single-host refresh in :v1 mode."
             (setf (cl-side2:tab-active-session-id tab) session-id))
           (when (integerp index)
             (setf (cl-side2:tab-active-shell-index tab) index))))
-      (send-side2-req store "tab.select_shell" fields (list h tab-id session-id)))))
+
+      (%request store (list h tab-id session-id) #'cl-side2:select-shell tab-id
+                :peer-id (if (store-is-fleet store) h host) :session-id session-id :index index))))
 
 (defun send-terminal-close (store agent)
-  "Close a terminal session via terminal.close."
   (when agent
-    (let ((fields (list "session_id" (%wire-id store (agent-session-id agent)))))
-      (when (and (store-is-fleet store) (> (length (agent-host agent)) 0))
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (send-side2-req store "terminal.close" fields agent))))
+    (%request store agent #'cl-side2:close-terminal (agent-session-id agent)
+              :peer-id (%agent-peer store agent))))
 
 (defun send-tab-close (store host tab-id)
-  "Close a tab via tab.close."
   (when (integerp tab-id)
-    (let ((fields (list "tab_id" (%wire-id store tab-id))))
-      (when (and (store-is-fleet store) host (> (length host) 0))
-        (setf fields (append fields (list "host" host))))
-      (send-side2-req store "tab.close" fields (cons (or host (store-server-host store)) tab-id)))))
+    (%request store (cons (or host (store-server-host store)) tab-id)
+              #'cl-side2:close-tab tab-id :peer-id (when (store-is-fleet store) host))))
 
 (defun send-space-delete (store host space-id)
-  "Delete a space via space.delete."
   (when (integerp space-id)
-    (let ((fields (list "space_id" (%wire-id store space-id))))
-      (when (and (store-is-fleet store) host (> (length host) 0))
-        (setf fields (append fields (list "host" host))))
-      (send-side2-req store "space.delete" fields (cons (or host (store-server-host store)) space-id)))))
+    (%request store (cons (or host (store-server-host store)) space-id)
+              #'cl-side2:delete-space space-id :peer-id (when (store-is-fleet store) host))))
 
 (defun send-terminal-clear-flags (store agent)
-  "Clear latched attention/unread flags on AGENT via terminal.clear_flags."
   (when agent
-    (let ((fields (list "session_id" (%wire-id store (agent-session-id agent)))))
-      (when (and (store-is-fleet store) (> (length (agent-host agent)) 0))
-        (setf fields (append fields (list "host" (agent-host agent)))))
-      (setf (agent-attention agent) nil (agent-unread agent) nil)
-      (cl-side2:client-clear-local-flags (store-client store)
-                                         (agent-session-id agent)
-                                         :peer-id (agent-host agent))
-      (send-side2-req store "terminal.clear_flags" fields agent))))
+    (setf (agent-attention agent) nil (agent-unread agent) nil)
+    (cl-side2:client-clear-local-flags (store-client store) (agent-session-id agent)
+                                       :peer-id (agent-host agent))
+    (%request store agent #'cl-side2:clear-flags (agent-session-id agent)
+              :peer-id (%agent-peer store agent))))
 
 (defun side2-rename-terminal (store agent new-name)
   "Send terminal.rename for AGENT (empty string or :clear clears custom name)."
@@ -1496,12 +1344,7 @@ Falls back to single-host refresh in :v1 mode."
                          ((or (null new-name) (eq new-name :clear)) "")
                          ((stringp new-name) (string-trim '(#\Space #\Tab #\Return #\Newline) new-name))
                          (t (string-trim '(#\Space #\Tab #\Return #\Newline) (princ-to-string new-name)))))
-           (host (agent-host agent))
-           (fields (list "session_id" (%wire-id store (agent-session-id agent))
-                         "name" clean-name)))
-      (when (or (store-is-fleet store)
-                (and (stringp host) (> (length host) 0)))
-        (setf fields (append fields (list "host" (or host "")))))
+           (host (agent-host agent)))
       (setf (agent-pane-name agent) clean-name
             (agent-title agent) (if (> (length clean-name) 0)
                                     clean-name
@@ -1510,7 +1353,8 @@ Falls back to single-host refresh in :v1 mode."
             (if (> (length clean-name) 0)
                 (format nil "renamed #~D -> ~A" (agent-session-id agent) clean-name)
                 (format nil "cleared name on #~D" (agent-session-id agent))))
-      (send-side2-req store "terminal.rename" fields agent))))
+      (%request store agent #'cl-side2:rename-terminal (agent-session-id agent) clean-name
+                :peer-id host))))
 
 (defun side2-rename-tab (store host tab-id new-title)
   "Rename a Tab via tab.rename (preserving panes/labels in side2d)."
@@ -1519,16 +1363,13 @@ Falls back to single-host refresh in :v1 mode."
                     (string-trim '(#\Space #\Tab #\Return #\Newline) (princ-to-string new-title))))
          (h (or host (store-server-host store))))
     (when (and (integerp tab-id) (> (length clean) 0))
-      (let ((fields (list "tab_id" (%wire-id store tab-id) "title" clean)))
-        (when (or (store-is-fleet store) (and (stringp h) (> (length h) 0)))
-          (setf fields (append fields (list "host" h))))
         (dolist (a (store-agents store))
           (when (and (string= (agent-host a) h) (eql (agent-tab-id a) tab-id))
             (setf (agent-tab-title a) clean)
             (when (zerop (length (agent-pane-name a)))
               (setf (agent-title a) clean))))
         (setf (store-last-note store) (format nil "renamed tab #~D -> ~A" tab-id clean))
-        (send-side2-req store "tab.rename" fields (list h tab-id clean))))))
+        (%request store (list h tab-id clean) #'cl-side2:rename-tab tab-id clean :peer-id h))))
 
 (defun side2-rename-space (store host space-id new-name)
   "Rename a Space via space.rename (preserving cwd/labels in side2d)."
@@ -1537,16 +1378,13 @@ Falls back to single-host refresh in :v1 mode."
                     (string-trim '(#\Space #\Tab #\Return #\Newline) (princ-to-string new-name))))
          (h (or host (store-server-host store))))
     (when (and (integerp space-id) (> (length clean) 0))
-      (let ((fields (list "space_id" (%wire-id store space-id) "name" clean)))
-        (when (or (store-is-fleet store) (and (stringp h) (> (length h) 0)))
-          (setf fields (append fields (list "host" h))))
         (let ((sp (gethash (cons h space-id) (store-spaces store))))
           (when sp (setf (space-name sp) clean)))
         (dolist (a (store-agents store))
           (when (and (string= (agent-host a) h) (eql (agent-space-id a) space-id))
             (setf (agent-space-name a) clean)))
         (setf (store-last-note store) (format nil "renamed space #~D -> ~A" space-id clean))
-        (send-side2-req store "space.rename" fields (list h space-id clean))))))
+        (%request store (list h space-id clean) #'cl-side2:rename-space space-id clean :peer-id h))))
 
 ;;; ============================================================================
 ;;; Demo / Offline Seed Data (used when launched with --demo)

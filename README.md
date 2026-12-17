@@ -2,13 +2,16 @@
 
 > Part of the **[LILAC](https://github.com/cl-LILAC)** (*Lisp-Integrated Linux Architecture & Core*) ecosystem alongside [generix](https://github.com/cl-LILAC/generix), [glish](https://github.com/cl-LILAC/glish), [lilac-init](https://github.com/cl-LILAC/lilac-init), and [lilac-os](https://github.com/cl-LILAC/lilac-os).
 
-`cadrlet` is a console-only **Common Lisp computing environment** built on SBCL for turning low-RAM 32-bit netbooks (specifically the **Asus Eee PC 900A** — Atom N270, 1 GB RAM, 1024×600 8.9" matte LCD) into a fast, tactile, distraction-free cyberdeck and network cockpit for [`side2d`](https://github.com/esko997/side2) agent fleets. It also runs natively in any 24-bit TrueColor terminal emulator on `x86_64` Linux.
+`cadrlet` is a console-only **Common Lisp computing environment** built on SBCL for turning low-RAM 32-bit netbooks (specifically the **Asus Eee PC 900A** — Atom N270, 1 GB RAM, 1024×600 8.9" matte LCD) into a fast, tactile, distraction-free cyberdeck and network cockpit for [`side2d`](https://github.com/cl-LILAC/side2d) agent fleets. It also runs natively in any 24-bit TrueColor terminal emulator on `x86_64` Linux.
 
 A single persistent compressed SBCL image (`~12 MiB` on Alpine `x86`, with embedded [`glish`](https://github.com/cl-LILAC/glish)) paints a crisp **128×35** TrueColor character grid with sub-millisecond ANSI diffs and `2000 ms` idle deep sleep.
 
+Build and test with a sibling `../cl-side2` checkout, or set `CL_SIDE2_DIR`
+to its absolute path. Rebuild the Cadrlet image after updating the shared library.
+
 ## Highlights
 
-- **100% Native `side2d` Network Cockpit (`side2.phone.v1`):** Pure Common Lisp RFC 6455 WebSocket client + pure-CL SHA-1/Base64/JSON talking to `side2ctl ws-serve` over Tailscale or SSH tunnel. Zero local VT100 emulation (`side2d` runs Ghostty VT on the host and streams styled `runs`), server-side Kitty keyboard encoding (`terminal.key`), primary-screen `terminal.scrollback` viewer (`PgUp`/`PgDn`, `Shift+Up/Down`, mouse wheel), wake-aware S3 auto-reconnect, and 4-level collapsible Fleet Tree (`Host → Space → Tab → Agent/Shell`) with `[f]` Recently Active filter, `λ UNREAD` sync, and Add (`n`) / Rename (`R`) / Delete (`d`) modals.
+- **Native `side2d` network cockpit** uses the shared `cl-side2` request and event code for `side2.v2` and `side2.phone.v1`. Cadrlet handles its own socket loop and terminal UI. Zero local VT100 emulation (`side2d` runs Ghostty VT on the host and streams styled `runs`), server-side Kitty keyboard encoding (`terminal.key`), primary-screen `terminal.scrollback` viewer (`PgUp`/`PgDn`, `Shift+Up/Down`, mouse wheel), wake-aware S3 auto-reconnect, and 4-level collapsible Fleet Tree (`Host → Space → Tab → Agent/Shell`) with `[f]` Recently Active filter, `λ UNREAD` sync, and Add (`n`) / Rename (`R`) / Delete (`d`) modals.
 - **Embedded `F4 GLISH` + Live SBCL CLOS World:** Run POSIX pipelines (`ls | grep foo`), inline Lisp interpolation (`echo ,(+ 40 2)`), inspect/script live `*hosts*`/`*agents*`/`*inbox*`/`*current*` CLOS objects, or hit `Ctrl+O` to drop to a full-TTY interactive `glish -l` shell for `vim`/`htop`/`ssh`.
 - **Direct Switchyard & Generix Integration:** `F10 YARD` fleet model board (hosts, CPU/RAM/GPU VRAM, workloads, SQLite device locks), `F5 NOTE` direct Switchyard `/api/notes` editor (SilverBullet-backed with CAS conflict protection + offline local fallback), Switchyard AI Quotas (`/api/ai-quota`) in `F6 HW` and Row 0, and restricted Lisp-to-Lisp bridge to remote Generix (`(gx-eval)`, `(gx-status)`, `(gx-windows)`, `(gx-notify)`).
 - **Cyberdeck Juice & Zero-Waste Performance:**
