@@ -1933,6 +1933,89 @@
                 (eq (app-note-focus app) :list)))
     (ignore-errors (delete-file tmp-note))))
 
+;; 6k. Regression: ws-send-ping empty frame + remote-host reconnect never bounces to local agent
+(let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
+       (st (make-instance 'side2-store :transport tr :protocol :v2))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 100 30))))
+  ;; 1) Empty ping frame encoding must never fail with ETYPECASE on NIL or #()
+  (let ((f-nil (ws-encode-frame cl-side2:+ws-opcode-ping+ nil :mask t))
+        (f-vec (ws-encode-frame cl-side2:+ws-opcode-ping+ #() :mask t)))
+    (check "ping-encode-nil-valid" (and (typep f-nil '(array (unsigned-byte 8) (*))) (= (length f-nil) 6)))
+    (check "ping-encode-empty-vec-valid" (and (typep f-vec '(array (unsigned-byte 8) (*))) (= (length f-vec) 6))))
+  ;; 2) Reconnect while in :terminal on remote peer ("chungus2" . 1)
+  (cl-side2:client-connect (store-client st))
+  (cl-side2:client-poll (store-client st) 10)
+  (setf (app-room app) :terminal
+        (app-selected-key app) '("chungus2" . 1)
+        (app-reattach-on-welcome app) t)
+  ;; Welcome arrives with ONLY steam-machine1 sessions (remote peers arrive asynchronously)
+  (let ((welcome-json
+          (json-stringify
+           (jhash "type" "welcome"
+                  "protocol" "side2.v2"
+                  "peer_id" "steam-machine1"
+                  "daemon_id" "1"
+                  "epoch" "1"
+                  "cursor" "10"
+                  "hosts" (vector (jhash "id" "steam-machine1" "state" "connected")
+                                  (jhash "id" "chungus2" "state" "connected"))
+                  "workspace" (jhash "spaces" (vector) "tabs" (vector))
+                  "terminals" (vector (jhash "session_id" "112" "title" "side2-main2" "alive" :true))))))
+    (multiple-value-bind (ev-kind err-p) (handle-side2-raw-message st welcome-json)
+      (declare (ignore err-p))
+      (handle-side2-post-message! app ev-kind)))
+  ;; Must NOT clobber selected-key to ("steam-machine1" . 112) or attach/send input to 112!
+  (check "reconnect-keeps-remote-selected-key"
+         (equal (app-selected-key app) '("chungus2" . 1)))
+  (check "reconnect-current-agent-nil-while-awaiting-remote"
+         (null (current-agent app)))
+  (check "reconnect-keeps-reattach-armed"
+         (not (null (app-reattach-on-welcome app))))
+  (let ((sent-before-remote
+          (loop for item = (cl-side2:mock-transport-pop-sent tr)
+                while item
+                collect (json-parse (cdr item)))))
+    (check "reconnect-no-premature-attach-to-local-112"
+           (not (find-if (lambda (m) (string= (or (jget m "type") "") "terminal.attach"))
+                         sent-before-remote)))
+    ;; Typing during the brief reconnect window must NOT misroute to session 112
+    (forward-key-to-side2 app #\x)
+    (check "reconnect-no-misrouted-key-to-local-112"
+           (null (cl-side2:mock-transport-pop-sent tr)))
+    ;; Find the terminal.list request ID sent for chungus2 and inject its reply
+    (let* ((chungus-tl (find-if (lambda (m)
+                                  (and (string= (or (jget m "type") "") "terminal.list")
+                                       (string= (or (jget m "host") "") "chungus2")))
+                                sent-before-remote))
+           (tl-id (and chungus-tl (jget chungus-tl "id"))))
+      (check "reconnect-fanned-out-chungus2-term-list" (not (null tl-id)))
+      (let ((reply-json
+              (json-stringify
+               (jhash "type" "response"
+                      "id" tl-id
+                      "ok" :true
+                      "payload" (jhash "host" "chungus2"
+                                       "terminals" (vector (jhash "session_id" "1"
+                                                                  "host" "chungus2"
+                                                                  "title" "switchyard1"
+                                                                  "alive" :true)))))))
+        (multiple-value-bind (ev-kind err-p) (handle-side2-raw-message st reply-json)
+          (declare (ignore err-p))
+          (handle-side2-post-message! app ev-kind)))
+      ;; Now current-agent resolves to ("chungus2" . 1) and terminal.attach was sent for chungus2 #1!
+      (check "reconnect-restored-remote-current-agent"
+             (and (current-agent app)
+                  (equal (agent-key (current-agent app)) '("chungus2" . 1))))
+      (check "reconnect-cleared-reattach-flag"
+             (null (app-reattach-on-welcome app)))
+      (let* ((att-item (cl-side2:mock-transport-pop-sent tr))
+             (att-msg (and att-item (json-parse (cdr att-item)))))
+        (check "reconnect-attached-to-chungus2-sid1"
+               (and (hash-table-p att-msg)
+                    (string= (or (jget att-msg "type") "") "terminal.attach")
+                    (string= (or (jget att-msg "host") "") "chungus2")
+                    (string= (or (jget att-msg "session_id") "") "1")))))))
+
 ;; 7. Optional live integration check against local side2ctl ws-serve if token exists
 (ensure-tty-shim)
 (let* ((tok-path (merge-pathnames ".config/side2/phone_token"

@@ -95,6 +95,7 @@
    (last-wall-sec    :initform (get-universal-time) :accessor app-last-wall-sec)
    (next-reconnect-ms :initform 0    :accessor app-next-reconnect-ms)
    (reattach-on-welcome :initform nil :accessor app-reattach-on-welcome)
+   (pending-remote-key-until-ms :initform 0 :accessor app-pending-remote-key-until-ms)
    (serial-fd        :initform -1    :accessor app-serial-fd)
    (serial-dev       :initform nil   :accessor app-serial-dev)
    (serial-lines     :initform (list "USB-serial idle. Press [c] to connect /dev/ttyUSB0 (115200 8N1).") :accessor app-serial-lines)
@@ -140,13 +141,23 @@
          (key (app-selected-key app))
          (key-pos (when (and key ags)
                     (position key ags :key #'agent-key :test #'equal)))
+         (pending-until (app-pending-remote-key-until-ms app))
+         (awaiting-remote (and key (null key-pos)
+                               (> pending-until 0)
+                               (< (safe-now-ms) pending-until)))
          (idx (cond
                 (key-pos key-pos)
                 (ags (max 0 (min (1- (length ags)) (app-selected-idx app))))
                 (t 0)))
-         (cur (when ags (nth idx ags))))
+         (cur (cond
+                (key-pos (nth key-pos ags))
+                (awaiting-remote nil)
+                (ags (nth idx ags))
+                (t nil))))
+    (when (or key-pos (and (> pending-until 0) (not awaiting-remote)))
+      (setf (app-pending-remote-key-until-ms app) 0))
     (setf (app-selected-idx app) idx
-          (app-selected-key app) (when cur (agent-key cur))
+          (app-selected-key app) (if awaiting-remote key (when cur (agent-key cur)))
           *app* app
           *hosts* (store-hosts st)
           *agents* ags
@@ -175,7 +186,8 @@
     (let ((pos (position (agent-key agent) (store-agents (app-store app))
                          :key #'agent-key :test #'equal)))
       (uncollapse-agent-ancestors! app agent)
-      (setf (app-selected-key app) (agent-key agent)
+      (setf (app-pending-remote-key-until-ms app) 0
+            (app-selected-key app) (agent-key agent)
             (app-selected-idx app) (or pos 0)
             (app-desk-cursor-key app) (desk-agent-key agent)
             (app-dirty app) t))))
@@ -187,7 +199,8 @@
       (let* ((i (mod idx n))
              (a (nth i ags)))
         (uncollapse-agent-ancestors! app a)
-        (setf (app-selected-idx app) i
+        (setf (app-pending-remote-key-until-ms app) 0
+              (app-selected-idx app) i
               (app-selected-key app) (agent-key a)
               (app-desk-cursor-key app) (desk-agent-key a)
               (app-dirty app) t)))))
@@ -866,6 +879,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (app-f12-open app) nil
           (app-screensaver-on app) nil
           (app-dirty app) t)
+    (unless (eq target :terminal)
+      (setf (app-reattach-on-welcome app) nil))
     (when (and changed (app-tty-active app) (eq style :sweep))
       (play-room-sweep (app-grid app) (app-theme app) (symbol-name target)))
     (let* ((st (app-store app))
@@ -1341,7 +1356,8 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
       (let* ((a (desk-node-agent node))
              (pos (position (agent-key a) (store-agents (app-store app))
                             :key #'agent-key :test #'equal)))
-        (setf (app-selected-key app) (agent-key a)
+        (setf (app-pending-remote-key-until-ms app) 0
+              (app-selected-key app) (agent-key a)
               (app-selected-idx app) (or pos 0))))))
 
 (defun desk-move-tree-cursor (app delta)
@@ -1805,7 +1821,12 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
          (view-rows (max 1 (- rows 3))))
     (grid-fill g 1 0 cols bg2 fg)
     (if (null a)
-        (grid-put g 3 2 "No terminal selected. Press F1 Desk to choose an agent." dim bg)
+        (let ((pkey (app-selected-key app)))
+          (if (and pkey (> (app-pending-remote-key-until-ms app) 0))
+              (grid-put g 3 2
+                        (format nil "Reattaching to ~A #~D..." (car pkey) (cdr pkey))
+                        amber bg)
+              (grid-put g 3 2 "No terminal selected. Press F1 Desk to choose an agent." dim bg)))
         (let* ((follow (string= (store-sizing-policy st) "follow-active"))
                (alt-scr (= (agent-active-screen a) 1))
                (sb-off (agent-sb-offset a))
@@ -5486,6 +5507,28 @@ on primary-screen sessions (agy, claude, codex, bash)."
             (setf (app-serial-lines app)
                   (append (app-serial-lines app) (list "--- Disconnected ---"))))))))))
 
+(defun handle-side2-post-message! (app ev-kind)
+  "Preserve remote-host selection across :welcome fleet fan-out and reattach once target agent arrives."
+  (let ((st (app-store app)))
+    (when (eq ev-kind :welcome)
+      (let ((key (app-selected-key app)))
+        (when (and key
+                   (store-is-fleet st)
+                   (not (find key (store-agents st) :key #'agent-key :test #'equal)))
+          (setf (app-pending-remote-key-until-ms app) (+ (safe-now-ms) 4000)))))
+    (when (and (app-reattach-on-welcome app)
+               (member ev-kind '(:welcome :response :terminal-created)))
+      (if (not (eq (app-room app) :terminal))
+          (setf (app-reattach-on-welcome app) nil)
+          (let ((a (current-agent app)))
+            (when a
+              (setf (app-reattach-on-welcome app) nil
+                    (app-pending-remote-key-until-ms app) 0)
+              (let ((g (app-grid app)))
+                (send-terminal-attach st a
+                                      (cell-grid-cols g)
+                                      (max 10 (- (cell-grid-rows g) 3))))))))))
+
 (defun detect-wake-and-schedule-reconnect (app now-wall now-ms)
   "Detect S3 suspend/resume via a wall-clock jump (>8s) and schedule clean WS reconnect."
   (let* ((prev-wall (app-last-wall-sec app))
@@ -5603,15 +5646,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                           (handler-case
                               (multiple-value-bind (ev-kind rpc-err-p)
                                   (handle-side2-raw-message (app-store app) (second ev))
-                                (when (and (eq ev-kind :welcome)
-                                           (app-reattach-on-welcome app))
-                                  (setf (app-reattach-on-welcome app) nil)
-                                  (let ((a (current-agent app)))
-                                    (when (and a (eq (app-room app) :terminal))
-                                      (let ((g (app-grid app)))
-                                        (send-terminal-attach (app-store app) a
-                                                              (cell-grid-cols g)
-                                                              (max 10 (- (cell-grid-rows g) 3)))))))
+                                (handle-side2-post-message! app ev-kind)
                                 (when rpc-err-p
                                   (setf (app-last-echo app) (format nil "; ~A" (store-last-note (app-store app)))))
                                 (pulse-rx-led app)

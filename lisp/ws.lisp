@@ -322,8 +322,11 @@ Iterates configured fallback endpoints (e.g. LAN + Tailscale) until one succeeds
 
 (defun ws-send-ping (client)
   (when (and (ws-client-connected client) (>= (ws-client-fd client) 0))
-    (fd-write-octets (ws-client-fd client)
-                     (cl-side2:ws-encode-frame cl-side2:+ws-opcode-ping+ #() :mask t :fin t))))
+    (when (< (fd-write-octets (ws-client-fd client)
+                              (cl-side2:ws-encode-frame cl-side2:+ws-opcode-ping+ nil :mask t :fin t))
+             0)
+      (ws-close client)
+      (error 'side2-disconnected :host (ws-client-host client) :reason "ping write failed"))))
 
 (defun ws-poll-events (client)
   "Non-blockingly read from socket and return list of (:text STRING) and (:binary OCTETS) events.
