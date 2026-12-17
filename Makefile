@@ -52,6 +52,10 @@ $(INPUT_SHIM): c/cadrlet_input.c
 shim: $(SHIM) $(INPUT_SHIM)
 
 test: $(SHIM) $(CL_SIDE2_CORE_SRCS)
+	scratch=$$(mktemp -d) || exit 1; trap 'rm -rf -- "$$scratch"' EXIT; \
+	export HOME="$$scratch" XDG_RUNTIME_DIR="$$scratch/run" XDG_CONFIG_HOME="$$scratch/config" \
+		XDG_STATE_HOME="$$scratch/state" XDG_CACHE_HOME="$$scratch/cache" XDG_DATA_HOME="$$scratch/data"; \
+	mkdir -m 700 "$$XDG_RUNTIME_DIR"; \
 	CADRLET_SHIM=$(CURDIR)/$(SHIM) CL_SIDE2_DIR=$(CL_SIDE2_DIR) GLISH_SHIM_PATH=$(GLISH_DIR)/build/libglish_spawn.so \
 		$(SBCL) --dynamic-space-size $(SBCL_HEAP_MB) \
 		--noinform --non-interactive --disable-debugger \

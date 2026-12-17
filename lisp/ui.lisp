@@ -87,6 +87,8 @@
    (note-yank-buf      :initform ""      :accessor app-note-yank-buf)
    (note-yank-linewise :initform nil     :accessor app-note-yank-linewise)
    (note-ex-buf        :initform ""      :accessor app-note-ex-buf)
+   (pending-note-action :initform nil :accessor pending-note-action)
+   (offline-p :initform nil :accessor app-offline-p)
    (note-undo-stack    :initform nil     :accessor app-note-undo-stack)
    ;; F6 Field hardware + serial
    (hw               :initform (make-hw-snapshot) :accessor app-hw)
@@ -212,7 +214,7 @@
 ;;; Interactive Lisp API (for F4 Listener & bottom Interactor)
 ;;; ============================================================================
 
-(declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook render-screensaver
+(declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook write-notebook render-screensaver
                                  render-app-to-grid snapshot-grid-cells)
          (ftype (function (t t &key (:remember-return t)) t) switch-room)
          (ftype (function (t) string) braille-spinner-char)
@@ -365,7 +367,52 @@
       (setf (app-dirty *app*) t)
       (if err (list :error err) notes))))
 
+(defvar *discard-note* nil)
+
+(defun protect-note (app action)
+  "Defer an operation that could replace the current unsaved buffer."
+  (when (and (app-note-dirty app) (not *discard-note*))
+    (setf (pending-note-action app) action (app-dirty app) t)))
+
+(defun request-app-exit (app)
+  (unless (protect-note app (lambda () (request-app-exit app)))
+    (when *discard-note* (setf (app-note-dirty app) nil))
+    (setf (app-running app) nil)))
+
+(defun resolve-note-action (app key)
+  (let ((action (pending-note-action app)))
+    (when (member key '(#\s #\d #\c :esc))
+      (setf (pending-note-action app) nil (app-dirty app) t)
+      (when (eql key #\s) (save-notebook app))
+      (when (or (eql key #\d) (and (eql key #\s) (not (app-note-dirty app))))
+        (let ((*discard-note* (eql key #\d))) (funcall action))))))
+
+(require :sb-posix)
+
+(defun preserve-note-draft (app)
+  "Save a private recovery file on signal or unwinding the main loop."
+  (when (app-note-dirty app)
+    (handler-case
+        (let* ((base (or (sb-ext:posix-getenv "XDG_STATE_HOME")
+                         (namestring (merge-pathnames ".local/state" (user-homedir-pathname)))))
+               (path (format nil "~A/cadrlet/draft-~D-~36R.md" base
+                             (get-universal-time) (random (ash 1 64)))))
+          (ensure-directories-exist path)
+          (let* ((fd (sb-posix:open path (logior sb-posix:o-wronly sb-posix:o-creat
+                                                sb-posix:o-excl) #o600))
+                 (out (sb-sys:make-fd-stream fd :output t :external-format :utf-8)))
+            (unwind-protect
+                 (progn (write-string (join-lines-lf (app-note-lines app)) out)
+                        (finish-output out)
+                        (sb-posix:fsync fd))
+              (close out)))
+          (format *error-output* "~&Recovered unsaved note at ~A~%" path)
+          path)
+      (error (err) (format *error-output* "~&Draft recovery failed: ~A~%" err)))))
+
 (defun open-sy-note-into-app (app id)
+  (when (protect-note app (lambda () (open-sy-note-into-app app id)))
+    (return-from open-sy-note-into-app (values nil "Unsaved note")))
   (multiple-value-bind (note err) (sy-note-fetch (app-sy app) id)
     (if err
         (progn
@@ -410,6 +457,8 @@
 (defun sy-note-new (title &optional content)
   "Create a new note directly in Switchyard and open it in F5 NOTE."
   (when *app*
+    (when (protect-note *app* (lambda () (sy-note-new title content)))
+      (return-from sy-note-new (list :error "Unsaved note")))
     (let* ((body (or content (format nil "# ~A~%~%" title))))
       (multiple-value-bind (note err)
           (sy-note-create-remote (app-sy *app*) :title title :content body)
@@ -554,15 +603,22 @@
   :tty-shell)
 
 (defun answer (option-index &optional question)
+  "Queue an answer only for the selected session's current question."
   (when *app*
     (let* ((st (app-store *app*))
-           (q (or question (agent-question st (current-agent *app*)) (first (store-questions st)))))
-      (if (and q (>= option-index 0) (< option-index (length (question-options q))))
-          (progn
-            (send-question-answer st q option-index)
-            (setf (app-dirty *app*) t)
-            (list :answered (question-prompt-id q) option-index))
-          :no-matching-question))))
+           (agent (current-agent *app*))
+           (q (and agent (agent-question st agent))))
+      (cond
+        ((not (and q (or (null question) (eq q question))
+                   (<= 0 option-index) (< option-index (length (question-options q)))))
+         :no-matching-question)
+        ((handler-case (send-question-answer st q option-index)
+           (error (err)
+             (setf (app-last-echo *app*) (format nil "Answer failed: ~A" err))
+             nil))
+         (setf (app-dirty *app*) t)
+         (list :queued (question-prompt-id q) option-index))
+        (t (setf (app-dirty *app*) t) :not-sent)))))
 
 (defun attach (&optional agent)
   (when *app*
@@ -763,7 +819,19 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
     (merge-pathnames "notes/cadrlet.md" (pathname (concatenate 'string home "/")))))
 
 (defun load-notebook (app)
-  (let ((path (or (app-note-path app) (default-note-path))))
+  (when (protect-note app (lambda () (load-notebook app)))
+    (return-from load-notebook nil))
+  (let* ((path (or (app-note-path app) (default-note-path)))
+         ;; Read first so a failed load cannot change buffer identity or undo.
+         (lines (handler-case
+                    (if (probe-file path)
+                        (with-open-file (in path :external-format :utf-8)
+                          (or (loop for ln = (read-line in nil nil) while ln collect ln)
+                              (list "")))
+                        (list "# cadrlet field notes" "" ""))
+                  (error (err)
+                    (setf (app-note-status app) (princ-to-string err))
+                    (return-from load-notebook nil)))))
     (setf (app-note-path app) path
           (app-note-source app) :local
           (app-note-id app) nil
@@ -774,21 +842,20 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (app-note-ex-buf app) ""
           (app-note-undo-stack app) nil
           (app-note-status app) "local")
-    (if (probe-file path)
-        (ignore-errors
-          (with-open-file (in path :direction :input :external-format :utf-8)
-            (let ((lines (loop for ln = (read-line in nil nil) while ln collect ln)))
-              (when lines
-                (setf (app-note-lines app) lines
-                      (app-note-row app) (min (1- (length lines)) (app-note-row app))
-                      (app-note-col app) 0
-                      (app-note-dirty app) nil)))))
-        (setf (app-note-lines app) (list "# cadrlet field notes" "" "")
-              (app-note-row app) 2
-              (app-note-col app) 0
-              (app-note-dirty app) nil))))
+    (setf (app-note-lines app) lines
+          (app-note-row app) (min (1- (length lines)) (app-note-row app))
+          (app-note-col app) 0
+          (app-note-dirty app) nil)
+    t))
 
 (defun save-notebook (app)
+  (handler-case (write-notebook app)
+    (error (err)
+      (setf (app-note-status app) (format nil "Save failed: ~A" err)
+            (app-dirty app) t)
+      (list :error err))))
+
+(defun write-notebook (app)
   (if (and (eq (app-note-source app) :switchyard) (app-note-id app))
       (let ((content (join-lines-lf (app-note-lines app))))
         (multiple-value-bind (note err)
@@ -828,11 +895,13 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 (defun attempt-connect (app)
   (let ((ws (store-ws (app-store app))))
     (unless ws (return-from attempt-connect :demo))
+    (setf (app-offline-p app) nil)
     (handler-case
         (progn
           (ws-connect ws :timeout-ms 4000)
           (store-note-connected (app-store app) (monotonic-ms))
           (setf (app-restart-cond app) nil
+                (app-next-reconnect-ms app) 0
                 (app-last-echo app) (format nil "(connected ~A ~A)"
                                             (ws-client-url-summary ws)
                                             (or (ws-client-negotiated-protocol ws)
@@ -842,6 +911,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
       (side2-error (c)
         (store-handle-disconnect (app-store app) :reason (princ-to-string c) :now-ms (monotonic-ms))
         (setf (app-restart-cond app) c
+              (app-next-reconnect-ms app) (+ (monotonic-ms) 2500)
               (app-last-echo app) (format nil "; ~A" c)
               (app-dirty app) t)
         :error))))
@@ -869,6 +939,14 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (want-fs-fx (and changed (app-tty-active app)
                           (member style '(:wipe :decode :curtain))))
          (old-snap (when want-fs-fx (snapshot-grid-cells (app-grid app)))))
+    (when changed
+      (setf (app-ui-hitboxes app) nil)
+      (when (eq (app-room app) :terminal)
+        (let* ((store (app-store app)) (key (store-attached-key store)))
+          (when key
+            (setf (store-attached-key store) nil)
+            (%request store nil #'cl-side2:detach-terminal (cdr key)
+                      :peer-id (when (store-is-fleet store) (car key)))))))
     (when (and remember-return changed)
       (setf (app-prev-room app) (app-room app)))
     (when (eq target (app-prev-room app))
@@ -1120,7 +1198,11 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (red (theme-color th :red))
          (err-bg (theme-color th :err-bg)))
     (cond
-      ((app-restart-cond app)
+      ((pending-note-action app)
+       (grid-fill g y 0 cols err-bg fg-s)
+       (grid-put g y 1 "Unsaved note   [s] Save   [d] Discard   [Esc] Cancel"
+                 amber err-bg +attr-bold+ (max 0 (- cols 2))))
+      ((and (app-restart-cond app) (not (member (app-room app) '(:notebook :listener :terminal))))
        (grid-fill g y 0 cols err-bg fg-s)
        (let ((msg (format nil "! ~A" (app-restart-cond app)))
              (opts "[r] Retry  [o] Work offline  [i] Inspect"))
@@ -1654,7 +1736,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                            (grid-put g ry (+ rx 1) (format nil "[~D]" (1+ oi))
                                      (if (zerop oi) cyan amber) obg +attr-bold+)
                            (grid-put g ry (+ rx 5) opt (if (zerop oi) fg-s fg) obg 0 (- rw 6))
-                           (add-hitbox! app ry rx (+ rx rw) (list :answer oi)))
+                           (add-hitbox! app ry rx (+ rx rw) (list :answer oi q (question-key q) (copy-seq opt))))
                          (incf ry 2))))
              (when tui-blocked
                (let* ((dtxt (if (> (length (agent-detail sel)) 0)
@@ -1773,9 +1855,9 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
                    (attr (the (unsigned-byte 8)
                               (logior (logand ra 31)
                                       (if (> ru 0) +attr-underline+ 0))))
-                   (ch (if (or (= cp 0) (< cp 32) (= cp 127))
-                           #\Space
-                           (code-char cp))))
+                   (ch (cond ((and (= cp 0) (> dx 0)) #\Null)
+                             ((or (< cp 32) (= cp 127)) #\Space)
+                             (t (or (code-char cp) #\Space)))))
               (setf (aref dchars didx) ch
                     (aref dfgs didx)   last-rfg
                     (aref dbgs didx)   last-rbg
@@ -2482,8 +2564,11 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                  (app-last-echo app) "; unsaved changes (use :w or :q!)")
            (note-leave-editor! app)))
       ((string= cmd "q!")
-       (setf (app-note-status app) "closed (unsaved)")
-       (note-leave-editor! app))
+       (let ((*discard-note* t))
+         (if (eq (app-note-source app) :switchyard)
+             (open-sy-note-into-app app (app-note-id app))
+             (load-notebook app)))
+       (unless (app-note-dirty app) (note-leave-editor! app)))
       ((or (string= cmd "wq") (string= cmd "x"))
        (save-notebook app)
        (unless (app-note-dirty app)
@@ -4511,7 +4596,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
     (cond
       ((zerop (length s)) nil)
       ((char= (char s 0) #\() (eval-lisp-string app s))
-      ((member lc '("q" "quit" "exit") :test #'string=) (setf (app-running app) nil))
+      ((member lc '("q" "quit" "exit") :test #'string=) (request-app-exit app))
       ((member lc '("saver" "screensaver") :test #'string=) (screensaver t))
       ((string= lc "theme amber") (set-theme :amber) (setf (app-last-echo app) "(set-theme :amber)") (trigger-action-flash app))
       ((string= lc "theme matrix") (set-theme :matrix) (setf (app-last-echo app) "(set-theme :matrix)") (trigger-action-flash app))
@@ -4657,6 +4742,10 @@ on primary-screen sessions (agy, claude, codex, bash)."
   (let ((st (app-store app))
         (a (current-agent app)))
     (when a
+      (unless (cl-side2:client-connected-p (%sync-store-client-transport! st))
+        (setf (app-last-echo app) "Disconnected. Input was not sent."
+              (app-dirty app) t)
+        (return-from forward-key-to-side2 nil))
       (pulse-tx-led app)
       (cond
         ((characterp key) (send-terminal-input st a (string key)))
@@ -4680,6 +4769,24 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (send-terminal-key st a (string (second key)) "ctrl"))
         ((and (consp key) (eq (first key) :alt))
          (send-terminal-key st a (string (second key)) "alt"))))))
+
+(defun answer-visible-option (app hit)
+  ;; Mouse and keyboard events can arrive in batches between paints.
+  (when (and hit (eq (app-room app) :desk) (not (app-dialog-mode app))
+             (not (app-fuzzy-open app)) (not (app-interactor-open app)))
+    (destructuring-bind (action index question identity option) hit
+      (declare (ignore action))
+      (let* ((*app* app)
+             (agent (current-agent app))
+             (nodes (when (eq (app-desk-view app) :tree) (build-desk-tree app))))
+        (when (and agent (equal identity (question-key question))
+                   (equal option (nth index (question-options question)))
+                   (if nodes
+                       (and (plusp (length nodes))
+                            (eq agent (desk-node-agent (aref nodes (desk-cursor-index app nodes)))))
+                       (member agent (visible-desk-agents app)))
+                   (consp (answer index question)))
+          (trigger-action-flash app))))))
 
 (defun handle-mouse (app ev)
   "Handle SGR-1006 mouse click and scroll-wheel events (:mouse button x y action)."
@@ -4787,8 +4894,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
            (select-agent app a)
            (when dbl (switch-room app :terminal))))
         ((and (consp hit) (eq (first hit) :answer))
-         (answer (second hit))
-         (trigger-action-flash app))
+         (answer-visible-option app hit))
         ((and (consp hit) (eq (first hit) :note-idx))
          (let* ((idx (second hit))
                 (notes (sy-store-notes (app-sy app))))
@@ -4850,6 +4956,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (handle-key app #\r))))))
 
 (defun handle-key (app key)
+  (when (pending-note-action app)
+    (resolve-note-action app key)
+    (return-from handle-key))
   (when (app-tty-active app)
     (setf (app-last-input-ms app) (monotonic-ms)))
 
@@ -4984,10 +5093,14 @@ on primary-screen sessions (agy, claude, codex, bash)."
     (return-from handle-key))
 
   ;; 3. Inline Restart strip
-  (when (and (app-restart-cond app) (not (eq (app-room app) :terminal)))
+  (when (and (app-restart-cond app) (not (member (app-room app) '(:notebook :listener :terminal))))
     (cond
       ((eql key #\r) (attempt-connect app) (return-from handle-key))
-      ((eql key #\o) (setf (app-restart-cond app) nil) (switch-room app :notebook) (return-from handle-key))
+      ((eql key #\o)
+       (setf (app-restart-cond app) nil (app-offline-p app) t
+             (app-next-reconnect-ms app) 0)
+       (switch-room app :notebook)
+       (return-from handle-key))
       ((eql key #\i)
        (push (cons :err (format nil "~S" (app-restart-cond app))) (app-repl-log app))
        (setf (app-restart-cond app) nil)
@@ -5130,7 +5243,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
         ((or (equal key '(:ctrl #\c)) (equal key '(:ctrl #\u)))
          (setf (app-repl-input app) "" (app-repl-hist-idx app) -1 (app-repl-scroll app) 0 (app-dirty app) t))
         ((equal key '(:ctrl #\d))
-         (setf (app-running app) nil))
+         (request-app-exit app))
         ((characterp key)
          (setf (app-repl-input app)
                (concatenate 'string (app-repl-input app) (string key))
@@ -5229,7 +5342,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
     ((eql key #\?) (open-context-docs app))
     ((eql key #\g) (setf (app-jump-mode app) t (app-dirty app) t))
     ((eql key #\a) (jump-next-blocked app))
-    ((eql key #\q) (setf (app-running app) nil))
+    ((eql key #\q) (request-app-exit app))
     ((eq (app-room app) :docs)
      (let ((n (length *docs-topics*)))
        (cond
@@ -5360,7 +5473,10 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ((eql key #\r)
           (refresh-all-fleet-hosts! (app-store app)))
          ((and (characterp key) (char<= #\1 key #\9))
-          (answer (- (char-code key) (char-code #\1)))))))
+          (let ((idx (1- (digit-char-p key))))
+            (loop for box in (app-ui-hitboxes app) for hit = (fourth box)
+                  when (and (consp hit) (eq :answer (first hit)) (= idx (second hit)))
+                    do (answer-visible-option app hit) (return)))))))
     ((eq (app-room app) :transcript)
      (let* ((a (current-agent app))
             (turns (when a (agent-tx-turns a)))
@@ -5533,7 +5649,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
   (let* ((prev-wall (app-last-wall-sec app))
          (gap (- now-wall prev-wall)))
     (setf (app-last-wall-sec app) now-wall)
-    (when (and (> (abs gap) 8) (store-ws (app-store app)))
+    (when (and (not (app-offline-p app)) (> (abs gap) 8) (store-ws (app-store app)))
       (let ((ws (store-ws (app-store app))))
         (ws-close ws)
         (store-handle-disconnect (app-store app) :reason "S3 suspend/wake" :now-ms now-ms)
@@ -5691,7 +5807,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                              (app-restart-cond app) nil
                              (app-last-echo app) "; reconnected to side2-ws"
                              (app-dirty app) t)
-                       (setf (app-next-reconnect-ms app) (+ now 2500))))
+                       (setf (app-next-reconnect-ms app) (+ (monotonic-ms) 2500))))
                  ;; Optional alert bell when blocked count increases (zero-alloc)
                  (let ((bl-n (count-blocked-agents (app-store app))))
                    (when (and (app-bell-enabled app) (> bl-n (app-prev-blocked app)))
@@ -5732,4 +5848,5 @@ on primary-screen sessions (agy, claude, codex, bash)."
       (when (store-ws (app-store app)) (ws-close (store-ws (app-store app))))
       (set-terminal-mouse-mode nil)
       (fd-write-string 1 (format nil "~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape))
-      (when raw-ok (%cadrlet-tty-leave-raw 0)))))
+      (when raw-ok (%cadrlet-tty-leave-raw 0))
+      (preserve-note-draft app))))

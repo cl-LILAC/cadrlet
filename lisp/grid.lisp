@@ -394,15 +394,19 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
                             (/= fg (aref pfgs idx))
                             (/= bg (aref pbgs idx))
                             (/= at (aref pattrs idx)))
-                    (unless (and (= y last-y) (= x last-x))
-                      (write-char #\Escape out) (write-char #\[ out)
-                      (write-uint-fast (1+ y) out) (write-char #\; out)
-                      (write-uint-fast (1+ x) out) (write-char #\H out))
-                    (when (or (/= fg last-fg) (/= bg last-bg) (/= at last-attr))
-                      (emit-sgr out fg bg at)
-                      (setf last-fg fg last-bg bg last-attr at))
-                    (write-char ch out)
-                    (setf last-y y last-x (1+ x))
+                    ;; A wide base has already advanced the terminal by two.
+                    (unless (char= ch #\Null)
+                      (unless (and (= y last-y) (= x last-x))
+                        (write-char #\Escape out) (write-char #\[ out)
+                        (write-uint-fast (1+ y) out) (write-char #\; out)
+                        (write-uint-fast (1+ x) out) (write-char #\H out))
+                      (when (or (/= fg last-fg) (/= bg last-bg) (/= at last-attr))
+                        (emit-sgr out fg bg at)
+                        (setf last-fg fg last-bg bg last-attr at))
+                      (write-char ch out)
+                      (setf last-y y last-x
+                            (if (and (< (1+ x) cols) (char= #\Null (aref chars (1+ idx))))
+                                (+ x 2) (1+ x))))
                     (setf (aref pchars idx) ch
                           (aref pfgs idx)   fg
                           (aref pbgs idx)   bg

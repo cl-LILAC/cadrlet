@@ -484,7 +484,8 @@
         (gx-parse-rpc-response "{\"jsonrpc\":\"2.0\",\"id\":3,\"error\":{\"code\":-32000,\"message\":\"offline\"}}")
       (check "gx-parse-rpc-err" (and (null res) (string= err "offline"))))
     ;; Optional live local Generix Lisp-to-Lisp smoke check
-    (when (and (not (sb-ext:posix-getenv "CADRLET_TEST_PORT"))
+    (when (and (equal "1" (sb-ext:posix-getenv "CADRLET_TEST_LIVE_GENERIX"))
+               (not (sb-ext:posix-getenv "CADRLET_TEST_PORT"))
                (probe-file "/run/user/1000/generix/generix-mcp.sock")
                (probe-file "/home/swatson/Repos/lilac/generix/scripts/generix-mcp"))
       (let* ((*gx* (make-instance 'gx-client
@@ -1469,7 +1470,12 @@
                                         "error" (jhash "code" "busy" "message" "retry")))
         (check "v2-rejected-answer-restores-pending-card"
                (find (cl-side2:parse-u64-id (jget answer "prompt_id"))
-                     (store-questions st) :key #'question-prompt-id))))
+                     (store-questions st) :key #'question-prompt-id))
+        (send-question-answer st (first (store-questions st)) 0)
+        (check "retry-preserves-answer-request-id"
+               (equal (jget answer "request_id")
+                      (jget (json-parse (cdr (car (last (cl-side2:mock-transport-sent-messages tr)))))
+                            "request_id")))))
     ;; Regression test: side2.v2 terminal.scrollback returns decimal-string "total",
     ;; "rows" (not "lines"), and omits "start_row" — PgUp must never crash with TYPE-ERROR!
     (cl-side2:mock-transport-clear-sent tr)
@@ -1725,7 +1731,19 @@
          (tl-rem   (funcall find-req "terminal.list" "chungus2"))
          (ws-dead  (funcall find-req "workspace.get" "dead-box")))
     (check "multihost-v2-welcome-fanout"
-           (and ws-local tl-local ws-rem tl-rem (null ws-dead)))
+           (and ws-local tl-local ws-rem tl-rem (null ws-dead)
+                (funcall find-req "prompt.list" "steam-machine1")
+                (funcall find-req "prompt.list" "chungus2")
+                (not (funcall find-req "prompt.list" "dead-box"))))
+    (handle-side2-message
+     st (jhash "type" "response" "ok" :true
+               "id" (jget (funcall find-req "prompt.list" "chungus2") "id")
+               "payload" (jhash "prompts"
+                                (vector (jhash "prompt_id" "4" "prompt_epoch" "99"
+                                               "session_id" "1" "question" "Proceed?"
+                                               "options" #("Yes" "No"))))))
+    (check "prompt-list-visible-before-terminal-list"
+           (equal '("chungus2" 1 4 99) (question-key (first (store-questions st)))))
     ;; Deliver responses for BOTH hosts (without "host" in payload -> pending peer-id attributes cleanly!)
     (handle-side2-raw-message
      st
@@ -2040,6 +2058,101 @@
                     (string= (or (jget att-msg "host") "") "chungus2")
                     (string= (or (jget att-msg "session_id") "") "1")))))))
 
+;; Batch keyboard and mouse events before a repaint. Both peers have prompt 9.
+(dolist (mode '(:keys :clicks :replaced :offline :hidden))
+  (let* ((tr (cl-side2:make-mock-transport))
+         (st (make-instance 'side2-store :transport tr :protocol :v2 :is-fleet t))
+         (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 35)))
+         (*app* app))
+    (cl-side2:transport-connect tr)
+    (setf (cl-side2:client-connected-p (store-client st)) (not (eq mode :offline)))
+    (seed-demo-store st)
+    (push (make-instance 'side2-question :host "chungus2" :session-id 201
+                          :prompt-id 9 :prompt-epoch 14 :options '("Yes" "No"))
+          (store-questions st))
+    (select-agent app (first (store-agents st)))
+    (render-app-to-grid app)
+    (let* ((box (find-if (lambda (b) (let ((hit (fourth b)))
+                                       (and (consp hit) (eq :answer (first hit))
+                                            (zerop (second hit))))) (app-ui-hitboxes app)))
+           (key (if (member mode '(:clicks :replaced))
+                    (list :mouse :left (second box) (first box) :press) #\1)))
+      (check "answer-option-painted" box)
+      (case mode
+        (:replaced (incf (question-prompt-epoch (second (store-questions st)))))
+        (:hidden (setf (app-desk-cursor-key app) (desk-host-key "steam-machine1"))))
+      (handle-key app key)
+      (handle-key app key)
+      (let ((sent (cl-side2:mock-transport-sent-messages tr)))
+        (check (format nil "prompt-bound-to-rendered-option-~A" mode)
+               (if (member mode '(:keys :clicks))
+                   (and (= 1 (length sent))
+                        (equal "steam-machine1" (jget (json-parse (cdar sent)) "host"))
+                        (= 1 (length (store-questions st))))
+                   (and (null sent) (= 2 (length (store-questions st))))))))
+    (when (eq mode :keys)
+      (cl-side2:mock-transport-clear-sent tr)
+      (switch-room app :terminal)
+      (switch-room app :desk)
+      (check "leaving-terminal-detaches"
+             (and (null (store-attached-key st))
+                  (equal '("terminal.attach" "terminal.detach")
+                         (loop for m in (cl-side2:mock-transport-sent-messages tr)
+                               collect (jget (json-parse (cdr m)) "type"))))))))
+
+(let* ((app (make-instance 'cadrlet-app :store (make-instance 'side2-store)
+                           :grid (make-grid 128 35)))
+       (path (merge-pathnames (format nil "note-test-~D-~36R.md" (sb-posix:getpid)
+                                      (random (ash 1 60))) (uiop:temporary-directory))))
+  (setf (app-room app) :notebook (app-note-path app) path
+        (app-note-lines app) (list "saved"))
+  (save-notebook app)
+  (setf (app-note-dirty app) t (app-note-lines app) (list "draft")
+        (app-note-undo-stack app) '(:preserved))
+  (handle-key app '(:ctrl #\r))
+  (check "dirty-reload-defers" (and (pending-note-action app) (app-note-dirty app)
+                                     (equal '(:preserved) (app-note-undo-stack app))))
+  (handle-key app :esc)
+  (check "cancel-keeps-note" (equal '("draft") (app-note-lines app)))
+  (request-app-exit app)
+  (handle-key app :esc)
+  (check "cancel-keeps-process" (app-running app))
+  (setf (app-note-path app) (uiop:temporary-directory))
+  (request-app-exit app)
+  (handle-key app #\s)
+  (check "failed-save-keeps-unsaved-buffer"
+         (and (app-running app) (app-note-dirty app) (equal '("draft") (app-note-lines app))))
+  (setf (app-note-path app) path)
+  (let ((draft (preserve-note-draft app)))
+    (check "private-draft" (and (string= (format nil "draft~%") (uiop:read-file-string draft))
+                                (zerop (logand #o077 (sb-posix:stat-mode (sb-posix:stat draft))))))
+    (delete-file draft))
+  (setf (app-restart-cond app) (make-condition 'side2-disconnected :host "test" :reason "test")
+        (app-next-reconnect-ms app) 123 (app-note-focus app) :editor
+        (app-note-vim-mode app) :insert)
+  (dolist (key '(#\r #\o #\i)) (handle-key app key))
+  (check "restart-letters-go-to-editor" (and (eq (app-room app) :notebook)
+                                               (search "roi" (first (app-note-lines app)))))
+  (switch-room app :desk)
+  (handle-key app #\o)
+  (check "explicit-offline-disarms-retry" (and (app-offline-p app) (zerop (app-next-reconnect-ms app))))
+  (load-notebook app)
+  (handle-key app #\d)
+  (check "explicit-discard-reloads" (and (equal '("saved") (app-note-lines app))
+                                           (not (app-note-dirty app))))
+  (delete-file path))
+
+(let ((dir (sb-ext:posix-getenv "SIDE2_FIXTURES")))
+  (when dir
+    (with-open-file (in (format nil "~A/wide-glyph.s2f2" dir) :element-type '(unsigned-byte 8))
+      (let ((bytes (make-array (file-length in) :element-type '(unsigned-byte 8)))
+            (g (make-grid 40 10)))
+        (read-sequence bytes in)
+        (paint-v2-grid-row g 0 (cl-side2:decode-s2f2-frame bytes) 0 0 40 0 0)
+        (let ((ansi (grid-diff-ansi g)))
+          (check "ansi-wide-continuation-does-not-advance"
+                 (and (search "界A" ansi) (not (find (code-char 0) ansi)))))))))
+
 ;; Private integration fixture. Never consult the user's configured fleet here.
 (when (sb-ext:posix-getenv "CADRLET_TEST_PORT")
   (let* ((port (parse-integer (sb-ext:posix-getenv "CADRLET_TEST_PORT")))
@@ -2069,7 +2182,7 @@
                  ;; Revocation exercises a server-initiated close.
                  (uiop:run-program
                   (list (sb-ext:posix-getenv "SIDE2D") "ctl" "--socket"
-                        (concatenate 'string (sb-ext:posix-getenv "HOME") "/ipc")
+                        (sb-ext:posix-getenv "CADRLET_TEST_SOCKET")
                         "token" "revoke" (sb-ext:posix-getenv "CADRLET_TEST_TOKEN_ID") "--json"))
                  (handler-case
                      (loop while (< (safe-now-ms) deadline) do
@@ -2081,13 +2194,15 @@
         (ws-close ws)
         (store-handle-disconnect store)))))
 
-;; 7. Optional live integration check against local side2ctl ws-serve if token exists
+;; 7. Live smoke requires both an explicit host and an explicit token path.
+(when (and (sb-ext:posix-getenv "CADRLET_TEST_LIVE_HOST")
+           (sb-ext:posix-getenv "CADRLET_TEST_LIVE_TOKEN_FILE"))
 (ensure-tty-shim)
-(let* ((tok-path (merge-pathnames ".config/side2/phone_token"
-                                  (pathname (concatenate 'string (sb-ext:posix-getenv "HOME") "/"))))
+(let* ((tok-path (sb-ext:posix-getenv "CADRLET_TEST_LIVE_TOKEN_FILE"))
        (tok (read-token-file tok-path)))
   (when (and tok (> (length tok) 10))
-    (let ((ws (make-ws-client :host "100.96.43.31" :port 8782 :path "/v1" :token tok)))
+    (let ((ws (make-ws-client :host (sb-ext:posix-getenv "CADRLET_TEST_LIVE_HOST")
+                              :port 8782 :path "/v1" :token tok)))
       (handler-case
           (progn
             (ws-connect ws :timeout-ms 2500)
@@ -2122,7 +2237,7 @@
               (format t "LIVE side2ctl ws-serve verified: host=~A agents=~D prompts=~D scrollback-total=~D~%"
                       (store-server-host st) (length (store-agents st)) (length (store-questions st)) sb-total)))
         (error (e)
-          (format t "LIVE ws-serve check skipped (~A)~%" e))))))
+          (error "Live ws-serve check failed: ~A" e)))))))
 
 (format t "CADRLET TESTS: ~D passed, ~D failed~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

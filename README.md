@@ -36,6 +36,16 @@ to its absolute path. Rebuild the Cadrlet image after updating the shared librar
 | `F7` | **Docs** | Built-in interactive manual (press `?` anywhere for context-sensitive help) |
 | `F10` | **Yard** | Switchyard Fleet Model Board (hosts, CPU/RAM/GPU VRAM, workloads, SQLite device locks) |
 
+## Notes and reconnects
+
+Reloading, opening another note, creating a note or exiting with unsaved
+changes prompts for Save, Discard or Cancel. A failed save keeps the buffer.
+When the main loop unwinds with edits, Cadrlet writes a private Markdown
+draft under `$XDG_STATE_HOME/cadrlet/` (default `~/.local/state/cadrlet/`)
+and prints its path. A forced kill or power loss cannot run this handler.
+In the Desk reconnect strip, `o` pauses automatic retries until a manual
+reconnect. Letter keys stay with the editor and listener.
+
 ## Quick Build & Run
 
 ```sh

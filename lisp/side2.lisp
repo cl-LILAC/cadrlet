@@ -114,6 +114,7 @@
    (hosts       :initarg :hosts       :initform nil :accessor store-hosts)
    (spaces      :initarg :spaces      :initform (make-hash-table :test #'equal) :accessor store-spaces)
    (agents      :initarg :agents      :initform nil :accessor store-agents)
+   (answer-ids :initform (make-hash-table :test #'equal) :reader store-answer-ids)
    (questions   :initarg :questions   :initform nil :accessor store-questions)
    (next-req-id :initarg :next-req-id :initform 1   :accessor store-next-req-id)
    (pending-reqs :initarg :pending-reqs :initform (make-hash-table :test #'equal) :accessor store-pending-reqs)
@@ -317,11 +318,21 @@
           (when (> (length sn) 0)
             (setf (agent-space-name a) sn)))))))
 
+(defun question-key (q)
+  (list (question-host q) (question-session-id q)
+        (question-prompt-id q) (question-prompt-epoch q)))
+
+(defun question-pending-p (store q)
+  (loop for ctx being the hash-values of (store-pending-reqs store)
+        thereis (and (typep ctx 'side2-question)
+                     (equal (question-key q) (question-key ctx)))))
+
 (defun %sync-questions-from-fleet! (store)
   (let ((fleet (cl-side2:client-fleet (store-client store))))
     (setf (store-questions store)
           (loop for q in (cl-side2:fleet-list-questions fleet)
-                collect (%project-question store q)))))
+                for projected = (%project-question store q)
+                unless (question-pending-p store projected) collect projected))))
 
 (defun %project-session->agent! (store s &key raw-obj)
   "Project cl-side2:side2-session S into CADRLET's side2-agent list (creating or updating in-place)."
@@ -760,6 +771,12 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
   (let ((ctx (%pop-pending-ctx store raw-id)))
     (cond
       ((member req-name '("question.answer" "prompt.answer") :test #'string=)
+       (when (typep ctx 'side2-question)
+         (let ((ids (store-answer-ids store)))
+           (maphash (lambda (key id)
+                      (declare (ignore id))
+                      (when (equal (cdr key) (question-key ctx)) (remhash key ids)))
+                    ids)))
        (setf (store-last-note store)
              (format nil "answered prompt (~A)" (or (and (hash-table-p res) (jget res "status")) "ok"))))
       ((string= req-name "terminal.rename")
@@ -837,6 +854,9 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
            ;; Keep catching up automatically if more bytes remain in transcript
            (when (and (> fsize next-off) (> (length data) 0))
              (send-transcript-tail store ctx)))))
+      ((string= req-name "prompt.list")
+       (%sync-questions-from-fleet! store)
+       (sort-agents! store))
       ((or (string= req-name "inbox.list") (string= req-name "terminal.list"))
        (let* ((fleet (cl-side2:client-fleet (store-client store)))
               (seen (make-hash-table :test #'equal)))
@@ -1067,7 +1087,8 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
                     (setf (agent-sb-pending (first ctx)) nil)))
                 (store-pending-reqs store))
        (clrhash (store-pending-reqs store))
-       (setf (store-last-note store) (format nil "disconnected: ~A" payload)))
+       (setf (store-attached-key store) nil
+             (store-last-note store) (format nil "disconnected: ~A" payload)))
 
       (:unknown-event
        (when (consp payload)
@@ -1146,17 +1167,27 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
     (when (plusp (length clean)) clean)))
 
 (defun send-question-answer (store question option-index)
-  (when (and question
+  (when (and (member question (store-questions store))
+             (not (question-pending-p store question))
              (%request store question #'cl-side2:answer-question
                        (question-prompt-id question) (question-prompt-epoch question)
                        :option-index option-index :cancel (minusp option-index)
+                       :request-id
+                       (when (eq (store-protocol store) :v2)
+                         (let* ((ids (store-answer-ids store))
+                                (key (cons option-index (question-key question))))
+                           (or (gethash key ids)
+                               (setf (gethash key ids)
+                                     (format nil "cad-~36R-~36R" (get-universal-time)
+                                             (random (ash 1 96)))))))
                        :peer-id (when (store-is-fleet store) (question-host question))))
       ;; Optimistically clear local question card
       (setf (store-questions store) (remove question (store-questions store)))
       (let ((a (find-agent store (question-host question) (question-session-id question))))
         (when a
           (setf (agent-attention a) nil
-                (agent-state a) "working")))))
+                (agent-state a) "working")))
+      t))
 
 (defun send-terminal-attach (store agent cols rows &optional (policy (store-sizing-policy store)))
   (when agent
@@ -1256,7 +1287,7 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
   (%request store nil #'cl-side2:list-terminals :peer-id host))
 
 (defun refresh-all-fleet-hosts! (store)
-  "Fan out workspace.get + terminal.list with \"host\" for every connected host in :v2 mode.
+  "Fan out workspace.get, terminal.list and prompt.list with \"host\" for every connected host in :v2 mode.
 Falls back to single-host refresh in :v1 mode."
   (let ((cl (%sync-store-client-transport! store)))
     (when (and cl (cl-side2:client-transport cl) (cl-side2:client-connected-p cl))
@@ -1266,10 +1297,12 @@ Falls back to single-host refresh in :v1 mode."
                 (dolist (h hosts)
                   (let ((pid (host-id h)))
                     (send-workspace-get store pid)
-                    (send-terminal-list store pid)))
+                    (send-terminal-list store pid)
+                    (%request store nil #'cl-side2:list-prompts :peer-id pid)))
                 (progn
                   (send-workspace-get store (store-server-host store))
-                  (send-terminal-list store (store-server-host store)))))
+                  (send-terminal-list store (store-server-host store))
+                  (%request store nil #'cl-side2:list-prompts :peer-id (store-server-host store)))))
           (progn
             (send-terminal-list store)
             (send-workspace-get store))))))
