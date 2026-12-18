@@ -3560,7 +3560,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           ""
           "INTERRUPT-AND-RETURN WORKFLOW:"
           "  When you are reading or writing in F3/F4/F5, the top Whisper Bar flags any"
-          "  blocked agent (e.g. '▲ 1 BLOCKED: claude@steam-machine1 [Alt+A]')."
+          "  blocked agent (e.g. '▲ 1 BLOCKED: claude@workstation-01 [Alt+A]')."
           "  1. Press Alt+A       -> jumps straight to the pending prompt in F1 Desk"
           "  2. Press 1..9        -> answers the current prompt"
           "  3. Press Alt+;       -> bounces right back to your previous room"

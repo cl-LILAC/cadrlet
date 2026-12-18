@@ -121,7 +121,7 @@
   (handle-side2-message
    st
    (json-parse
-    "{\"type\":\"welcome\",\"host\":\"steam-machine1\",\"daemon_id\":7,
+    "{\"type\":\"welcome\",\"host\":\"workstation-01\",\"daemon_id\":7,
       \"spaces\":[{\"space_id\":1,\"name\":\"cadrlet\",\"cwd\":\"/tmp\"}],
       \"terminals\":[{\"session_id\":42,\"space_id\":1,\"cols\":120,\"rows\":40,\"alive\":true,\"attention\":true,\"harness\":\"claude\",\"agent\":{\"state\":\"blocked\",\"harness\":\"claude\",\"detail\":\"ask\"}}],
       \"questions\":[{\"prompt_id\":5,\"prompt_epoch\":9,\"session_id\":42,\"question\":\"Proceed?\",\"options\":[\"Yes\",\"No\"]}]}"))
@@ -152,8 +152,8 @@
            (let ((a1 (parse-agent-from-summary
                       st
                       (json-parse
-                       "{\"session_id\":11,\"host\":\"steam-machine1\",\"title\":\"zsh\",\"tab_title\":\"zsh\",\"pane_name\":\"API Server\",\"alive\":true}")
-                      "steam-machine1")))
+                       "{\"session_id\":11,\"host\":\"workstation-01\",\"title\":\"zsh\",\"tab_title\":\"zsh\",\"pane_name\":\"API Server\",\"alive\":true}")
+                      "workstation-01")))
              (check "summary-prefers-pane-name"
                     (and (string= (agent-pane-name a1) "API Server")
                          (string= (agent-tab-title a1) "zsh")
@@ -161,8 +161,8 @@
            ;; Partial terminal.summary without title fields preserves pane_name & tab_title
            (handle-side2-message
             st
-            (json-parse "{\"type\":\"terminal.summary\",\"host\":\"steam-machine1\",\"session_id\":11,\"attention\":true}"))
-           (let ((a1 (find-agent st "steam-machine1" 11)))
+            (json-parse "{\"type\":\"terminal.summary\",\"host\":\"workstation-01\",\"session_id\":11,\"attention\":true}"))
+           (let ((a1 (find-agent st "workstation-01" 11)))
              (check "partial-summary-preserves-names"
                     (and (string= (agent-pane-name a1) "API Server")
                          (string= (agent-tab-title a1) "zsh")
@@ -170,9 +170,9 @@
            ;; Summary with tab_title and empty pane_name falls back to tab_title
            (parse-agent-from-summary
             st
-            (json-parse "{\"session_id\":11,\"host\":\"steam-machine1\",\"tab_title\":\"zsh\",\"pane_name\":\"\"}")
-            "steam-machine1")
-           (let ((a1 (find-agent st "steam-machine1" 11)))
+            (json-parse "{\"session_id\":11,\"host\":\"workstation-01\",\"tab_title\":\"zsh\",\"pane_name\":\"\"}")
+            "workstation-01")
+           (let ((a1 (find-agent st "workstation-01" 11)))
              (check "summary-empty-pane-name-fallback"
                     (and (string= (agent-pane-name a1) "")
                          (string= (agent-tab-title a1) "zsh")
@@ -180,9 +180,9 @@
 
            (handle-side2-message
             st (jhash "type" "event" "event" "terminal.summary"
-                      "payload" (jhash "session_id" "11" "host" "steam-machine1"
+                      "payload" (jhash "session_id" "11" "host" "workstation-01"
                                        "pane_name" "Build" "unread" :true)))
-           (let ((a1 (find-agent st "steam-machine1" 11)))
+           (let ((a1 (find-agent st "workstation-01" 11)))
              (check "v2-enveloped-title-and-unread"
                     (and (string= (agent-pane-name a1) "Build") (agent-unread a1))))
 
@@ -190,12 +190,12 @@
            (handle-side2-message
             st
             (json-parse
-             "{\"type\":\"welcome\",\"host\":\"steam-machine1\",\"daemon_id\":3,
+             "{\"type\":\"welcome\",\"host\":\"workstation-01\",\"daemon_id\":3,
                \"spaces\":[{\"space_id\":1,\"name\":\"side2\",\"cwd\":\"/tmp\"}],
                \"terminals\":[{\"session_id\":20,\"space_id\":1,\"title\":\"claude\",\"tab_title\":\"claude\",\"alive\":true}],
                \"tabs\":[{\"tab_id\":5,\"space_id\":1,\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":20,\"pane_name\":\"Initial\"}]}],
                \"questions\":[]}"))
-           (let ((a20 (find-agent st "steam-machine1" 20)))
+           (let ((a20 (find-agent st "workstation-01" 20)))
              (check "welcome-tabs-pane-name"
                     (and a20
                          (string= (agent-pane-name a20) "Initial")
@@ -205,7 +205,7 @@
              (handle-side2-message
               st
               (json-parse
-               "{\"type\":\"workspace.updated\",\"host\":\"steam-machine1\",
+               "{\"type\":\"workspace.updated\",\"host\":\"workstation-01\",
                  \"spaces\":[{\"space_id\":1,\"name\":\"side2\",\"cwd\":\"/tmp\"}],
                  \"tabs\":[{\"tab_id\":5,\"space_id\":1,\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":20,\"pane_name\":\"Build Watch\"}]}]}"))
              (check "workspace-updated-sets-pane-name"
@@ -216,7 +216,7 @@
              (handle-side2-message
               st
               (json-parse
-               "{\"type\":\"workspace.updated\",\"host\":\"steam-machine1\",
+               "{\"type\":\"workspace.updated\",\"host\":\"workstation-01\",
                  \"spaces\":[{\"space_id\":1,\"name\":\"side2\",\"cwd\":\"/tmp\"}],
                  \"tabs\":[{\"tab_id\":5,\"space_id\":1,\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":20}]}]}"))
              (check "workspace-updated-absent-clears-to-tab-title"
@@ -228,7 +228,7 @@
              (handle-side2-message
               st
               (json-parse
-               "{\"type\":\"workspace.updated\",\"host\":\"steam-machine1\",
+               "{\"type\":\"workspace.updated\",\"host\":\"workstation-01\",
                  \"spaces\":[{\"space_id\":1,\"name\":\"side2\",\"cwd\":\"/tmp\"}],
                  \"tabs\":[{\"tab_id\":5,\"space_id\":1,\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":20,\"pane_name\":\"\"}]}]}"))
              (check "workspace-updated-empty-clears-to-tab-title"
@@ -244,7 +244,7 @@
                            (string= (jget req "type") "terminal.rename")
                            (integerp (jget req "id"))
                            (= (jget req "session_id") 20)
-                           (string= (jget req "host") "steam-machine1")
+                           (string= (jget req "host") "workstation-01")
                            (string= (jget req "name") "Deploy Runner")
                            (string= (agent-pane-name a20) "Deploy Runner")
                            (string= (agent-title a20) "Deploy Runner"))))
@@ -275,14 +275,14 @@
 
              ;; Fleet store routes "host" explicitly
              (let ((fst (make-instance 'side2-store :ws (make-ws-client :connected t) :is-fleet t))
-                   (fa (make-instance 'side2-agent :host "chungus2" :session-id 77 :tab-title "codex" :title "codex")))
+                   (fa (make-instance 'side2-agent :host "worker02" :session-id 77 :tab-title "codex" :title "codex")))
                (setf sent nil)
                (side2-rename-terminal fst fa "GPU Worker")
                (let ((req (and sent (json-parse (first sent)))))
                  (check "rename-req-fleet-host-routing"
                         (and req
                              (string= (jget req "type") "terminal.rename")
-                             (string= (jget req "host") "chungus2")
+                             (string= (jget req "host") "worker02")
                              (= (jget req "session_id") 77)
                              (string= (jget req "name") "GPU Worker")))))
 
@@ -291,14 +291,14 @@
               st
               (json-parse
                "{\"type\":\"response\",\"request\":\"terminal.rename\",\"id\":999,\"ok\":true,
-                 \"result\":{\"host\":\"steam-machine1\",\"session_id\":20,\"name\":\"Confirmed\"}}"))
+                 \"result\":{\"host\":\"workstation-01\",\"session_id\":20,\"name\":\"Confirmed\"}}"))
              (check "uncorrelated rename cannot overwrite newer state"
                     (not (equal (agent-pane-name a20) "Confirmed")))
              (side2-rename-terminal st a20 "Request")
              (handle-side2-message st
                 (jhash "type" "response" "id" (jget (json-parse (first sent)) "id")
                        "request" "terminal.rename" "ok" :true
-                       "result" (jhash "host" "steam-machine1" "session_id" 20 "name" "Confirmed")))
+                       "result" (jhash "host" "workstation-01" "session_id" 20 "name" "Confirmed")))
              (check "rename-response-sync"
                     (and (string= (agent-pane-name a20) "Confirmed")
                          (string= (agent-title a20) "Confirmed")
@@ -374,7 +374,7 @@
                                   (eq (app-prev-room app) :field)
                                   (= (app-docs-topic app) 6)))
   ;; Verify fuzzy matcher + overlay render
-  (check "fuzzy-score-subseq" (and (integerp (fuzzy-score "cdr" "cadrlet agy @steam-machine1"))
+  (check "fuzzy-score-subseq" (and (integerp (fuzzy-score "cdr" "cadrlet agy @workstation-01"))
                                    (null (fuzzy-score "zzz" "cadrlet agy"))))
   (open-fuzzy-picker app)
   (setf (app-fuzzy-query app) "swy")
@@ -420,15 +420,15 @@
     (parse-sy-fleet!
      sy
      (json-parse
-      "{\"hosts\":[{\"id\":\"chungus2\",\"hostname\":\"cachyos-chungus2\",\"platform\":\"linux\",\"architecture\":\"x86_64\",
+      "{\"hosts\":[{\"id\":\"worker02\",\"hostname\":\"cachyos-worker02\",\"platform\":\"linux\",\"architecture\":\"x86_64\",
          \"observation\":{\"freshness\":\"fresh\",\"snapshot\":{\"cpu\":{\"utilization_percent\":12.5,\"load_1m\":0.8},
          \"memory\":{\"total_bytes\":68719476736,\"available_bytes\":34359738368},
          \"gpus\":[{\"driver\":\"amdgpu\",\"busy_percent\":20.0,\"vram_total_bytes\":25769803776,\"vram_used_bytes\":12884901888}]}}}],
-        \"workloads\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"device_id\":\"chungus2\",\"lifecycle\":\"running\",\"health\":\"healthy\",\"backend\":\"podman\",\"purpose\":\"Local LLM server\"}]}"))
+        \"workloads\":[{\"id\":\"ollama\",\"name\":\"Ollama\",\"device_id\":\"worker02\",\"lifecycle\":\"running\",\"health\":\"healthy\",\"backend\":\"podman\",\"purpose\":\"Local LLM server\"}]}"))
     (parse-sy-locks!
      sy
      (json-parse
-      "{\"ledgers\":[{\"device\":\"CHUNGUS2\",\"state\":\"held\",\"current\":{\"owner\":\"swatson\",\"scope\":\"test\"}},{\"device\":\"THOR\",\"state\":\"free\"}]}"))
+      "{\"ledgers\":[{\"device\":\"WORKER02\",\"state\":\"held\",\"current\":{\"owner\":\"swatson\",\"scope\":\"test\"}},{\"device\":\"THOR\",\"state\":\"free\"}]}"))
     (check "sy-parse-hosts" (= (length (sy-store-hosts sy)) 1))
     (check "sy-parse-workloads" (= (length (sy-store-workloads sy)) 1))
     (check "sy-parse-locks" (= (length (sy-store-locks sy)) 2))
@@ -605,12 +605,12 @@
     (handle-key app #\x)
     (check "clear-bell-key" (not (agent-attention (first (store-agents st)))))
     ;; Done-unread indicator: working -> idle transition, Unread section at top of tree, Alt+U jump, clear on F3/attach
-    (let ((a2 (find-agent st "steam-machine1" 102))) ; starts working in demo seed
+    (let ((a2 (find-agent st "workstation-01" 102))) ; starts working in demo seed
       (check "unread-starts-false-when-working" (not (agent-done-unread-p st a2)))
       (parse-agent-from-summary
        st
-       (json-parse "{\"host\":\"steam-machine1\",\"session_id\":102,\"agent\":{\"state\":\"idle\",\"detail\":\"Ready\"}}")
-       "steam-machine1")
+       (json-parse "{\"host\":\"workstation-01\",\"session_id\":102,\"agent\":{\"state\":\"idle\",\"detail\":\"Ready\"}}")
+       "workstation-01")
       (check "unread-set-on-working-to-idle" (agent-done-unread-p st a2))
       (check "unread-agents-api" (member a2 (unread-agents)))
       (let ((tnodes (build-desk-tree app)))
@@ -625,7 +625,7 @@
     ;; SS3 arrow decoding
     (check "decode-ss3-arrows" (equal (decode-key-bytes #(27 79 66 27 79 65)) '(:down :up)))
     ;; Exited/dead tombstones hidden by default, toggled with [e]
-    (let ((dead (make-instance 'side2-agent :host "steam-machine1" :session-id 999 :space-id 1 :tab-id 11
+    (let ((dead (make-instance 'side2-agent :host "workstation-01" :session-id 999 :space-id 1 :tab-id 11
                                :space-name "lilac-os" :tab-title "dead-tab" :alive nil :state "exited")))
       (push dead (store-agents st))
       (setf (app-desk-show-exited app) nil)
@@ -1122,12 +1122,12 @@
   ;; v2 welcome with decimal-string uint64 IDs, epoch & cursor
   (handle-side2-raw-message
    st-v2
-   (format nil "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"peer_id\":\"steam-machine1\",\"daemon_id\":\"77\",\"epoch\":\"4\",\"cursor\":\"100\",
+   (format nil "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"peer_id\":\"workstation-01\",\"daemon_id\":\"77\",\"epoch\":\"4\",\"cursor\":\"100\",
      \"spaces\":[{\"space_id\":\"10\",\"name\":\"lilac\",\"cwd\":\"/src\"}],
      \"tabs\":[{\"tab_id\":\"20\",\"space_id\":\"10\",\"title\":\"claude\",\"panes\":[{\"kind\":\"terminal\",\"session_id\":\"~D\",\"pane_name\":\"Main\"}]}],
      \"terminals\":[{\"session_id\":\"~D\",\"space_id\":\"10\",\"tab_id\":\"20\",\"cols\":120,\"rows\":35,\"alive\":true,\"harness\":\"claude\",\"agent\":{\"state\":\"working\",\"detail\":\"building\"}}],
      \"questions\":[]}" big-sid big-sid))
-  (let ((a (find-agent st-v2 "steam-machine1" big-sid)))
+  (let ((a (find-agent st-v2 "workstation-01" big-sid)))
     (check "v2-welcome-lossless-u64-agent"
            (and a (= (agent-session-id a) big-sid)
                 (string= (agent-space-name a) "lilac")
@@ -1138,32 +1138,32 @@
     (handle-side2-raw-message
      st-v2
      "{\"type\":\"event\",\"event\":\"terminal.created\",\"epoch\":\"4\",\"cursor\":\"101\",
-       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"501\",\"space_id\":\"10\",\"cols\":80,\"rows\":24,\"alive\":true,\"harness\":\"codex\",\"title\":\"codex\"}}")
-    (let ((a501 (find-agent st-v2 "steam-machine1" 501)))
+       \"data\":{\"peer_id\":\"workstation-01\",\"session_id\":\"501\",\"space_id\":\"10\",\"cols\":80,\"rows\":24,\"alive\":true,\"harness\":\"codex\",\"title\":\"codex\"}}")
+    (let ((a501 (find-agent st-v2 "workstation-01" 501)))
       (check "v2-lifecycle-created" (and a501 (agent-alive a501) (string= (agent-harness a501) "codex"))))
     (handle-side2-raw-message
      st-v2
      "{\"type\":\"event\",\"event\":\"terminal.detached\",\"epoch\":\"4\",\"cursor\":\"102\",
-       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"501\"}}")
+       \"data\":{\"peer_id\":\"workstation-01\",\"session_id\":\"501\"}}")
     (check "v2-lifecycle-detached-retained"
-           (let ((s501 (cl-side2:fleet-find-session (cl-side2:client-fleet cl-v2) 501 :peer-id "steam-machine1")))
-             (and (find-agent st-v2 "steam-machine1" 501)
+           (let ((s501 (cl-side2:fleet-find-session (cl-side2:client-fleet cl-v2) 501 :peer-id "workstation-01")))
+             (and (find-agent st-v2 "workstation-01" 501)
                   s501 (eq (cl-side2:session-lifecycle s501) :detached))))
     (handle-side2-raw-message
      st-v2
      "{\"type\":\"event\",\"event\":\"terminal.exited\",\"epoch\":\"4\",\"cursor\":\"103\",
-       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"501\",\"exit_status\":0}}")
-    (let ((a501 (find-agent st-v2 "steam-machine1" 501)))
+       \"data\":{\"peer_id\":\"workstation-01\",\"session_id\":\"501\",\"exit_status\":0}}")
+    (let ((a501 (find-agent st-v2 "workstation-01" 501)))
       (check "v2-lifecycle-exited-retained"
              (and a501 (not (agent-alive a501)) (string= (agent-state a501) "exited") (= (agent-exit-status a501) 0))))
     (handle-side2-raw-message
      st-v2
      "{\"type\":\"event\",\"event\":\"terminal.removed\",\"epoch\":\"4\",\"cursor\":\"104\",
-       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"501\"}}")
+       \"data\":{\"peer_id\":\"workstation-01\",\"session_id\":\"501\"}}")
     (check "v2-lifecycle-removed-tombstoned"
-           (and (null (find-agent st-v2 "steam-machine1" 501))
+           (and (null (find-agent st-v2 "workstation-01" 501))
                 (not (null (cl-side2:fleet-find-session (cl-side2:client-fleet cl-v2) 501
-                                                        :peer-id "steam-machine1" :include-removed t)))))
+                                                        :peer-id "workstation-01" :include-removed t)))))
     ;; v2 S2F2 binary terminal frame -> direct zero-churn agent-v2-grid (no agent-screen-rows churn)
     (let ((s2f2 (cl-side2:encode-s2f2-frame
                  :snapshot t :cols 40 :rows 6 :cursor-x 5 :cursor-y 1 :cursor-visible t
@@ -1185,7 +1185,7 @@
     (handle-side2-raw-message
      st-v2
      (format nil "{\"type\":\"event\",\"event\":\"transcript.entries\",\"epoch\":\"4\",\"cursor\":\"105\",
-       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"10\",
+       \"data\":{\"peer_id\":\"workstation-01\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"10\",
          \"entries\":[{\"uid\":\"u1\",\"display_pos\":0,\"rev\":1,\"role\":\"user\",\"text\":\"Run checks\"},
                       {\"uid\":\"t1\",\"display_pos\":1,\"rev\":1,\"role\":\"tool\",\"kind\":\"tool\",\"tool_name\":\"bash\",\"status\":\"running\",\"detail\":\"make test\"}]}}"
              big-sid))
@@ -1198,13 +1198,13 @@
     (handle-side2-raw-message
      st-v2
      (format nil "{\"type\":\"event\",\"event\":\"transcript.entries\",\"epoch\":\"4\",\"cursor\":\"106\",
-       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"11\",
+       \"data\":{\"peer_id\":\"workstation-01\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"11\",
          \"entries\":[{\"uid\":\"t1\",\"display_pos\":1,\"rev\":2,\"role\":\"tool\",\"kind\":\"tool\",\"tool_name\":\"bash\",\"status\":\"complete\",\"detail\":\"256 passed\"}]}}"
              big-sid))
     (handle-side2-raw-message
      st-v2
      (format nil "{\"type\":\"event\",\"event\":\"transcript.entries\",\"epoch\":\"4\",\"cursor\":\"107\",
-       \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"12\",
+       \"data\":{\"peer_id\":\"workstation-01\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"12\",
          \"entries\":[{\"uid\":\"t1\",\"display_pos\":1,\"rev\":1,\"role\":\"tool\",\"kind\":\"tool\",\"tool_name\":\"bash\",\"status\":\"running\",\"detail\":\"stale\"}]}}"
              big-sid))
     (check "v2-transcript-fold-preserved" (transcript-turn-open (second (agent-tx-turns a))))
@@ -1214,13 +1214,13 @@
                 (string= (transcript-turn-detail (second (agent-tx-turns a))) "256 passed")))
     ;; v2 CRUD request wire format: decimal-string IDs + non-idempotent disconnect safety
     (cl-side2:mock-transport-clear-sent tr-v2)
-    (send-space-create st-v2 "steam-machine1" "NewSpace" :cwd "/tmp" :template "claude")
-    (send-tab-create st-v2 10 "shell" :host "steam-machine1" :title "Work")
-    (side2-rename-space st-v2 "steam-machine1" 10 "RenamedSpace")
-    (side2-rename-tab st-v2 "steam-machine1" 20 "RenamedTab")
+    (send-space-create st-v2 "workstation-01" "NewSpace" :cwd "/tmp" :template "claude")
+    (send-tab-create st-v2 10 "shell" :host "workstation-01" :title "Work")
+    (side2-rename-space st-v2 "workstation-01" 10 "RenamedSpace")
+    (side2-rename-tab st-v2 "workstation-01" 20 "RenamedTab")
     (send-terminal-close st-v2 a)
-    (send-tab-close st-v2 "steam-machine1" 20)
-    (send-space-delete st-v2 "steam-machine1" 10)
+    (send-tab-close st-v2 "workstation-01" 20)
+    (send-space-delete st-v2 "workstation-01" 10)
     (let* ((sent-msgs (mapcar (lambda (p) (json-parse (cdr p)))
                               (cl-side2:mock-transport-sent-messages tr-v2)))
            (m-sc (first sent-msgs))
@@ -1487,7 +1487,7 @@
   ;; Flat "shells" tab with 2 shells + legacy "panes" tab with is_split skipped
   (handle-side2-raw-message
    st
-   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"peer_id\":\"steam-machine1\",\"daemon_id\":\"42\",\"epoch\":\"1\",\"cursor\":\"10\",
+   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"peer_id\":\"workstation-01\",\"daemon_id\":\"42\",\"epoch\":\"1\",\"cursor\":\"10\",
      \"spaces\":[{\"space_id\":\"1\",\"name\":\"mesh\",\"cwd\":\"/src\"}],
      \"tabs\":[{\"tab_id\":\"10\",\"space_id\":\"1\",\"title\":\"dev\",\"active_shell_index\":0,\"active_session_id\":\"1001\",
                 \"shells\":[{\"kind\":\"terminal\",\"session_id\":\"1001\",\"name\":\"main\",\"harness\":\"claude\"},
@@ -1500,17 +1500,17 @@
                     {\"session_id\":\"1003\",\"space_id\":\"1\",\"tab_id\":\"11\",\"cols\":120,\"rows\":27,\"alive\":true,\"harness\":\"codex\"}],
      \"questions\":[{\"prompt_id\":\"7\",\"prompt_epoch\":\"2\",\"session_id\":\"1001\",\"question\":\"Deploy?\",\"options\":[\"Yes\",\"No\"]}]}")
   (sync-globals app)
-  (let ((a1 (find-agent st "steam-machine1" 1001))
-        (a2 (find-agent st "steam-machine1" 1002))
-        (a3 (find-agent st "steam-machine1" 1003)))
+  (let ((a1 (find-agent st "workstation-01" 1001))
+        (a2 (find-agent st "workstation-01" 1002))
+        (a3 (find-agent st "workstation-01" 1003)))
     (check "flat-shells-parsed-both-formats"
            (and a1 a2 a3
                 (string= (agent-pane-name a1) "main")
                 (string= (agent-pane-name a2) "logs")
                 (string= (agent-pane-name a3) "leaf")
-                (= (length (tab-shells-for st "steam-machine1" 10)) 2)
-                (= (length (tab-shells-for st "steam-machine1" 11)) 1)
-                (= (tab-active-session-id-for st "steam-machine1" 10) 1001)))
+                (= (length (tab-shells-for st "workstation-01" 10)) 2)
+                (= (length (tab-shells-for st "workstation-01" 11)) 1)
+                (= (tab-active-session-id-for st "workstation-01" 10) 1001)))
     ;; F1 Desk [s] opens Create dialog in :shell mode targeting tab 10; Enter submits tab.add_shell!
     (setf (app-room app) :desk (app-desk-view app) :tree)
     (select-agent app a1)
@@ -1890,11 +1890,11 @@
   (cl-side2:client-poll cl 10)
   (handle-side2-raw-message
    st
-   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"host\":\"steam-machine1\",\"epoch\":\"1\",\"cursor\":\"1\",
-     \"hosts\":[{\"host\":\"steam-machine1\",\"status\":\"connected\"}],
+   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"host\":\"workstation-01\",\"epoch\":\"1\",\"cursor\":\"1\",
+     \"hosts\":[{\"host\":\"workstation-01\",\"status\":\"connected\"}],
      \"spaces\":[],\"tabs\":[],
      \"terminals\":[{\"session_id\":\"42\",\"title\":\"bench\",\"harness\":\"claude\",\"state\":\"working\",\"alive\":true}]}")
-  (let* ((a (find-agent st "steam-machine1" 42))
+  (let* ((a (find-agent st "workstation-01" 42))
          (frame (cl-side2:encode-s2f2-frame
                  :snapshot nil :cols 128 :rows 34 :cursor-x 12 :cursor-y 3 :cursor-visible t
                  :session-id 42 :generation 50
@@ -1958,42 +1958,42 @@
   (cl-side2:mock-transport-inject-open tr cl-side2:+ws-subprotocol-v2+)
   (cl-side2:client-poll cl 10)
   (cl-side2:mock-transport-clear-sent tr)
-  ;; Welcome lists steam-machine1 (connected), chungus2 (connected), and dead-box (offline)
+  ;; Welcome lists workstation-01 (connected), worker02 (connected), and dead-box (offline)
   (handle-side2-raw-message
    st
-   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"host\":\"steam-machine1\",\"epoch\":\"1\",\"cursor\":\"1\",
-     \"hosts\":[{\"host\":\"steam-machine1\",\"status\":\"connected\"},
-                {\"host\":\"chungus2\",\"status\":\"connected\"},
+   "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"host\":\"workstation-01\",\"epoch\":\"1\",\"cursor\":\"1\",
+     \"hosts\":[{\"host\":\"workstation-01\",\"status\":\"connected\"},
+                {\"host\":\"worker02\",\"status\":\"connected\"},
                 {\"host\":\"dead-box\",\"status\":\"offline\"}],
      \"spaces\":[{\"space_id\":\"10\",\"name\":\"local-sp\"}],
      \"tabs\":[{\"tab_id\":\"100\",\"space_id\":\"10\",\"title\":\"local-tab\"}],
      \"terminals\":[{\"session_id\":\"1\",\"space_id\":\"10\",\"tab_id\":\"100\",\"title\":\"local-sh\",\"alive\":true}]}")
   (check "multihost-v2-is-fleet" (not (null (store-is-fleet st))))
-  ;; Verify welcome automatically fanned out workspace.get + terminal.list for steam-machine1 AND chungus2 (not dead-box)
+  ;; Verify welcome automatically fanned out workspace.get + terminal.list for workstation-01 AND worker02 (not dead-box)
   (let* ((sent (mapcar (lambda (p) (json-parse (cdr p))) (cl-side2:mock-transport-sent-messages tr)))
          (find-req (lambda (mtype host)
                      (find-if (lambda (m) (and (string= (jget m "type" "") mtype)
                                                (string= (jget m "host" "") host)))
                               sent)))
-         (ws-local (funcall find-req "workspace.get" "steam-machine1"))
-         (tl-local (funcall find-req "terminal.list" "steam-machine1"))
-         (ws-rem   (funcall find-req "workspace.get" "chungus2"))
-         (tl-rem   (funcall find-req "terminal.list" "chungus2"))
+         (ws-local (funcall find-req "workspace.get" "workstation-01"))
+         (tl-local (funcall find-req "terminal.list" "workstation-01"))
+         (ws-rem   (funcall find-req "workspace.get" "worker02"))
+         (tl-rem   (funcall find-req "terminal.list" "worker02"))
          (ws-dead  (funcall find-req "workspace.get" "dead-box")))
     (check "multihost-v2-welcome-fanout"
            (and ws-local tl-local ws-rem tl-rem (null ws-dead)
-                (funcall find-req "prompt.list" "steam-machine1")
-                (funcall find-req "prompt.list" "chungus2")
+                (funcall find-req "prompt.list" "workstation-01")
+                (funcall find-req "prompt.list" "worker02")
                 (not (funcall find-req "prompt.list" "dead-box"))))
     (handle-side2-message
      st (jhash "type" "response" "ok" :true
-               "id" (jget (funcall find-req "prompt.list" "chungus2") "id")
+               "id" (jget (funcall find-req "prompt.list" "worker02") "id")
                "payload" (jhash "prompts"
                                 (vector (jhash "prompt_id" "4" "prompt_epoch" "99"
                                                "session_id" "1" "question" "Proceed?"
                                                "options" #("Yes" "No"))))))
     (check "prompt-list-visible-before-terminal-list"
-           (equal '("chungus2" 1 4 99) (question-key (first (store-questions st)))))
+           (equal '("worker02" 1 4 99) (question-key (first (store-questions st)))))
     ;; Deliver responses for BOTH hosts (without "host" in payload -> pending peer-id attributes cleanly!)
     (handle-side2-raw-message
      st
@@ -2011,8 +2011,8 @@
      (format nil "{\"type\":\"response\",\"id\":~S,\"request\":\"terminal.list\",\"ok\":true,
                    \"payload\":{\"terminals\":[{\"session_id\":\"1\",\"space_id\":\"10\",\"tab_id\":\"100\",\"title\":\"local-sh\",\"harness\":\"codex\",\"alive\":true}]}}"
              (jget tl-local "id")))
-    (let ((a-local (find-agent st "steam-machine1" 1))
-          (a-rem   (find-agent st "chungus2" 1)))
+    (let ((a-local (find-agent st "workstation-01" 1))
+          (a-rem   (find-agent st "worker02" 1)))
       (check "multihost-v2-both-agents-coexist"
              (and a-local a-rem
                   (= (length (store-agents st)) 2)
@@ -2020,7 +2020,7 @@
                   (string= (agent-space-name a-rem) "gpu-sp")
                   (string= (agent-title a-local) "local-sh")
                   (string= (agent-title a-rem) "gpu-sh")))
-      ;; Verify all terminal/tab RPCs for remote chungus2 agent include "host":"chungus2"
+      ;; Verify all terminal/tab RPCs for remote worker02 agent include "host":"worker02"
       (cl-side2:mock-transport-clear-sent tr)
       (setf (store-sizing-policy st) "follow-active")
       (send-terminal-attach st a-rem 120 32 "follow-active")
@@ -2029,22 +2029,22 @@
       (send-terminal-resize st a-rem 120 32)
       (send-terminal-scrollback st a-rem 0 50 nil)
       (send-terminal-clear-flags st a-rem)
-      (send-tab-add-shell st 200 :host "chungus2" :name "sh2")
-      (send-tab-select-shell st 200 :host "chungus2" :session-id 1)
+      (send-tab-add-shell st 200 :host "worker02" :name "sh2")
+      (send-tab-select-shell st 200 :host "worker02" :session-id 1)
       (send-terminal-detach st a-rem)
       (let ((rpcs (mapcar (lambda (p) (json-parse (cdr p))) (cl-side2:mock-transport-sent-messages tr))))
         (check "multihost-v2-all-rpcs-carry-host"
                (and (= (length rpcs) 9)
-                    (every (lambda (m) (string= (jget m "host" "") "chungus2")) rpcs))))
-      ;; Re-attach chungus2 sid=1 and verify S2F2 binary frame routes to chungus2, NOT steam-machine1
+                    (every (lambda (m) (string= (jget m "host" "") "worker02")) rpcs))))
+      ;; Re-attach worker02 sid=1 and verify S2F2 binary frame routes to worker02, NOT workstation-01
       (send-terminal-attach st a-rem 80 24 "desktop-primary")
       (let ((bin (cl-side2:encode-s2f2-frame
                   :snapshot t :cols 40 :rows 4 :session-id 1 :generation 11
-                  :dirty-rows (list (cons 0 (list (list :text "CHUNGUS2-GPU")))))))
+                  :dirty-rows (list (cons 0 (list (list :text "WORKER02-GPU")))))))
         (handle-side2-binary-frame st bin)
-        (check "multihost-v2-sid1-binary-routes-to-chungus2"
+        (check "multihost-v2-sid1-binary-routes-to-worker02"
                (and (agent-v2-grid a-rem)
-                    (string= (cl-side2:grid-row-text (agent-v2-grid a-rem) 0) "CHUNGUS2-GPU")
+                    (string= (cl-side2:grid-row-text (agent-v2-grid a-rem) 0) "WORKER02-GPU")
                     (null (agent-v2-grid a-local)))))
       ;; fleet.updated adding pop-os triggers fan-out including pop-os
       (cl-side2:mock-transport-clear-sent tr)
@@ -2067,10 +2067,10 @@
       (let ((r-sent (mapcar (lambda (p) (json-parse (cdr p))) (cl-side2:mock-transport-sent-messages tr))))
         (check "multihost-v2-desk-r-fanout"
                (and (find-if (lambda (m) (and (string= (jget m "type" "") "terminal.list")
-                                              (string= (jget m "host" "") "steam-machine1")))
+                                              (string= (jget m "host" "") "workstation-01")))
                              r-sent)
                     (find-if (lambda (m) (and (string= (jget m "type" "") "terminal.list")
-                                              (string= (jget m "host" "") "chungus2")))
+                                              (string= (jget m "host" "") "worker02")))
                              r-sent)
                     (find-if (lambda (m) (and (string= (jget m "type" "") "terminal.list")
                                               (string= (jget m "host" "") "pop-os")))
@@ -2234,31 +2234,31 @@
         (f-vec (ws-encode-frame cl-side2:+ws-opcode-ping+ #() :mask t)))
     (check "ping-encode-nil-valid" (and (typep f-nil '(array (unsigned-byte 8) (*))) (= (length f-nil) 6)))
     (check "ping-encode-empty-vec-valid" (and (typep f-vec '(array (unsigned-byte 8) (*))) (= (length f-vec) 6))))
-  ;; 2) Reconnect while in :terminal on remote peer ("chungus2" . 1)
+  ;; 2) Reconnect while in :terminal on remote peer ("worker02" . 1)
   (cl-side2:client-connect (store-client st))
   (cl-side2:client-poll (store-client st) 10)
   (setf (app-room app) :terminal
-        (app-selected-key app) '("chungus2" . 1)
+        (app-selected-key app) '("worker02" . 1)
         (app-reattach-on-welcome app) t)
-  ;; Welcome arrives with ONLY steam-machine1 sessions (remote peers arrive asynchronously)
+  ;; Welcome arrives with ONLY workstation-01 sessions (remote peers arrive asynchronously)
   (let ((welcome-json
           (json-stringify
            (jhash "type" "welcome"
                   "protocol" "side2.v2"
-                  "peer_id" "steam-machine1"
+                  "peer_id" "workstation-01"
                   "daemon_id" "1"
                   "epoch" "1"
                   "cursor" "10"
-                  "hosts" (vector (jhash "id" "steam-machine1" "state" "connected")
-                                  (jhash "id" "chungus2" "state" "connected"))
+                  "hosts" (vector (jhash "id" "workstation-01" "state" "connected")
+                                  (jhash "id" "worker02" "state" "connected"))
                   "workspace" (jhash "spaces" (vector) "tabs" (vector))
                   "terminals" (vector (jhash "session_id" "112" "title" "side2-main2" "alive" :true))))))
     (multiple-value-bind (ev-kind err-p) (handle-side2-raw-message st welcome-json)
       (declare (ignore err-p))
       (handle-side2-post-message! app ev-kind)))
-  ;; Must NOT clobber selected-key to ("steam-machine1" . 112) or attach/send input to 112!
+  ;; Must NOT clobber selected-key to ("workstation-01" . 112) or attach/send input to 112!
   (check "reconnect-keeps-remote-selected-key"
-         (equal (app-selected-key app) '("chungus2" . 1)))
+         (equal (app-selected-key app) '("worker02" . 1)))
   (check "reconnect-current-agent-nil-while-awaiting-remote"
          (null (current-agent app)))
   (check "reconnect-keeps-reattach-armed"
@@ -2274,38 +2274,38 @@
     (forward-key-to-side2 app #\x)
     (check "reconnect-no-misrouted-key-to-local-112"
            (null (cl-side2:mock-transport-pop-sent tr)))
-    ;; Find the terminal.list request ID sent for chungus2 and inject its reply
+    ;; Find the terminal.list request ID sent for worker02 and inject its reply
     (let* ((chungus-tl (find-if (lambda (m)
                                   (and (string= (or (jget m "type") "") "terminal.list")
-                                       (string= (or (jget m "host") "") "chungus2")))
+                                       (string= (or (jget m "host") "") "worker02")))
                                 sent-before-remote))
            (tl-id (and chungus-tl (jget chungus-tl "id"))))
-      (check "reconnect-fanned-out-chungus2-term-list" (not (null tl-id)))
+      (check "reconnect-fanned-out-worker02-term-list" (not (null tl-id)))
       (let ((reply-json
               (json-stringify
                (jhash "type" "response"
                       "id" tl-id
                       "ok" :true
-                      "payload" (jhash "host" "chungus2"
+                      "payload" (jhash "host" "worker02"
                                        "terminals" (vector (jhash "session_id" "1"
-                                                                  "host" "chungus2"
+                                                                  "host" "worker02"
                                                                   "title" "switchyard1"
                                                                   "alive" :true)))))))
         (multiple-value-bind (ev-kind err-p) (handle-side2-raw-message st reply-json)
           (declare (ignore err-p))
           (handle-side2-post-message! app ev-kind)))
-      ;; Now current-agent resolves to ("chungus2" . 1) and terminal.attach was sent for chungus2 #1!
+      ;; Now current-agent resolves to ("worker02" . 1) and terminal.attach was sent for worker02 #1!
       (check "reconnect-restored-remote-current-agent"
              (and (current-agent app)
-                  (equal (agent-key (current-agent app)) '("chungus2" . 1))))
+                  (equal (agent-key (current-agent app)) '("worker02" . 1))))
       (check "reconnect-cleared-reattach-flag"
              (null (app-reattach-on-welcome app)))
       (let* ((att-item (cl-side2:mock-transport-pop-sent tr))
              (att-msg (and att-item (json-parse (cdr att-item)))))
-        (check "reconnect-attached-to-chungus2-sid1"
+        (check "reconnect-attached-to-worker02-sid1"
                (and (hash-table-p att-msg)
                     (string= (or (jget att-msg "type") "") "terminal.attach")
-                    (string= (or (jget att-msg "host") "") "chungus2")
+                    (string= (or (jget att-msg "host") "") "worker02")
                     (string= (or (jget att-msg "session_id") "") "1")))))))
 
 ;; Batch keyboard and mouse events before a repaint. Both peers have prompt 9.
@@ -2317,7 +2317,7 @@
     (cl-side2:transport-connect tr)
     (setf (cl-side2:client-connected-p (store-client st)) (not (eq mode :offline)))
     (seed-demo-store st)
-    (push (make-instance 'side2-question :host "chungus2" :session-id 201
+    (push (make-instance 'side2-question :host "worker02" :session-id 201
                           :prompt-id 9 :prompt-epoch 14 :options '("Yes" "No"))
           (store-questions st))
     (select-agent app (first (store-agents st)))
@@ -2330,14 +2330,14 @@
       (check "answer-option-painted" box)
       (case mode
         (:replaced (incf (question-prompt-epoch (second (store-questions st)))))
-        (:hidden (setf (app-desk-cursor-key app) (desk-host-key "steam-machine1"))))
+        (:hidden (setf (app-desk-cursor-key app) (desk-host-key "workstation-01"))))
       (handle-key app key)
       (handle-key app key)
       (let ((sent (cl-side2:mock-transport-sent-messages tr)))
         (check (format nil "prompt-bound-to-rendered-option-~A" mode)
                (if (member mode '(:keys :clicks))
                    (and (= 1 (length sent))
-                        (equal "steam-machine1" (jget (json-parse (cdar sent)) "host"))
+                        (equal "workstation-01" (jget (json-parse (cdar sent)) "host"))
                         (= 1 (length (store-questions st))))
                    (and (null sent) (= 2 (length (store-questions st))))))))
     (when (eq mode :keys)

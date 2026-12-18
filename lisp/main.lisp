@@ -64,7 +64,7 @@
   (format t "  --theme NAME       Initial theme: amber | matrix | paper | slate (default: amber)~%")
   (format t "  --config PATH      Config plist file (default: ~~/.config/cadrlet/config.lisp;~%")
   (format t "                     also reads optional ~~/.config/cadrlet/side2.conf)~%")
-  (format t "  --sy-url URL       Switchyard HTTPS URL (e.g. https://cachyos-chungus2.tail1bffd0.ts.net:8712)~%")
+  (format t "  --sy-url URL       Switchyard HTTPS URL (e.g. https://scheduler.example.org:8712)~%")
   (format t "  --sy-token PATH    Switchyard bearer token file~%")
   (format t "  --sy-ca PATH       Switchyard local CA cert PEM file~%")
   (format t "  --greeter          Run PAM-backed greetd login screen ($GREETD_SOCK)~%")

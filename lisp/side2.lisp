@@ -1481,12 +1481,12 @@ Falls back to single-host refresh in :v1 mode."
 ;;; ============================================================================
 
 (defun seed-demo-store (store)
-  (setf (store-server-host store) "steam-machine1"
+  (setf (store-server-host store) "workstation-01"
         (store-hosts store)
-        (list (make-instance 'side2-host :id "steam-machine1" :url "wss://side2.example.org:8782/v1" :status "online")
-              (make-instance 'side2-host :id "chungus2"       :url "wss://peer.example.org:8782/v1"  :status "online")))
+        (list (make-instance 'side2-host :id "workstation-01" :url "wss://side2.example.org:8782/v1" :status "online")
+              (make-instance 'side2-host :id "worker02"       :url "wss://peer.example.org:8782/v1"  :status "online")))
   (let ((a1 (make-instance 'side2-agent
-                           :host "steam-machine1" :session-id 101 :space-id 1 :tab-id 11 :space-name "lilac-os"
+                           :host "workstation-01" :session-id 101 :space-id 1 :tab-id 11 :space-name "lilac-os"
                            :title "claude" :tab-title "claude" :harness "claude" :state "blocked" :attention t
                            :cols 160 :rows 48
                            :tx-turns (list
@@ -1494,22 +1494,22 @@ Falls back to single-host refresh in :v1 mode."
                                       (make-transcript-turn :role "TOOL" :summary "make test-unit -> 430/430 PASS (1.84s)" :detail "All unit tests and LDD_MISSING=0 checks green.")
                                       (make-transcript-turn :role "ASST" :summary "All checks green. Ready for serial smoke or full hardware USB image?"))))
         (a2 (make-instance 'side2-agent
-                           :host "steam-machine1" :session-id 102 :space-id 2 :tab-id 12 :space-name "cadrlet"
+                           :host "workstation-01" :session-id 102 :space-id 2 :tab-id 12 :space-name "cadrlet"
                            :title "agy" :tab-title "agy" :harness "agy" :state "working" :cols 128 :rows 37
                            :tx-turns (list
                                       (make-transcript-turn :role "ASST" :summary "Running cl-side2 pure-CL client on Alpine x86."))))
         (a3 (make-instance 'side2-agent
-                           :host "chungus2" :session-id 201 :space-id 3 :tab-id 21 :space-name "switchyard"
+                           :host "worker02" :session-id 201 :space-id 3 :tab-id 21 :space-name "switchyard"
                            :title "codex" :tab-title "codex" :harness "codex" :state "idle" :cols 140 :rows 40)))
-    (setf (gethash '("steam-machine1" . 1) (store-spaces store))
-          (make-instance 'side2-space :host "steam-machine1" :space-id 1 :name "lilac-os" :cwd "~/Repos/lilac/lilac-os")
-          (gethash '("steam-machine1" . 2) (store-spaces store))
-          (make-instance 'side2-space :host "steam-machine1" :space-id 2 :name "cadrlet" :cwd "~/Repos/lilac/cadrlet")
-          (gethash '("chungus2" . 3) (store-spaces store))
-          (make-instance 'side2-space :host "chungus2" :space-id 3 :name "switchyard" :cwd "~/Repos/switchyard-public"))
+    (setf (gethash '("workstation-01" . 1) (store-spaces store))
+          (make-instance 'side2-space :host "workstation-01" :space-id 1 :name "lilac-os" :cwd "~/Repos/lilac/lilac-os")
+          (gethash '("workstation-01" . 2) (store-spaces store))
+          (make-instance 'side2-space :host "workstation-01" :space-id 2 :name "cadrlet" :cwd "~/Repos/lilac/cadrlet")
+          (gethash '("worker02" . 3) (store-spaces store))
+          (make-instance 'side2-space :host "worker02" :space-id 3 :name "switchyard" :cwd "~/Repos/switchyard-public"))
     (setf (agent-screen-rows a1)
           (vector
-           (list (jhash "t" "╭─ claude @ steam-machine1 :: ~/Repos/lilac/lilac-os (main)" "fg" 8))
+           (list (jhash "t" "╭─ claude @ workstation-01 :: ~/Repos/lilac/lilac-os (main)" "fg" 8))
            nil
            (list (jhash "t" "● Bash(make test-unit)" "fg" 6))
            (list (jhash "t" "  ⎿  430/430 unit tests PASSED · LDD_MISSING=0" "fg" 2))
@@ -1518,7 +1518,7 @@ Falls back to single-host refresh in :v1 mode."
     (setf (store-agents store) (list a1 a2 a3)
           (store-questions store)
           (list (make-instance 'side2-question
-                               :host "steam-machine1" :prompt-id 9 :prompt-epoch 14 :session-id 101
+                               :host "workstation-01" :prompt-id 9 :prompt-epoch 14 :session-id 101
                                :text "Ready to run smoke-qemu-serial first or build full image/hardware?"
                                :options (list "Run smoke-qemu-serial first (Recommended)"
                                               "Build full image/hardware right now"
