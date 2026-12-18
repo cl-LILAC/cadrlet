@@ -95,6 +95,8 @@
    (offline-p :initform nil :accessor app-offline-p)
    (note-undo-stack    :initform nil     :accessor app-note-undo-stack)
    ;; F6 Field hardware + serial
+   (wifi-backend :initarg :wifi-backend :initform nil :accessor app-wifi-backend)
+   (wifi :initform nil :accessor app-wifi)
    (hw               :initform (make-hw-snapshot) :accessor app-hw)
    (last-hw-ms       :initform 0     :accessor app-last-hw-ms)
    (last-wall-sec    :initform (get-universal-time) :accessor app-last-wall-sec)
@@ -225,6 +227,8 @@
 
 (declaim (ftype (function (t) t) attempt-connect toggle-sizing write-notebook render-screensaver
                                  render-app-to-grid snapshot-grid-cells)
+         (ftype (function (t) *) open-wifi close-wifi render-wifi)
+         (ftype (function (t t) *) handle-wifi-key)
          (ftype (function (t &optional t) *) save-notebook)
          (ftype (function (t t &key (:remember-return t)) t) switch-room)
          (ftype (function (t) string) braille-spinner-char)
@@ -3329,7 +3333,9 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
          (hw (app-hw app))
          (split (min 50 (floor cols 2))))
     (grid-vline g split 1 (1- rows) rule bg)
-    (grid-put g 1 2 "HARDWARE & SYSTEM" cyan bg +attr-bold+)
+    (grid-put g 1 2 "HARDWARE & SYSTEM" cyan bg +attr-bold+ (- split 13))
+    (grid-put g 1 (- split 11) "[w] Wi-Fi" amber bg +attr-bold+)
+    (add-hitbox! app 1 (- split 11) (1- split) :wifi)
     (grid-hline g 2 1 (1- split) rule bg)
     (let ((y 4))
       (grid-put g y 2 (format nil "Load:      ~A   Temp: ~A~A~A"
@@ -3566,7 +3572,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           "  F3         Log / Transcript (128-col reflowed transcript.tail reader)"
           "  F4         Glish & Lisp Listener (embedded POSIX+Lisp shell, REPL & Inspector)"
           "  F5         Notebook (direct Switchyard SilverBullet Notes + local scratchpad)"
-          "  F6         HW / Field (power profiles, backlight, pointer, AI quotas, serial)"
+          "  F6         HW / Field (Wi-Fi, power, backlight, pointer, AI quotas, serial)"
           "  F7         Docs (this built-in manual; press ? anywhere for context help)"
           "  F8         Toggle terminal sizing: desktop-primary <-> follow-active"
           "  F9         Cycle themes: Amber -> Matrix -> Paper -> Slate (RGB crossfade)"
@@ -3714,6 +3720,9 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           ""
           "F6 HW (Hardware Sensors, Controls, AI Quotas & USB-Serial Console):"
           "  All controls on the left pane are both keyboard-driven AND clickable:"
+          "  w              Wi-Fi · Tab adapter · r rescan · j/k or arrows select"
+          "                 Enter connect · d disconnect · x/Del forget with confirmation"
+          "                 Ctrl+U clear passphrase · Esc cancel or close"
           "  1 / 2 / 3 / p  Power profile: 1:COOL (800MHz+SHE), 2:BAL, 3:TURBO, [p] cycle"
           "  - / +  (or [ / ])  Dim / brighten Eee PC backlight 10% (or click bar)"
           "  < / >  (or , / .)  Touchpad/mouse speed 0.30x-8.00x (live via cage shim)"
@@ -4865,7 +4874,9 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           (when (app-dialog-mode app)
             (render-desk-dialog app))
           (when (app-fuzzy-open app)
-            (render-fuzzy-overlay app))))))
+            (render-fuzzy-overlay app))
+          (when (app-wifi app)
+            (render-wifi app))))))
 
 (defun render-app (app)
   (render-app-to-grid app)
@@ -5238,6 +5249,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ;; Clicking F2 TERM row 1 while scrolled back snaps to live
          (when (and (eq (app-room app) :terminal) (= y 1))
            (terminal-scroll-view app 0 :to-tail t)))
+        ((eq hit :wifi) (open-wifi app))
         ((eq hit :whisper)
          (cond
            ((and (app-prev-room app) (member (app-room app) '(:desk :docs)))
@@ -5339,6 +5351,10 @@ on primary-screen sessions (agy, claude, codex, bash)."
     (return-from handle-key))
   (when (app-tty-active app)
     (setf (app-last-input-ms app) (monotonic-ms)))
+
+  ;; Wi-Fi owns all input, including paste, mouse and global shortcuts.
+  (when (app-wifi app)
+    (return-from handle-key (handle-wifi-key app key)))
 
   ;; 0a. SGR-1006 Mouse events
   (when (and (consp key) (eq (first key) :mouse))
@@ -5962,6 +5978,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
           (incf (app-serial-scroll app) page) (setf (app-dirty app) t))
          ((eq key :pgdn)
           (setf (app-serial-scroll app) (max 0 (- (app-serial-scroll app) page)) (app-dirty app) t))
+         ((eql key #\w) (open-wifi app))
          ((eql key #\r)
           (setf (app-hw app) (read-hw-snapshot))
           (record-hw-sample! app)
@@ -6141,8 +6158,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
                (when (logtest (aref revs 0) +poll-in+)
                  (multiple-value-bind (n st) (fd-read-into 0 stdin-buf)
                    (when (eq st :ok)
-                     (dolist (k (feed-key-bytes reader stdin-buf n (monotonic-ms)))
-                       (handle-key app k)))))
+                     (let ((keys (feed-key-bytes reader stdin-buf n (monotonic-ms))))
+                       (fill stdin-buf 0 :end n)
+                       (dolist (k keys) (handle-key app k))))))
                (dolist (k (flush-key-reader reader (monotonic-ms))) (handle-key app k))
                ;; 1: signals (SIGWINCH / SIGTERM)
                (when (logtest (aref revs 1) +poll-in+)
@@ -6231,6 +6249,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                             (integerp (app-idle-secs app))
                             (> (app-idle-secs app) 0)
                             (> (- now (app-last-input-ms app)) (* 1000 (app-idle-secs app))))
+                   (close-wifi app)
                    (setf (app-screensaver-on app) t
                          (cell-grid-force-full (app-grid app)) t
                          (app-dirty app) t))
@@ -6240,6 +6259,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                          (app-dirty app) t)
                    (record-hw-sample! app))))))
       ;; Always restore terminal cleanly
+      (close-wifi app)
       (when (>= (app-serial-fd app) 0) (%cadrlet-close-fd (app-serial-fd app)))
       (cancel-connect app)
       (when (store-ws (app-store app)) (ws-close (store-ws (app-store app))))

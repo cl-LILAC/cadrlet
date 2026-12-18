@@ -21,6 +21,7 @@
              "lisp/generix.lisp"
              "lisp/glish-bridge.lisp"
              "lisp/ui.lisp"
+             "lisp/wifi.lisp"
              "lisp/juice.lisp"
              "lisp/greeter.lisp"
              "lisp/main.lisp"))
@@ -2720,6 +2721,283 @@
                       (store-server-host st) (length (store-agents st)) (length (store-questions st)) sb-total)))
         (error (e)
           (error "Live ws-serve check failed: ~A" e)))))))
+
+;;; Wi-Fi. No test invokes a live wireless provider. Stub the command boundary
+;;; for CLI contracts and hold a mock scan to exercise real main-loop polling.
+(let* ((text (format nil "     Network name               Security   Signal~%~
+                         -------------------------------------------~%~
+                         ~C[1;30m> ~C[0mOffice   HQ    psk  -7100~C[0m~C~%~
+                         Office   HQ    open -3000~%~
+                         Other       open    -3900~%~
+                         Other       open    -6200~%~
+                         Lab: West    psk     -81~%~
+                         Visitor      open    **~C[1;30m**~C[0m~%~
+                         old          wep (unsupported)  *~%~
+                         Secure       8021x   -6500~%~
+                         Foo psk Bar  psk     -6040~%~
+                         broken psk invalid~%  psk -6500~%~C["
+                     #\Escape #\Escape #\Escape #\Return #\Escape #\Escape #\Escape))
+       (known (iw-known (format nil "Name    Security    Hidden   Last connected~%~
+                                     Office   HQ    psk     yes    Aug 1, 6:00 AM~%~
+                                     Lab: West      psk            May 9, 2:42 PM")))
+       (nets (wifi-ranked (parse-iw-networks text known))))
+  (check "wifi-iwd-scan-ansi-spaces-dedup-saved-priority"
+         (equal (mapcar #'wifi-network-ssid nets)
+                '("Office   HQ" "Lab: West" "Other" "Foo psk Bar" "Secure" "Visitor" "old")))
+  (check "wifi-iwd-retains-connected-bss-and-converts-centidbm"
+         (and (wifi-network-connected (first nets)) (wifi-network-profile (first nets))
+              (equal (wifi-network-security (first nets)) "WPA-PSK")
+              (= (wifi-network-dbm (first nets)) -71)
+              (= (wifi-network-dbm (third nets)) -39)))
+  (check "wifi-iwd-stars-and-security"
+         (and (= 50 (wifi-network-strength (sixth nets)))
+              (equal "802.1X" (wifi-network-security (fifth nets)))
+              (equal "WEP" (wifi-network-security (seventh nets)))))
+  (check "wifi-iwd-adapters"
+         (equal (iw-stations (format nil "Devices in Station Mode~%Name State Scanning~%~
+                                          wlan0 connected scanning~%wlp2s0 disconnected~%"))
+                '(("wlan0" "connected" "scanning") ("wlp2s0" "disconnected")))))
+
+(let* ((text (format nil ":Cafe\\: East:95:~%*:Desk\\\\Lab:70:WPA2 WPA3~%:Cafe\\: East:35:~%~
+                         ::80:WPA2~%:Guest:42:WPA3~%:oops:bad:~%"))
+       (nets (wifi-ranked (parse-nm-networks text (list (make-nm-profile :ssid "Guest" :uuid "abc" :key-mgmt "sae"))))))
+  (check "wifi-nm-escaped-fields-hidden-duplicates"
+         (equal (mapcar #'wifi-network-ssid nets) '("Desk\\Lab" "Guest" "Cafe: East")))
+  (check "wifi-nm-security-known-and-priority"
+         (and (equal (mapcar #'wifi-network-security nets) '("WPA2/3" "WPA3" "Open"))
+              (equal (wifi-network-profile (second nets)) "abc")
+              (= (wifi-network-strength (third nets)) 95))))
+
+(let* ((calls nil)
+       (password (sb-ext:string-to-octets "test wifi secret"))
+       (*wifi-command*
+         (lambda (program args seconds secret)
+           (declare (ignore seconds))
+           (push (list program args (eq secret password)) calls)
+           (cond ((equal program "iwctl") nil)
+                 ((member "DEVICE,TYPE,STATE" args :test #'equal)
+                  (format nil "enp0:ethernet:connected~%wlp1:wifi:disconnected~%"))
+                 ((member "TYPE,UUID" args :test #'equal) "802-11-wireless:saved-id")
+                 ((find "802-11-wireless.ssid" args :test #'search)
+                  (format nil "connection.uuid:saved-id~%802-11-wireless.ssid:Other name~%~
+                               802-11-wireless-security.key-mgmt:wpa-psk~%~
+                               connection.uuid:temp-id~%802-11-wireless.ssid:Cafe: Guest~%~
+                               802-11-wireless-security.key-mgmt:sae~%~
+                               802-11-wireless-security.psk-flags:2"))
+                 (t "")))))
+  (check "wifi-unavailable-iwd-falls-back-to-nm"
+         (equal (multiple-value-list (wifi-discover nil)) '(:nm ("wlp1"))))
+  (let* ((profiles (nm-profiles))
+         (net (first (parse-nm-networks ":Other name:90:WPA2" profiles))))
+    (check "wifi-nm-volatile-profile-needs-psk-again"
+           (let ((row (first (parse-nm-networks ":Cafe\\: Guest:80:WPA3" profiles))))
+             (and (equal (wifi-network-temporary-id row) "temp-id")
+                  (not (wifi-network-profile row)))))
+    (check "wifi-nm-same-ssid-open-never-inherits-psk"
+           (not (wifi-network-profile (first (parse-nm-networks ":Other name:90:" profiles)))))
+    (wifi-change :nm "wlp1" :connect net nil)
+    (check "wifi-nm-activate-by-uuid" (member "saved-id" (second (first calls)) :test #'equal))
+    (wifi-change :nm "wlp1" :forget net nil)
+    (check "wifi-nm-forget-one-profile-by-uuid"
+           (equal (last (second (first calls)) 4) '("connection" "delete" "uuid" "saved-id")))
+    (setf (wifi-network-profile net) nil)
+    (wifi-change :nm "wlp1" :connect net password)
+    (check "wifi-nm-password-via-stdin-only"
+           (and (third (first calls))
+                (equal (last (second (first calls)) 2) '("passwd-file" "/dev/stdin"))
+                (member "wifi-sec.psk-flags" (second (second calls)) :test #'equal)
+                (not (search "test wifi secret" (prin1-to-string calls)))))
+    (setf (wifi-network-ssid net) "--test with spaces")
+    (multiple-value-bind (snapshot status) (wifi-work :iwd "wlan0" :connect net password)
+      (check "wifi-iwd-stdin-option-terminator-error-wipes-octets"
+             (and (null snapshot) (eq status :connect)
+                  (equal (first calls)
+                         '("iwctl" ("--" "station" "wlan0" "connect" "--test with spaces" "psk") t))
+                  (every #'zerop password)))))
+  (let ((*wifi-command* (constantly nil)))
+    (check "wifi-neither-service-available"
+           (eq :unavailable (nth-value 1 (wifi-work nil nil :scan nil nil))))))
+
+;; Model iwctl's two readline callbacks over an anonymous pipe. If the
+;; password and newline arrive as one batch the first read consumes both.
+(ensure-tty-shim)
+(let* ((proc (sb-ext:run-program
+              "timeout" (list "3" "/bin/sh" "-c"
+                              "printf 'Network\\n\\033[94mPassphrase: \\033[0m'
+                               n=$(dd bs=64 count=1 2>/dev/null | wc -c)
+                               test \"$n\" -eq 9 || exit 1
+                               printf '*'
+                               IFS= read -r end && test -z \"$end\"")
+              :search t :input :stream :output :stream :error nil :wait nil))
+       (bytes (sb-ext:string-to-octets "test pass")))
+  (unwind-protect
+       (check "wifi-iwctl-readline-waits-for-redisplay-before-newline"
+              (progn (iw-submit proc (sb-sys:fd-stream-fd (sb-ext:process-input proc)) bytes)
+                     (sb-ext:process-wait proc)
+                     (eql 0 (sb-ext:process-exit-code proc))))
+    (fill bytes 0)
+    (sb-ext:process-close proc)))
+
+(let ((reader (make-key-reader)))
+  (feed-key-bytes reader #(27 91 50 48 48 126 97 98 99) 9 0)
+  (let ((buf (key-reader-paste reader)))
+    (check "wifi-raw-paste-cleared-after-decode"
+           (and (equal (feed-key-bytes reader #(27 91 50 48 49 126) 6 1) '((:paste "abc")))
+                (every #'zerop buf)))))
+
+(defstruct (blocked-wifi (:include mock-wifi))
+  (gate (sb-thread:make-semaphore)) (started (sb-thread:make-semaphore)))
+
+(defmethod wifi-networks ((backend blocked-wifi) iface rescan)
+  (declare (ignore iface rescan))
+  (sb-thread:signal-semaphore (blocked-wifi-started backend))
+  (sb-thread:wait-on-semaphore (blocked-wifi-gate backend) :timeout 3)
+  (call-next-method))
+
+(let* ((mock (make-blocked-wifi))
+       (app (make-instance 'cadrlet-app :store (make-instance 'side2-store)
+                           :grid (make-grid 128 35) :wifi-backend mock))
+       (g (app-grid app)))
+  (labels ((key (k) (handle-key app k))
+           (panel () (app-wifi app))
+           (snapshot () (wifi-panel-snapshot (panel)))
+           (selected () (wifi-selected (panel)))
+           (view () (render-app-to-grid app) (cell-grid-chars (app-grid app)))
+           (click (action)
+             (view)
+             (let ((box (find action (app-ui-hitboxes app) :key #'fourth :test #'equal)))
+               (assert box)
+               (key (list :mouse :left (second box) (first box) :press))))
+           (drain ()
+             (loop repeat 500 while (app-workers app) do (poll-view-workers app) (sleep 0.002))
+             (assert (null (app-workers app))))
+           (cleared (buf) (every (lambda (ch) (char= ch #\Nul)) buf))
+           (type-text (s) (map nil #'key s)))
+    (setf (app-room app) :field)
+    (check "wifi-f6-button" (search "[w] Wi-Fi" (view)))
+    (click :wifi)
+    (check "wifi-await-mock-start" (sb-thread:wait-on-semaphore (blocked-wifi-started mock) :timeout 1))
+    (key #\r)
+    (check "wifi-blocked-scan-still-renders-no-duplicates"
+           (and (= 1 (length (app-workers app))) (<= (compute-poll-timeout-ms app) 60)
+                (null (snapshot)) (search "Scanning for networks" (view))))
+    (key :esc)
+    (key #\w)
+    (check "wifi-reopen-does-not-overlap" (and (= 1 (length (app-workers app))) (null (snapshot))))
+    (sb-thread:signal-semaphore (blocked-wifi-gate mock))
+    (loop repeat 200 until (sb-thread:try-semaphore (blocked-wifi-started mock))
+          do (poll-view-workers app) (sleep 0.002))
+    (check "wifi-stale-completion-not-published" (and (null (snapshot)) (%worker-busy-p app :wifi)))
+    (sb-thread:signal-semaphore (blocked-wifi-gate mock) 30)
+    (drain)
+    (check "wifi-snapshot-active-ip-saved-and-bars"
+           (let ((cells (view)))
+             (and (search "WI-FI  /  DEMO" cells) (search "[Tab] ‹wlan0›  wlan1" cells)
+                  (search "● Observatory  ·  192.0.2.7  ·  WPA3" cells)
+                  (search "▂▄▆· -65dBm  ON ✓" cells)
+                  (search "› Observatory" cells)
+                  (equal (mapcar #'wifi-network-ssid (wifi-rows (panel)))
+                         '("Observatory" "Workshop" "Guest" "Cafe")))))
+    (key '(:mouse :wheel-down 42 15 :press))
+    (check "wifi-wheel" (equal "Workshop" (wifi-network-ssid (selected))))
+    (key :enter)
+    (drain)
+    (check "wifi-saved-connect" (and (wifi-network-connected (selected))
+                                     (equal "Workshop" (wifi-network-ssid (selected)))))
+    (click '(:wifi #\d))
+    (drain)
+    (check "wifi-disconnect" (and (null (wifi-snapshot-ip (snapshot)))
+                                  (search "○ Disconnected" (view))))
+    (key :delete)
+    (check "wifi-forget-confirm" (search "Forget Workshop?" (view)))
+    (key :enter)
+    (key :esc)
+    (check "wifi-forget-cancel" (wifi-network-profile (selected)))
+    (key #\x)
+    (click '(:wifi #\y))
+    (drain)
+    (check "wifi-forget-yes" (and (equal "Workshop" (wifi-network-ssid (selected)))
+                                  (not (wifi-network-profile (selected)))))
+    (key #\k)
+    (check "wifi-select-open" (equal "Cafe" (wifi-network-ssid (selected))))
+    (key :enter)
+    (drain)
+    (check "wifi-connect-open" (and (wifi-network-connected (selected))
+                                    (equal "Cafe" (wifi-network-ssid (selected)))))
+    (click '(:wifi 2))
+    (click '(:wifi :enter))
+    (let ((input (wifi-panel-input (panel))))
+      (type-text "sensitive")
+      (key :backspace)
+      (key :f2)
+      (key '(:mouse :left 1 0 :press))
+      (let ((cells (view)))
+        (check "wifi-input-is-modal-and-masked"
+               (and (eq :field (app-room app)) (eq :password (wifi-panel-mode (panel)))
+                    (search "••••••••" cells) (not (search "sensitiv" cells))
+                    (not (search "sensitiv" (prin1-to-string (panel))))
+                    (char= #\Nul (char input 8)))))
+      (key '(:ctrl #\u))
+      (check "wifi-control-u-zero" (cleared input))
+      (type-text "secret123")
+      (key :esc)
+      (check "wifi-cancel-zero" (and (cleared input) (eq :list (wifi-panel-mode (panel)))))
+      (key :enter)
+      (type-text "bad")
+      (key :enter)
+      (check "wifi-short-passphrase-not-sent" (and (null (app-workers app)) (search "8–63" (view))))
+      (type-text "secret")
+      (key :enter)
+      (check "wifi-submit-zero-immediate" (cleared input))
+      (drain)
+      (check "wifi-wrong-password-no-reflection"
+             (let ((cells (view)))
+               (and (search "Wrong passphrase" cells) (not (search "badsecret" cells))
+                    (not (wifi-network-connected (selected))))))
+      (key :enter)
+      (let ((paste (copy-seq "starlight")))
+        (key (list :paste paste))
+        (check "wifi-paste-contained-and-wiped"
+               (and (cleared paste) (not (search "starlight" (view))))))
+      (key :enter)
+      (drain)
+      (check "wifi-psk-connect" (and (cleared input) (wifi-network-connected (selected))
+                                     (wifi-network-profile (selected))
+                                     (equal "Guest" (wifi-network-ssid (selected))))))
+    (key :tab)
+    (drain)
+    (check "wifi-next-adapter" (and (equal "wlan1" (wifi-snapshot-iface (snapshot)))
+                                     (not (find-if #'wifi-network-connected (wifi-rows (panel))))))
+    (setf (app-grid app) (make-grid 60 12))
+    (key :up)
+    (check "wifi-compact-grid-scroll" (search "› Workshop" (view)))
+    (key :down)
+    (check "wifi-compact-grid-wrap" (search "› Guest" (view)))
+    (key #\j)
+    (check "wifi-compact-grid-j" (search "› Cafe" (view)))
+    (setf (app-grid app) g)
+    (click '(:wifi :esc))
+    (check "wifi-escape-restores-f6" (and (not (panel)) (search "[w] Wi-Fi" (view))))
+    (setf (app-wifi-backend app) (make-mock-wifi :adapters nil))
+    (key #\w)
+    (drain)
+    (check "wifi-no-adapter" (search "No wireless adapter" (view)))
+    (key :esc)
+    (setf (app-wifi-backend app) nil)
+    (let ((*wifi-command* (constantly nil)))
+      (key #\w)
+      (drain)
+      (check "wifi-unavailable-in-panel" (search "iwd and NetworkManager unavailable" (view)))
+      (key :esc))
+    (let ((*wifi-command* (lambda (&rest args)
+                            (declare (ignore args))
+                            (error "untrusted backend message"))))
+      (key #\w)
+      (drain)
+      (check "wifi-worker-error-redaction"
+             (and (search "Wi-Fi operation failed" (view))
+                  (not (search "untrusted backend" (view)))))
+      (key :esc))))
 
 (format t "CADRLET TESTS: ~D passed, ~D failed~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

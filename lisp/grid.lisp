@@ -580,11 +580,14 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
     (setf (key-reader-matched reader) n)
     (when (= n (length *paste-end-bytes*))
       (setf (key-reader-paste reader) nil (key-reader-matched reader) 0)
-      (cond ((shiftf (key-reader-overflow reader) nil) :paste-too-large)
-            (t (handler-case
-                   (list :paste (sb-ext:octets-to-string buf :end (- (length buf) n)
-                                                             :external-format :utf-8))
-                 (error () :invalid-input)))))))
+      ;; Bracketed paste may contain a Wi-Fi passphrase.
+      (unwind-protect
+           (cond ((shiftf (key-reader-overflow reader) nil) :paste-too-large)
+                 (t (handler-case
+                        (list :paste (sb-ext:octets-to-string buf :end (- (length buf) n)
+                                                                 :external-format :utf-8))
+                      (error () :invalid-input))))
+        (fill buf 0)))))
 
 (defun key-reader-wait-ms (reader now timeout)
   (let ((deadline (key-reader-deadline reader)))

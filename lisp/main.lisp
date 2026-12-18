@@ -327,6 +327,7 @@ Strictly enforces PAM --greeter isolation (never touches credentials, URLs, env 
               (list (cons :out "Try: (blocked-agents)  (sy-table)  (sy-notes)  (gx-status)  (gx-eval '(+ 40 2))")))
         (cond
           ((getf cfg :demo)
+           (setf (app-wifi-backend app) (make-mock-wifi))
            (seed-demo-store store))
           (endpoints
            (setf (store-ws store)

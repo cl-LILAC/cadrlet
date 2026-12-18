@@ -34,6 +34,7 @@ LISP_SRCS := \
 	lisp/generix.lisp \
 	lisp/glish-bridge.lisp \
 	lisp/ui.lisp \
+	lisp/wifi.lisp \
 	lisp/juice.lisp \
 	lisp/greeter.lisp \
 	lisp/main.lisp

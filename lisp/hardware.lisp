@@ -50,6 +50,21 @@
 (declaim (ftype (function (t) t) split-whitespace)
          (ftype (function (&optional t) (values t t)) read-pointer-config))
 
+(defun wireless-signal (&optional iface)
+  "Return the first linked interface (or IFACE) and its RSSI in dBm."
+  (handler-case
+      (with-open-file (in "/proc/net/wireless" :if-does-not-exist nil)
+        (when in
+          (loop for line = (read-line in nil) while line
+                for colon = (position #\: line)
+                when colon do
+                  (let* ((name (string-trim '(#\Space #\Tab) (subseq line 0 colon)))
+                         (fields (split-whitespace (subseq line (1+ colon))))
+                         (dbm (and (third fields) (parse-integer (third fields) :junk-allowed t))))
+                    (when (and (or (null iface) (equal name iface)) dbm (minusp dbm))
+                      (return (values name dbm)))))))
+    (error () nil)))
+
 (defun read-hw-snapshot ()
   (let ((hw (make-hw-snapshot)))
     ;; Battery (BAT0)
@@ -140,25 +155,11 @@
     (multiple-value-bind (spd tap) (read-pointer-config)
       (setf (hw-snapshot-pointer-speed hw) spd
             (hw-snapshot-pointer-tap hw) tap))
-    ;; Wi-Fi RSSI (/proc/net/wireless)
-    (ignore-errors
-      (with-open-file (in "/proc/net/wireless" :direction :input :if-does-not-exist nil)
-        (when in
-          (read-line in nil nil)
-          (read-line in nil nil)
-          (let ((ln (read-line in nil nil)))
-            (when ln
-              (let ((colon (position #\: ln)))
-                (when colon
-                  (setf (hw-snapshot-wifi-iface hw)
-                        (string-trim '(#\Space #\Tab) (subseq ln 0 colon))
-                        (hw-snapshot-wifi-up hw) t)
-                  (let* ((rest (string-trim '(#\Space #\Tab) (subseq ln (1+ colon))))
-                         (parts (remove-if (lambda (x) (zerop (length x)))
-                                           (split-whitespace rest))))
-                    (when (>= (length parts) 3)
-                      (setf (hw-snapshot-wifi-dbm hw)
-                            (ignore-errors (parse-integer (third parts) :junk-allowed t))))))))))))
+    (multiple-value-bind (iface dbm) (wireless-signal)
+      (when iface
+        (setf (hw-snapshot-wifi-iface hw) iface
+              (hw-snapshot-wifi-up hw) t
+              (hw-snapshot-wifi-dbm hw) dbm)))
     hw))
 
 (defun split-whitespace (s)

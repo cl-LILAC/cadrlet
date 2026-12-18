@@ -32,9 +32,39 @@ to its absolute path. Rebuild the Cadrlet image after updating the shared librar
 | `F3` | **Log** | 128-column word-wrapped `transcript.tail` reader with collapsible tool calls and turn jumping (`n`/`p`) |
 | `F4` | **Glish** | Embedded `glish` POSIX+Lisp shell & live SBCL CLOS object inspector (`Ctrl+O` full-TTY `glish -l`) |
 | `F5` | **Note** | Direct Switchyard Notes (SilverBullet) + offline `~/notes/cadrlet.md` scratchpad |
-| `F6` | **HW** | CPU temp/MHz, Power Profiles (`1`/`2`/`3`/`p`), BAT0 watts/sparkline, Backlight (`-`/`+`), Pointer Speed (`<`/`>` `0.30×–8.00×`) & Tap (`T`), Mouse UI (`M`), Room FX (`t`), Switchyard AI Quotas, & USB-Serial console |
+| `F6` | **HW** | Wi-Fi (`w`), CPU temp/MHz, Power Profiles (`1`/`2`/`3`/`p`), BAT0 watts/sparkline, Backlight (`-`/`+`), Pointer Speed (`<`/`>` `0.30×–8.00×`) & Tap (`T`), Mouse UI (`M`), Room FX (`t`), Switchyard AI Quotas, & USB-Serial console |
 | `F7` | **Docs** | Built-in interactive manual (press `?` anywhere for context-sensitive help) |
 | `F10` | **Yard** | Switchyard Fleet Model Board (hosts, CPU/RAM/GPU VRAM, workloads, SQLite device locks) |
+
+## Wi-Fi
+
+After login, press `F6` then `w`, or click **[w] Wi-Fi**. The panel scans
+in the background. Use `Tab` to switch adapters and `r` to scan again.
+The active connection appears first, followed by saved networks (✓), then
+other networks by signal strength. iwd reports personal security as PSK.
+NetworkManager can also identify WPA2 and WPA3.
+
+- Select a row with the arrows, `j`/`k`, the wheel or a click. Press `Enter`
+  or click **Connect**. Saved and open networks connect directly.
+- For a new personal network, type or paste the passphrase. `Ctrl+U` clears
+  the field. `Enter` submits it and `Esc` cancels.
+- `d` disconnects the current adapter. `x` or `Delete` forgets the selected
+  profile after confirmation with `y`. `Esc` closes the panel. A submitted
+  operation continues in the background.
+
+Cadrlet uses `iwctl` with iwd first, then `nmcli` with NetworkManager.
+The commands require `timeout` and the logged-in user's normal network
+permissions. The PAM greeter shows link telemetry only. Enterprise networks
+require a preconfigured profile.
+
+Cadrlet masks input, clears its buffers, and sends passphrases over a pipe.
+It keeps them out of command arguments, logs and files. **iwd can save a
+passphrase on disk in its own profile** according to system policy. For a
+new protected network on NetworkManager, Cadrlet uses a temporary profile
+and requests the passphrase again on reconnect.
+
+Use `cadrlet --demo` to try the Wi-Fi controls offline. The simulated Guest
+network accepts `starlight`.
 
 ## Notes and reconnects
 
