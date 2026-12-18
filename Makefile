@@ -17,6 +17,7 @@ CL_SIDE2_CORE_FILES := \
 	src/frame-binary.lisp \
 	src/model.lisp \
 	src/transport.lisp \
+	src/tls.lisp \
 	src/client.lisp
 
 CL_SIDE2_CORE_SRCS := $(addprefix $(CL_SIDE2_DIR)/,$(CL_SIDE2_CORE_FILES))

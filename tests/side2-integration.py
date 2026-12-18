@@ -19,9 +19,20 @@ def main():
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
+        tls = []
+        help_text = subprocess.check_output([exe, "--help"], stderr=subprocess.STDOUT, env=env)
+        if b"--ws-v2-tls-cert" in help_text:
+            cert, key = Path(home) / "cert.pem", Path(home) / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                            "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
+                            "-subj", "/CN=fixture", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-keyout", key, "-out", cert], env=env, check=True, timeout=10)
+            env["CADRLET_TEST_CA_FILE"] = str(cert)
+            tls = ["--ws-v2-tls", "--ws-v2-tls-cert", cert, "--ws-v2-tls-key", key]
+            print("Exercising Cadrlet over verified WSS", flush=True)
         daemon = subprocess.Popen(
             [exe, "--socket", sock, "--state-dir", Path(home) / "state", "--no-holders",
-             "--ws-v2-listen", f"127.0.0.1:{port}"], env=env)
+             "--ws-v2-listen", f"127.0.0.1:{port}", *tls], env=env)
         try:
             deadline = time.monotonic() + 10
             while not sock.is_socket():

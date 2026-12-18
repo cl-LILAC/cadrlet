@@ -42,6 +42,8 @@
                           (cond
                             ((string= k "url")        (setf (getf plist :url) v))
                             ((string= k "urls")       (setf (getf plist :urls) v))
+                            ((member k '("tls_ca_file" "tls-ca-file") :test #'string=)
+                             (setf (getf plist :tls-ca-file) v))
                             ((string= k "protocol")   (setf (getf plist :protocol) v))
                             ((or (string= k "token_file")
                                  (string= k "token-file"))
@@ -52,7 +54,8 @@
   (format t "cadrlet ~A — Console-only Common Lisp cyberdeck & side2d agent cockpit~%~%" *cadrlet-version*)
   (format t "Usage: cadrlet [OPTIONS]~%~%")
   (format t "Options:~%")
-  (format t "  --url URL          side2 WS URL or comma-separated fallback URLs~%")
+  (format t "  --url URL          side2 WSS URL or loopback WS tunnel~%")
+  (format t "  --tls-ca-file PATH Public PEM CA for WSS (env SIDE2_TLS_CA_FILE)~%")
   (format t "  --urls URLS        Comma-separated fallback WS URLs (e.g. LAN,Tailscale)~%")
   (format t "  --protocol VER     WebSocket subprotocol: v1 (default) | v2 (side2.v2)~%")
   (format t "  --token-file PATH  Path to scoped token file (env: SIDE2_TOKEN_FILE;~%")
@@ -125,6 +128,7 @@ Strictly enforces PAM --greeter isolation (never touches credentials, URLs, env 
          (protocol nil)
          (token nil)
          (token-file nil)
+         (tls-ca-file nil)
          (sy-url nil)
          (sy-token nil)
          (sy-token-file nil)
@@ -163,6 +167,9 @@ Strictly enforces PAM --greeter isolation (never touches credentials, URLs, env 
              (setf rest (cdr rest) protocol (parse-protocol-arg (first rest))))
             ((string= arg "--token")
              (setf rest (cdr rest) token (first rest)))
+            ((string= arg "--tls-ca-file")
+             (setf rest (cdr rest) tls-ca-file (first rest))
+             (unless tls-ca-file (error "--tls-ca-file requires a path")))
             ((string= arg "--token-file")
              (setf rest (cdr rest) token-file (first rest)))
             ((string= arg "--theme")
@@ -190,6 +197,7 @@ Strictly enforces PAM --greeter isolation (never touches credentials, URLs, env 
         (unless (or urls url)
           (let ((eu (or (getenv-nonempty "SIDE2_URLS") (getenv-nonempty "SIDE2_URL"))))
             (when eu (setf urls (list eu)))))
+        (unless tls-ca-file (setf tls-ca-file (getenv-nonempty "SIDE2_TLS_CA_FILE")))
         (unless protocol
           (let ((ep (getenv-nonempty "SIDE2_PROTOCOL")))
             (when ep (setf protocol (parse-protocol-arg ep)))))
@@ -211,6 +219,7 @@ Strictly enforces PAM --greeter isolation (never touches credentials, URLs, env 
                                     (setf protocol (parse-protocol-arg (getf cfg :protocol)))))
             (unless token         (setf token (getf cfg :token)))
             (unless token-file    (setf token-file (getf cfg :token-file)))
+            (unless tls-ca-file   (setf tls-ca-file (getf cfg :tls-ca-file)))
             (unless sy-url        (setf sy-url (getf cfg :switchyard-url)))
             (unless sy-token      (setf sy-token (getf cfg :switchyard-token)))
             (unless sy-token-file (setf sy-token-file (getf cfg :switchyard-token-file)))
@@ -227,6 +236,7 @@ Strictly enforces PAM --greeter isolation (never touches credentials, URLs, env 
               (cond
                 ((getf s2 :urls) (setf urls (getf s2 :urls)))
                 ((getf s2 :url)  (setf url  (getf s2 :url)))))
+            (unless tls-ca-file (setf tls-ca-file (getf s2 :tls-ca-file)))
             (unless protocol
               (when (getf s2 :protocol)
                 (setf protocol (parse-protocol-arg (getf s2 :protocol)))))
@@ -251,13 +261,17 @@ Strictly enforces PAM --greeter isolation (never touches credentials, URLs, env 
         (setf sy-token (read-token-file sy-token-file)))
       (let* ((url-spec (or urls url))
              (endpoints (when url-spec (parse-ws-url-list url-spec)))
-             (eff-proto (or protocol (infer-protocol-from-endpoints endpoints *side2-default-protocol*))))
+             (eff-proto (or protocol (infer-protocol-from-endpoints endpoints *side2-default-protocol*)))
+             (managed-ca (format nil "~A/.config/side2/wss/ca.pem" home)))
+          (when (and (fourth (first endpoints)) (not tls-ca-file) (probe-file managed-ca))
+            (setf tls-ca-file managed-ca))
         (list :greeter nil
               :demo demo
               :endpoints endpoints
               :protocol eff-proto
               :token token
               :token-file token-file
+              :tls-ca-file tls-ca-file
               :sy-url sy-url
               :sy-token sy-token
               :sy-ca sy-ca
@@ -317,6 +331,7 @@ Strictly enforces PAM --greeter isolation (never touches credentials, URLs, env 
           (endpoints
            (setf (store-ws store)
                  (make-ws-client-from-urls endpoints
+                                           :tls-ca-file (getf cfg :tls-ca-file)
                                            :token (or token "")
                                            :protocol eff-proto)))
           (t

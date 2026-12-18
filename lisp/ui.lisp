@@ -1704,7 +1704,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (grid-put g 1 rx "CADRLET DESK" cyan bg +attr-bold+)
          (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
          (grid-put g 4 rx "Connect to a side2ctl ws-serve daemon with:" dim bg)
-         (grid-put g 6 rx "  cadrlet --url ws://HOST:8782/v1 --token-file ~/.config/side2/phone_token" fg-s bg 0 rw))
+         (grid-put g 6 rx "  cadrlet --url wss://HOST:8782/v1 --token-file ~/.config/side2/phone_token" fg-s bg 0 rw))
         (t
          (let* ((q (agent-question st sel))
                 (tui-blocked (and (null q) (string= (agent-state sel) "blocked")))

@@ -58,7 +58,7 @@ Rather than forcing a heavy graphical desktop onto a 32-bit Intel Atom with Inte
 - **S3 Wake Detection (`detect-wake-and-schedule-reconnect`):** Compares `get-universal-time` wall-clock deltas against `CLOCK_MONOTONIC` (which pauses during S3) to detect resume immediately, close stale TCP sockets, reconnect, and reattach `F2 TERM`.
 
 ### 3.2 Native `side2.phone.v1` Wire Client (`lisp/side2.lisp`)
-Pure Common Lisp WebSocket + JSON client talking to `side2ctl ws-serve` over Tailscale (`ws://100.96.43.31:8782/v1`):
+Pure Common Lisp WebSocket + JSON client talking to `side2ctl ws-serve` over Tailscale (`wss://side2.example.org:8782/v1`):
 - **State & Fleet Management:** `welcome`, `inbox.list`, `workspace.get`, `terminal.summary`, `space.create`, `tab.create`, `terminal.close`, `tab.close`, `space.delete`, `terminal.rename`, `tab.rename`, `space.rename`, `terminal.clear_flags` (synced read/unread state).
 - **Prompts & TUI-Blocked Cards:** `prompt.answer` on v2 and `question.answer` on v1 (atomic with `prompt_epoch` & `request_id`), plus `WAITING ON TERMINAL QUESTION / APPROVAL` card when an agent is `blocked` in-terminal without a `side2_ask_user` prompt.
 - **Live Terminal & Scrollback:** `terminal.attach` (`desktop-primary` / `follow-active`), `terminal.detach`, `terminal.resize`, `terminal.input`, `terminal.key` (server-side Ghostty Kitty key encoding), `terminal.scrollback` (chunked primary-screen history for `agy`/`claude`/`codex`/`bash`), plus SGR-1006 wheel synthesis (`ESC[<64` / `ESC[<65`) for alternate-screen TUIs (`active_screen=1`).

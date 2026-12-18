@@ -5,6 +5,7 @@
                "src/frame-binary.lisp"
                "src/model.lisp"
                "src/transport.lisp"
+               "src/tls.lisp"
                "src/client.lisp"
                "src/mock-transport.lisp"))
     (load (format nil "~A/~A" (string-right-trim "/" cl-side2-dir) f))))
@@ -1132,7 +1133,7 @@
 
 ;; RFC 6455 handshake verification for both v1 (legacy optional subproto) and v2 (strict subproto + 401 auth)
 (multiple-value-bind (req-v1 key-v1 acc-v1)
-    (cl-side2:ws-build-handshake-request :path "/v1" :host "100.96.43.31" :port 8782
+    (cl-side2:ws-build-handshake-request :path "/v1" :host "192.0.2.2" :port 8782
                                          :subprotocol cl-side2:+ws-subprotocol-v1+ :token "tok123")
   (declare (ignore key-v1))
   (let ((req-str (sb-ext:octets-to-string req-v1 :external-format :latin-1))
@@ -1240,29 +1241,37 @@
                 (and (string= (resolve-default-token-file tmp-home) cadr-tok)
                      (string= (read-token-file cadr-tok) "scoped-cadrlet-v2-tok")))
          ;; 2. Multi-endpoint URL parsing and the native dialer's TLS boundary.
-         (check "Cadrlet rejects TLS URLs even among fallback endpoints"
+         (check "Cadrlet rejects mixed TLS fallback"
                 (handler-case (progn (parse-ws-url-list "ws://local/v2,wss://remote/v2") nil)
-                  (simple-error () t)))
+                  (cl-side2:side2-transport-error () t)))
+         (check "client print representations never include credentials"
+                (let* ((ws (make-ws-client-from-urls "wss://host/v2" :token "hidden-fixture"))
+                       (serial (prin1-to-string (list ws))))
+                  (and (search "WSS" serial) (not (search "hidden-fixture" serial)))))
+         (check "CA setting rejects an unencrypted route"
+                (handler-case (progn (make-ws-client-from-urls "ws://localhost/v2"
+                                                               :tls-ca-file "/ca.pem") nil)
+                  (side2-disconnected () t)))
          (check "invalid ports do not silently select the default daemon"
                 (handler-case (progn (parse-ws-url-list "ws://localhost:65536/v2") nil)
                   (cl-side2:side2-protocol-error () t)))
-         (let ((eps-csv (parse-ws-url-list "ws://192.168.1.32:8786/v2, ws://100.96.43.31:8786/v2"))
-               (eps-lst (parse-ws-url-list '("ws://192.168.1.32:8786/v2" "ws://100.96.43.31:8786/v2"))))
+         (let ((eps-csv (parse-ws-url-list "wss://192.0.2.1:8786/v2, wss://192.0.2.2:8786/v2"))
+               (eps-lst (parse-ws-url-list '("wss://192.0.2.1:8786/v2" "wss://192.0.2.2:8786/v2"))))
            (check "v2-multi-url-csv"
                   (and (= (length eps-csv) 2)
-                       (equal (first eps-csv) '("192.168.1.32" 8786 "/v2"))
-                       (equal (second eps-csv) '("100.96.43.31" 8786 "/v2"))))
+                       (equal (first eps-csv) '("192.0.2.1" 8786 "/v2" t))
+                       (equal (second eps-csv) '("192.0.2.2" 8786 "/v2" t))))
            (check "v2-multi-url-list" (equal eps-csv eps-lst))
            (let ((ws (make-ws-client-from-urls eps-lst :token "scoped-tok" :protocol :v2)))
              (check "v2-ws-client-summary"
-                    (and (string= (ws-client-host ws) "192.168.1.32")
+                    (and (string= (ws-client-host ws) "192.0.2.1")
                          (= (ws-client-port ws) 8786)
                          (string= (ws-client-path ws) "/v2")
                          (= (length (ws-client-endpoints ws)) 2)
-                         (string= (ws-client-url-summary ws) "192.168.1.32:8786 (+1)")))))
+                         (string= (ws-client-url-summary ws) "192.0.2.1:8786 (+1)")))))
          ;; 3. config.lisp with :protocol :v2, :urls list, and :token-file (no argv secrets!)
          (with-open-file (out cfg-lisp :direction :output :if-exists :supersede)
-           (format out "(:protocol :v2 :urls (\"ws://192.168.1.32:8786/v2\" \"ws://100.96.43.31:8786/v2\") :token-file ~S :theme :matrix)~%" cadr-tok))
+           (format out "(:protocol :v2 :urls (\"wss://192.0.2.1:8786/v2\" \"wss://192.0.2.2:8786/v2\") :token-file ~S :theme :matrix)~%" cadr-tok))
          (let ((cfg (resolve-launch-config nil :home tmp-home :env-fn (constantly nil))))
            (check "v2-config-lisp-mesh"
                   (and (eq (getf cfg :protocol) :v2)
@@ -1272,12 +1281,12 @@
          ;; 4. side2.conf key=value fallback (protocol=v2, urls=..., token_file=...)
          (delete-file cfg-lisp)
          (with-open-file (out s2-conf :direction :output :if-exists :supersede)
-           (format out "# side2 v2 mesh config~%protocol=v2~%urls=ws://192.168.1.32:8786/v2,ws://100.96.43.31:8786/v2~%token_file=~A~%" cadr-tok))
+           (format out "# side2 v2 mesh config~%protocol=v2~%urls=wss://192.0.2.1:8786/v2,wss://192.0.2.2:8786/v2~%token_file=~A~%" cadr-tok))
          (let ((s2-pl (load-side2-conf s2-conf))
                (cfg (resolve-launch-config nil :home tmp-home :env-fn (constantly nil))))
            (check "v2-side2-conf-parse"
                   (and (string= (getf s2-pl :protocol) "v2")
-                       (search "100.96.43.31:8786/v2" (getf s2-pl :urls))))
+                       (search "192.0.2.2:8786/v2" (getf s2-pl :urls))))
            (check "v2-side2-conf-launch"
                   (and (eq (getf cfg :protocol) :v2)
                        (= (length (getf cfg :endpoints)) 2)
@@ -1286,18 +1295,21 @@
          (let ((cfg-env (resolve-launch-config nil :home tmp-home
                                                :env-fn (lambda (k)
                                                          (cond ((string= k "SIDE2_TOKEN_FILE") env-tok)
-                                                               ((string= k "SIDE2_URLS") "ws://10.0.0.1:8786/v2")
+                                                               ((string= k "SIDE2_URLS") "wss://192.0.2.3:8786/v2")
                                                                (t nil)))))
                (cfg-cli (resolve-launch-config (list "--protocol" "v2" "--token-file" cadr-tok
-                                                     "--url" "ws://192.168.1.32:8786/v2,ws://100.96.43.31:8786/v2")
+                                                     "--tls-ca-file" "/ca.pem"
+                                                     "--url" "wss://192.0.2.1:8786/v2,wss://192.0.2.2:8786/v2")
                                                :home tmp-home :env-fn (constantly nil))))
            (check "v2-env-token-file-and-auto-proto"
                   (and (eq (getf cfg-env :protocol) :v2)
                        (string= (getf cfg-env :token) "env-scoped-v2-tok")
-                       (equal (first (getf cfg-env :endpoints)) '("10.0.0.1" 8786 "/v2"))))
+                       (equal (first (getf cfg-env :endpoints)) '("192.0.2.3" 8786 "/v2" t))))
            (check "v2-cli-token-file-and-multi-url"
                   (and (eq (getf cfg-cli :protocol) :v2)
                        (string= (getf cfg-cli :token) "scoped-cadrlet-v2-tok")
+                       (equal (getf cfg-cli :tls-ca-file) "/ca.pem")
+                       (fourth (first (getf cfg-cli :endpoints)))
                        (= (length (getf cfg-cli :endpoints)) 2))))
          ;; 6. PAM --greeter isolation refuses env SIDE2_TOKEN_FILE and side2.conf completely
          (let ((cfg-gr (resolve-launch-config '("--greeter") :home tmp-home
@@ -1311,12 +1323,12 @@
          (check "v2-rejects-query-string-token"
                 (handler-case
                     (progn
-                      (cl-side2:ws-build-handshake-request :path "/v2?token=bad" :host "192.168.1.32"
+                      (cl-side2:ws-build-handshake-request :path "/v2?token=bad" :host "192.0.2.1"
                                                            :port 8786 :subprotocol cl-side2:+ws-subprotocol-v2+)
                       nil)
                   (cl-side2:side2-protocol-error () t)))
          (multiple-value-bind (req-bytes key acc)
-             (cl-side2:ws-build-handshake-request :path "/v2" :host "192.168.1.32" :port 8786
+             (cl-side2:ws-build-handshake-request :path "/v2" :host "192.0.2.1" :port 8786
                                                   :subprotocol cl-side2:+ws-subprotocol-v2+
                                                   :token "scoped-cadrlet-v2-tok")
            (declare (ignore key acc))
@@ -2156,8 +2168,10 @@
 ;; Private integration fixture. Never consult the user's configured fleet here.
 (when (sb-ext:posix-getenv "CADRLET_TEST_PORT")
   (let* ((port (parse-integer (sb-ext:posix-getenv "CADRLET_TEST_PORT")))
-         (ws (make-ws-client :host "127.0.0.1" :port port :path "/v2" :protocol :v2
-                             :token (sb-ext:posix-getenv "CADRLET_TEST_TOKEN")))
+         (ca (sb-ext:posix-getenv "CADRLET_TEST_CA_FILE"))
+         (ws (make-ws-client-from-urls
+              (format nil "~A://127.0.0.1:~D/v2" (if ca "wss" "ws") port)
+              :protocol :v2 :tls-ca-file ca :token (sb-ext:posix-getenv "CADRLET_TEST_TOKEN")))
          (store (make-instance 'side2-store :ws ws :protocol :v2)))
     (dotimes (attempt 2)
       (unwind-protect
@@ -2202,7 +2216,8 @@
        (tok (read-token-file tok-path)))
   (when (and tok (> (length tok) 10))
     (let ((ws (make-ws-client :host (sb-ext:posix-getenv "CADRLET_TEST_LIVE_HOST")
-                              :port 8782 :path "/v1" :token tok)))
+                              :port 8782 :path "/v1" :token tok :tls-p t
+                              :tls-ca-file (sb-ext:posix-getenv "SIDE2_TLS_CA_FILE"))))
       (handler-case
           (progn
             (ws-connect ws :timeout-ms 2500)

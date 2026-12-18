@@ -266,7 +266,7 @@
   (let* ((pid (cl-side2:host-peer-id h))
          (ws (store-ws store))
          (url (if (and (not (store-is-fleet store)) ws)
-                  (format nil "ws://~A:~D~A"
+                  (format nil "~A://~A:~D~A" (if (ws-client-tls-p ws) "wss" "ws")
                           (ws-client-host ws)
                           (ws-client-port ws)
                           (ws-client-path ws))
@@ -1426,8 +1426,8 @@ Falls back to single-host refresh in :v1 mode."
 (defun seed-demo-store (store)
   (setf (store-server-host store) "steam-machine1"
         (store-hosts store)
-        (list (make-instance 'side2-host :id "steam-machine1" :url "ws://100.96.43.31:8782/v1" :status "online")
-              (make-instance 'side2-host :id "chungus2"       :url "ws://100.64.0.14:8782/v1"  :status "online")))
+        (list (make-instance 'side2-host :id "steam-machine1" :url "wss://side2.example.org:8782/v1" :status "online")
+              (make-instance 'side2-host :id "chungus2"       :url "wss://peer.example.org:8782/v1"  :status "online")))
   (let ((a1 (make-instance 'side2-agent
                            :host "steam-machine1" :session-id 101 :space-id 1 :tab-id 11 :space-name "lilac-os"
                            :title "claude" :tab-title "claude" :harness "claude" :state "blocked" :attention t
@@ -1466,4 +1466,4 @@ Falls back to single-host refresh in :v1 mode."
                                :options (list "Run smoke-qemu-serial first (Recommended)"
                                               "Build full image/hardware right now"
                                               "Skip image build; unit tests only")))
-          (store-last-note store) "demo mode (pass --url ws://HOST:8782/v1 --token-file PATH for live side2d)")))
+          (store-last-note store) "demo mode (pass --url wss://HOST:8782/v1 --token-file PATH for live side2d)")))

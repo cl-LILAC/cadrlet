@@ -63,8 +63,16 @@ make build-alpine-x86
 
 # Run locally in any TrueColor terminal (demo mode or live side2ctl ws-serve)
 ./build/cadrlet --demo --theme matrix
-./build/cadrlet --url ws://HOST:8782/v1 --token-file ~/.config/side2/phone_token
+./build/cadrlet --url wss://HOST:8782/v1 --token-file ~/.config/side2/phone_token
 ```
+
+For v2 use `--url wss://HOST:8786/v2 --token-file ~/.config/cadrlet/token`.
+Use a certificate name or IP from the server's subject alternative names. The client
+verifies the server with OpenSSL before sending the Authorization header. Supply the
+public trust bundle with `--tls-ca-file PATH`, `SIDE2_TLS_CA_FILE`, `:tls-ca-file` in
+config.lisp or `tls_ca_file` in side2.conf. WSS defaults to the managed
+`~/.config/side2/wss/ca.pem` when present, otherwise the system trust store.
+Use WSS on every fallback route. Authenticated plaintext is limited to loopback.
 
 ## Documentation & Mockups
 
