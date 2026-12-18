@@ -98,6 +98,9 @@
    (hw               :initform (make-hw-snapshot) :accessor app-hw)
    (last-hw-ms       :initform 0     :accessor app-last-hw-ms)
    (last-wall-sec    :initform (get-universal-time) :accessor app-last-wall-sec)
+   (view-revision :initform 0 :accessor app-view-revision)
+   (workers :initform nil :accessor app-workers)
+   (queued-read :initform nil :accessor app-queued-read)
    (connect-attempt :initform nil :accessor app-connect-attempt)
    (connect-worker :initform nil :accessor app-connect-worker)
    (next-reconnect-ms :initform 0    :accessor app-next-reconnect-ms)
@@ -220,8 +223,9 @@
 ;;; Interactive Lisp API (for F4 Listener & bottom Interactor)
 ;;; ============================================================================
 
-(declaim (ftype (function (t) t) attempt-connect toggle-sizing save-notebook write-notebook render-screensaver
+(declaim (ftype (function (t) t) attempt-connect toggle-sizing write-notebook render-screensaver
                                  render-app-to-grid snapshot-grid-cells)
+         (ftype (function (t &optional t) *) save-notebook)
          (ftype (function (t t &key (:remember-return t)) t) switch-room)
          (ftype (function (t) string) braille-spinner-char)
          (ftype (function (t t) t) whisper-pulse-color handle-mouse handle-key)
@@ -264,6 +268,7 @@
 (defun compute-poll-timeout-ms (app &optional (now-ms (safe-now-ms)))
   "Check an active dial promptly, and sleep longer when the screen is quiet."
   (when (app-connect-attempt app) (return-from compute-poll-timeout-ms 30))
+  (when (app-workers app) (return-from compute-poll-timeout-ms 60))
   (let ((st (app-store app)))
     (if (or (app-screensaver-on app)
             (> (app-prev-blocked app) 0)
@@ -390,9 +395,8 @@
   (let ((action (pending-note-action app)))
     (when (member key '(#\s #\d #\c :esc))
       (setf (pending-note-action app) nil (app-dirty app) t)
-      (when (eql key #\s) (save-notebook app))
-      (when (or (eql key #\d) (and (eql key #\s) (not (app-note-dirty app))))
-        (let ((*discard-note* (eql key #\d))) (funcall action))))))
+      (cond ((eql key #\s) (save-notebook app action))
+            ((eql key #\d) (let ((*discard-note* t)) (funcall action)))))))
 
 (require :sb-posix)
 
@@ -417,10 +421,84 @@
           path)
       (error (err) (format *error-output* "~&Draft recovery failed: ~A~%" err)))))
 
-(defun open-sy-note-into-app (app id)
-  (when (protect-note app (lambda () (open-sy-note-into-app app id)))
+;; At most one shell command, read and write. Only the UI thread
+;; publishes results. A newer request can replace a queued read.
+(defstruct view-worker kind thread complete)
+
+(defun %worker-busy-p (app kind)
+  (find kind (app-workers app) :key #'view-worker-kind))
+
+(defun %start-view-worker (app kind work complete)
+  (let ((thread (sb-thread:make-thread
+                 (lambda ()
+                   (handler-case (multiple-value-list (funcall work))
+                     (error () nil)))
+                 :name (if (eq kind :shell) "Cadrlet shell" "Cadrlet refresh"))))
+    (push (make-view-worker :kind kind :thread thread :complete complete)
+          (app-workers app))
+    (setf (app-dirty app) t)
+    :pending))
+
+(defun %snapshot-sy (sy)
+  (make-instance 'sy-store :url (sy-store-url sy)
+                 :token (sy-store-token sy) :ca-cert (sy-store-ca-cert sy)
+                 :locks (sy-store-locks sy) :notes (sy-store-notes sy)
+                 :notes-dir (sy-store-notes-dir sy)
+                 :quotas (sy-store-quotas sy)
+                 :quota-lowest-pct (sy-store-quota-lowest-pct sy)
+                 :quota-sync (sy-store-quota-sync sy)))
+
+(defun %request-view-read (app work complete)
+  (let ((revision (incf (app-view-revision app)))
+        (sy (app-sy app)))
+    (flet ((start ()
+             (when (and (= revision (app-view-revision app)) (eq sy (app-sy app)))
+               (%start-view-worker
+                app :read work
+                (lambda (results)
+                  (when (and (= revision (app-view-revision app)) (eq sy (app-sy app)))
+                    (funcall complete (first results)
+                             (if results (second results) "Read failed"))
+                    (setf (app-dirty app) t)))))))
+      (if (%worker-busy-p app :read)
+          (setf (app-queued-read app) #'start)
+          (start)))
+    :pending))
+
+(defun poll-view-workers (app)
+  (dolist (w (app-workers app))
+    (unless (sb-thread:thread-alive-p (view-worker-thread w))
+      (setf (app-workers app) (remove w (app-workers app)))
+      (handler-case
+          (funcall (view-worker-complete w)
+                   (sb-thread:join-thread (view-worker-thread w) :default nil))
+        (error ()
+          (setf (app-last-echo app) "Could not apply background result"
+                (app-dirty app) t)))))
+  (when (and (app-queued-read app) (not (%worker-busy-p app :read)))
+    (funcall (shiftf (app-queued-read app) nil))))
+
+(declaim (ftype (function (t t t) *) %install-sy-note))
+
+(defun open-sy-note-into-app (app id &optional after)
+  (when (protect-note app (lambda () (open-sy-note-into-app app id after)))
     (return-from open-sy-note-into-app (values nil "Unsaved note")))
-  (multiple-value-bind (note err) (sy-note-fetch (app-sy app) id)
+  (let ((sy (app-sy app)) (buffer (app-note-lines app))
+        (saved (join-lines-lf (app-note-lines app))))
+    (if (and (app-tty-active app) (eq (app-room app) :notebook))
+        (%request-view-read
+         app (lambda () (sy-note-fetch sy id))
+         (lambda (note err)
+           (when (and (eq buffer (app-note-lines app))
+                      (string= saved (join-lines-lf (app-note-lines app))))
+             (%install-sy-note app note err)
+             (when (and after note (null err)) (funcall after)))))
+        (multiple-value-bind (note err) (sy-note-fetch sy id)
+          (multiple-value-prog1 (%install-sy-note app note err)
+            (when (and after note (null err)) (funcall after)))))))
+
+(defun %install-sy-note (app note err)
+  (let ((err (or err (and (null note) "Note unavailable"))))
     (if err
         (progn
           (setf (app-note-status app) (format nil "ERR: ~A" err)
@@ -461,12 +539,58 @@
   (when *app*
     (save-notebook *app*)))
 
+(defun %submit-note-write (app title content &optional after)
+  "Finish a create or a revision-checked save without overwriting newer edits."
+  (when (%worker-busy-p app :write)
+    (setf (app-note-status app) "A note write is already pending" (app-dirty app) t)
+    (return-from %submit-note-write :busy))
+  (let* ((sy (app-sy app)) (snapshot (%snapshot-sy sy))
+         (id (app-note-id app)) (old-rev (app-note-rev app))
+         (initial (join-lines-lf (app-note-lines app)))
+         (view (incf (app-view-revision app))))
+    (setf (app-note-status app) (if title "Creating note…" "Saving…"))
+    (%start-view-worker
+     app :write
+     (lambda ()
+       (if title
+           (sy-note-create-remote snapshot :title title :content content)
+           (sy-note-update-remote snapshot id content :expected-revision old-rev)))
+     (lambda (result)
+       (let* ((note (first result))
+              (err (or (second result) (and (null note) "Outcome uncertain. Refresh before retrying.")))
+              (active (and (= view (app-view-revision app)) (eq sy (app-sy app))))
+              (same (and (eq sy (app-sy app)) (equal (app-note-id app) id)
+                         (equal old-rev (app-note-rev app))))
+              (unchanged (and same (string= initial (join-lines-lf (app-note-lines app))))))
+         (when (and active (null err))
+           (setf (sy-store-notes sy) (sy-store-notes snapshot)
+                 (sy-store-notes-dir sy) (sy-store-notes-dir snapshot)))
+         (cond
+           (err
+            (when (and same (or active (not title)))
+              (setf (app-note-status app) (format nil "Save failed. ~A" err))))
+           (title
+            (when (and active unchanged)
+              (unless (sy-note-content note) (setf (sy-note-content note) content))
+              (%install-sy-note app note nil)
+              (setf (app-note-row app) (max 0 (1- (length (app-note-lines app)))))))
+           ((and same (eq (app-note-source app) :switchyard))
+            ;; The acknowledged revision is the base of any newer local edit.
+            (setf (app-note-rev app) (sy-note-revision note)
+                  (app-note-title app) (sy-note-title note)
+                  (app-note-dirty app) (not unchanged)
+                  (app-note-status app) (if unchanged "Saved" "Older version saved. New edits remain."))
+            (when (and active unchanged after) (funcall after))))
+         (setf (app-dirty app) t))))))
+
 (defun sy-note-new (title &optional content)
   "Create a new note directly in Switchyard and open it in F5 NOTE."
   (when *app*
     (when (protect-note *app* (lambda () (sy-note-new title content)))
       (return-from sy-note-new (list :error "Unsaved note")))
     (let* ((body (or content (format nil "# ~A~%~%" title))))
+      (when (and (app-tty-active *app*) (eq (app-room *app*) :notebook))
+        (return-from sy-note-new (%submit-note-write *app* title body)))
       (multiple-value-bind (note err)
           (sy-note-create-remote (app-sy *app*) :title title :content body)
         (if err
@@ -855,8 +979,12 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
           (app-note-dirty app) nil)
     t))
 
-(defun save-notebook (app)
-  (handler-case (write-notebook app)
+(defun save-notebook (app &optional after)
+  (handler-case
+      (if (and (app-tty-active app) (eq (app-note-source app) :switchyard) (app-note-id app))
+          (%submit-note-write app nil (join-lines-lf (app-note-lines app)) after)
+          (prog1 (write-notebook app)
+            (when (and after (not (app-note-dirty app))) (funcall after))))
     (error (err)
       (setf (app-note-status app) (format nil "Save failed: ~A" err)
             (app-dirty app) t)
@@ -1031,6 +1159,43 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
         (setf (gethash (sy-host-id h) ht)
               (push-ring (gethash (sy-host-id h) ht) (sy-host-cpu-pct h) 24))))))
 
+(defun %refresh-view (app kind)
+  (let* ((sy (app-sy app))
+         ;; Existing parsers update their store. Keep them off the live model.
+         (snapshot (%snapshot-sy sy)))
+    (%request-view-read
+     app
+     (lambda ()
+       (ecase kind
+         (:notes (sy-notes-refresh-store snapshot))
+         (:quota (sy-quota-refresh-store snapshot))
+         (:fleet (values (sy-refresh-store snapshot) (sy-store-last-error snapshot)))))
+     (lambda (result error)
+       (when (and (not error) (member kind '(:notes :fleet)))
+         (setf (sy-store-notes-dir sy) (sy-store-notes-dir snapshot)))
+       (case kind
+         (:notes
+          (unless error (setf (sy-store-notes sy) result))
+          (setf (app-note-status app) (if error "Could not load notes" "Switchyard notes synced")))
+         (:quota
+          (setf (app-last-echo app) (if error "Quota refresh failed"
+                                       (format nil "Quota updated for ~D providers" (length result)))))
+         (:fleet
+          (setf (sy-store-last-error sy) error)
+          (unless error
+            (setf (sy-store-hosts sy) (sy-store-hosts snapshot)
+                  (sy-store-workloads sy) (sy-store-workloads snapshot)
+                  (sy-store-locks sy) (sy-store-locks snapshot)
+                  (sy-store-notes sy) (sy-store-notes snapshot)
+                  (sy-store-last-sync sy) (sy-store-last-sync snapshot))
+            (record-sy-samples! app))))
+       (when (member kind '(:quota :fleet))
+         (setf (sy-store-quota-error sy) (or error (sy-store-quota-error snapshot)))
+         (unless error
+           (setf (sy-store-quotas sy) (sy-store-quotas snapshot)
+                 (sy-store-quota-lowest-pct sy) (sy-store-quota-lowest-pct snapshot)
+                 (sy-store-quota-sync sy) (sy-store-quota-sync snapshot))))))))
+
 (defun switch-room (app target &key remember-return)
   (let* ((changed (not (eq (app-room app) target)))
          (style (app-transition-style app))
@@ -1038,7 +1203,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                           (member style '(:wipe :decode :curtain))))
          (old-snap (when want-fs-fx (snapshot-grid-cells (app-grid app)))))
     (when changed
-      (setf (app-ui-hitboxes app) nil (app-quote-next-key app) nil (app-input-notice app) nil)
+      (incf (app-view-revision app))
+      (setf (app-queued-read app) nil
+            (app-ui-hitboxes app) nil (app-quote-next-key app) nil (app-input-notice app) nil)
       (when (eq (app-room app) :transcript)
         (release-transcript (app-store app))
         (setf (app-tx-anchor app) nil))
@@ -1085,21 +1252,17 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                (app-note-ex-buf app) "")
          (let ((sy (app-sy app)))
            (when (and (sy-configured-p sy) (null (sy-store-notes sy)))
-             (multiple-value-bind (notes err) (sy-notes-refresh-store sy)
-               (declare (ignore notes))
-               (setf (app-note-status app)
-                     (if err (format nil "Switchyard: ~A" err) "Switchyard notes synced"))))))
+             (%refresh-view app :notes))))
         (:field
          (setf (app-hw app) (read-hw-snapshot))
          (record-hw-sample! app)
          (let ((sy (app-sy app)))
            (when (and (sy-configured-p sy) (null (sy-store-quota-sync sy)))
-             (sy-quota-refresh-store sy))))
+             (%refresh-view app :quota))))
         (:yard
          (let ((sy (app-sy app)))
            (when (and (sy-configured-p sy) (null (sy-store-last-sync sy)))
-             (when (sy-refresh-store sy)
-               (record-sy-samples! app)))))))
+             (%refresh-view app :fleet))))))
     (when (and want-fs-fx old-snap)
       (render-app-to-grid app)
       (let ((new-snap (snapshot-grid-cells (app-grid app))))
@@ -2267,6 +2430,22 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
 ;;; Room F4: Embedded Glish Shell + Live SBCL Listener + CLOS Object Inspector
 ;;; ============================================================================
 
+(defun %finish-shell-command (app result)
+  (destructuring-bind (rc stdout stderr) (or result '(1 "" "Shell command failed"))
+    (let ((out-clean (string-right-trim '(#\Newline #\Return) (or stdout "")))
+          (err-clean (string-right-trim '(#\Newline #\Return) (or stderr ""))))
+      (when (plusp (length out-clean)) (push (cons :sh out-clean) (app-repl-log app)))
+      (when (plusp (length err-clean)) (push (cons :err err-clean) (app-repl-log app)))
+      (when (and (/= rc 0) (zerop (length err-clean)))
+        (push (cons :err (format nil "[exit ~D]" rc)) (app-repl-log app)))
+      (when (> (length (app-repl-log app)) 160)
+        (setf (app-repl-log app) (subseq (app-repl-log app) 0 160)))
+      (when (eq (app-room app) :listener)
+        (setf (app-last-echo app) (if (zerop rc)
+                                      (format nil "; ok (~A)" (glish-cwd-short 18))
+                                      (format nil "; exit ~D" rc))
+              (app-dirty app) t)))))
+
 (defun eval-lisp-string (app expr-str)
   "Evaluate EXPR-STR in F4 GLISH: pure Common Lisp forms run in :CADRLET, while
 shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process via glish."
@@ -2303,19 +2482,14 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
               (setf (app-last-echo app) (format nil "=> ~A" (subseq out 0 (min 40 (length out))))))
           (error (e)
             (push (cons :err (format nil "ERROR: ~A" e)) (app-repl-log app))))
-        (multiple-value-bind (rc stdout stderr) (run-glish-command trimmed)
-          (let ((out-clean (string-right-trim '(#\Newline #\Return) (or stdout "")))
-                (err-clean (string-right-trim '(#\Newline #\Return) (or stderr ""))))
-            (when (> (length out-clean) 0)
-              (push (cons :sh out-clean) (app-repl-log app)))
-            (when (> (length err-clean) 0)
-              (push (cons :err err-clean) (app-repl-log app)))
-            (when (and (/= rc 0) (zerop (length err-clean)))
-              (push (cons :err (format nil "[exit ~D]" rc)) (app-repl-log app)))
-            (setf (app-last-echo app)
-                  (if (zerop rc)
-                      (format nil "; ok (~A)" (glish-cwd-short 18))
-                      (format nil "; exit ~D" rc))))))
+        ;; Live Lisp and hybrid forms can mutate the UI and must run here.
+        ;; Ordinary submitted shell commands can block on child processes.
+        (if (and (app-tty-active app) (not (search ",(" trimmed)))
+            (progn
+              (ensure-glish-shell)
+              (%start-view-worker app :shell (lambda () (run-glish-command trimmed))
+                                  (lambda (result) (%finish-shell-command app result))))
+            (%finish-shell-command app (multiple-value-list (run-glish-command trimmed)))))
     (when (> (length (app-repl-log app)) 160)
       (setf (app-repl-log app) (subseq (app-repl-log app) 0 160)))
     (setf (app-repl-scroll app) 0
@@ -2704,13 +2878,12 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
       ((string= cmd "q!")
        (let ((*discard-note* t))
          (if (eq (app-note-source app) :switchyard)
-             (open-sy-note-into-app app (app-note-id app))
-             (load-notebook app)))
-       (unless (app-note-dirty app) (note-leave-editor! app)))
+             (open-sy-note-into-app app (app-note-id app) (lambda () (note-leave-editor! app)))
+             (progn
+               (load-notebook app)
+               (unless (app-note-dirty app) (note-leave-editor! app))))))
       ((or (string= cmd "wq") (string= cmd "x"))
-       (save-notebook app)
-       (unless (app-note-dirty app)
-         (note-leave-editor! app)))
+       (save-notebook app (lambda () (note-leave-editor! app))))
       (t
        (setf (app-note-status app) (format nil "E492: Not an editor command: :~A" cmd)
              (app-last-echo app) (format nil "; unknown :~A" cmd))))))
@@ -5464,9 +5637,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
                     (app-repl-input app) ""
                     (app-dirty app) t)))))
         ((eq key :enter)
-         (let ((s (app-repl-input app)))
-           (setf (app-repl-input app) "" (app-repl-scroll app) 0)
-           (eval-lisp-string app s)))
+         (if (%worker-busy-p app :shell)
+             (%input-notice app "Command running. Input retained.")
+             (let ((s (app-repl-input app)))
+               (setf (app-repl-input app) "" (app-repl-scroll app) 0)
+               (eval-lisp-string app s))))
         ((eq key :backspace)
          (let ((s (app-repl-input app)))
            (when (> (length s) 0)
@@ -5543,11 +5718,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
              (setf (app-note-list-idx app) (max 0 (- (app-note-list-idx app) page))
                    (app-dirty app) t))
             ((eql key #\r)
-             (multiple-value-bind (res err) (sy-notes-refresh-store (app-sy app))
-               (declare (ignore res))
-               (setf (app-note-status app)
-                     (if err (format nil "ERR: ~A" err) "synced")
-                     (app-dirty app) t)))
+             (%refresh-view app :notes))
             ((eql key #\n)
              (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
                (declare (ignore sec))
@@ -5764,8 +5935,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
         (setf (app-sy-filter-host app) (not (app-sy-filter-host app))
               (app-sy-wl-idx app) 0 (app-dirty app) t))
        ((eql key #\r)
-        (when (sy-refresh-store (app-sy app))
-          (record-sy-samples! app))
+        (%refresh-view app :fleet)
         (setf (app-dirty app) t))
        ((or (eql key #\j) (eq key :down))
         (if (eq (app-sy-pane app) :hosts)
@@ -5804,11 +5974,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
           (setf (app-hw app) (read-hw-snapshot))
           (record-hw-sample! app)
           (if (sy-configured-p (app-sy app))
-              (multiple-value-bind (qs err) (sy-quota-refresh-store (app-sy app))
-                (setf (app-last-echo app)
-                      (if err
-                          (format nil "; quota error: ~A" err)
-                          (format nil "(sy-quota) => ~D providers" (length qs)))))
+              (%refresh-view app :quota)
               (setf (app-last-echo app) "(hw-refresh)"))
           (setf (app-dirty app) t))
          ((eql key #\p)
@@ -5943,8 +6109,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
              (attempt-connect app))
            (loop while (app-running app) do
              (poll-connect app)
+             (poll-view-workers app)
              ;; Ctrl+O full-TTY interactive shell escape (for vim, htop, doas, ssh)
-             (when (app-want-tty-shell app)
+             (when (and (app-want-tty-shell app) (not (%worker-busy-p app :shell)))
                (setf (app-want-tty-shell app) nil)
                (set-terminal-mouse-mode nil)
                (fd-write-string 1 (format nil "~C[?2004l~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape #\Escape))

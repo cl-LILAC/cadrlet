@@ -1810,6 +1810,76 @@
                  (sb-bsd-sockets:socket-close incoming))))))
     (sb-bsd-sockets:socket-close listener)))
 
+(let* ((store (make-instance 'side2-store))
+       (app (make-instance 'cadrlet-app :store store :grid (make-grid 100 30)))
+       (sy (app-sy app))
+       (original-get (symbol-function 'sy-http-get))
+       (original-post (symbol-function 'sy-http-post))
+       (blocked (sb-thread:make-semaphore))
+       (done nil) (writes 0))
+  (labels ((release-work ()
+             (sb-thread:signal-semaphore blocked)
+             (loop repeat 400 while (app-workers app) do
+               (poll-view-workers app)
+               (sleep 0.005))
+             (assert (null (app-workers app)))))
+    (unwind-protect
+         (progn
+           (setf (app-tty-active app) t (app-transition-style app) :off
+                 (sy-store-url sy) "https://mock.invalid"
+                 (symbol-function 'sy-http-get)
+                 (lambda (ignored path)
+                   (declare (ignore ignored))
+                   (if (string= path "/api/notes")
+                       (values (jhash "notes" #()) nil)
+                       (progn
+                         (sb-thread:wait-on-semaphore blocked :timeout 2)
+                         (values (jhash "id" "later" "revision" "late" "content" "stale") nil))))
+                 (symbol-function 'sy-http-post)
+                 (lambda (ignored path payload)
+                   (declare (ignore ignored))
+                   (incf writes)
+                   (assert (string= path "/api/notes/test"))
+                   (assert (string= (jget payload "expected_revision") (if (= writes 1) "1" "2")))
+                   (sb-thread:wait-on-semaphore blocked :timeout 2)
+                   (values (jhash "id" "test" "revision" (write-to-string (1+ writes))) nil)))
+           (setf (app-room app) :notebook (app-note-lines app) (list "local"))
+           (open-sy-note-into-app app "later")
+           (check "remote-read-leaves-key-handler-live" (%worker-busy-p app :read))
+           (handle-key app :f1)
+           (render-app-to-grid app)
+           (release-work)
+           (check "stale-note-read-cannot-replace-buffer-after-switch"
+                  (and (eq :desk (app-room app)) (equal '("local") (app-note-lines app))))
+           (setf (app-room app) :notebook (app-note-id app) "test" (app-note-rev app) "1"
+                 (app-note-source app) :switchyard (app-note-dirty app) t)
+           (save-notebook app (lambda () (setf done t)))
+           (save-notebook app)
+           (setf (app-note-lines app) (list "new edit"))
+           (release-work)
+           (check "save-ack-advances-revision-and-keeps-new-edit"
+                  (and (= 1 writes) (not done) (app-note-dirty app)
+                       (equal '("new edit") (app-note-lines app)) (equal "2" (app-note-rev app))))
+           (save-notebook app (lambda () (setf done t)))
+           (release-work)
+           (check "unchanged-save-resumes-pending-action"
+                  (and done (not (app-note-dirty app)) (= 2 writes) (equal "3" (app-note-rev app))))
+           (setf (app-room app) :listener (app-repl-input app) "sleep 0.12 && echo completed")
+           (handle-key app :enter)
+           (handle-key app #\x)
+           (handle-key app :enter)
+           (check "slow-shell-does-not-consume-following-command"
+                  (and (%worker-busy-p app :shell) (string= (app-repl-input app) "x")))
+           (handle-key app :f1)
+           (setf (app-last-echo app) "Desk")
+           (release-work)
+           (check "late-shell-output-goes-only-to-listener"
+                  (and (eq (app-room app) :desk) (string= "Desk" (app-last-echo app))
+                       (equal (first (app-repl-log app)) '(:sh . "completed")))))
+      (when (app-workers app) (release-work))
+      (setf (symbol-function 'sy-http-get) original-get
+            (symbol-function 'sy-http-post) original-post))))
+
 ;; 6b. Direct side2-grid zero-churn painting + allocation check (100 S2F2 frames)
 (let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
        (cl (cl-side2:make-client :transport tr :protocol :v2))

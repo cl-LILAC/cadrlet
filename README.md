@@ -97,3 +97,16 @@ A full send queue pauses terminal input and holds the rejected key, burst
 of up to 4,096 printable characters, or paste in memory. Use F12 then **r**
 to retry on the same session and connection, or F12 then **d** to discard.
 An uncertain write is never replayed automatically.
+
+### Interactive work
+
+Automatic Switchyard reads run in a worker. The UI discards replies for
+views it has left. A remote note save keeps any edits made while it was
+pending, and the next save uses the acknowledged revision. Note writes
+are serialized and never retried automatically.
+
+An ordinary F4 shell command can run while you navigate or type the next
+one. Press Enter after the first command finishes to submit the next
+line. Commands that evaluate live Lisp, including Glish interpolation,
+still run on the UI thread because they can mutate the running application.
+Ctrl+O hands the terminal to the interactive shell until it exits.
