@@ -79,3 +79,16 @@ Use WSS on every fallback route. Authenticated plaintext is limited to loopback.
 - **[`docs/DESIGN.md`](docs/DESIGN.md)** — Full hardware target, deployed Alpine `x86` + `greetd`/`cage`/`foot` stack, protocol & performance architecture, visual/juice system, mouse/input shim, and room specifications.
 - **`F7 DOCS`** — Always-available built-in manual inside `cadrlet` itself.
 - **`mockups/`** — Early interactive 1024×600 Eee PC 900A simulator (`mockups/cadrlet-simulator.html`) and terminal ANSI preview (`mockups/ansi-preview.py`).
+
+### Terminal input
+
+F11 passes the following key to the terminal, including a room shortcut.
+Keyboard input can span reads. A standalone Escape waits up to 50 ms.
+Bracketed paste sends one terminal paste request with no extra Return,
+inserts text in the listener without running it, or inserts into the notebook
+in insert mode as one undoable edit. Pastes larger than 256 KiB are discarded.
+
+A full send queue pauses terminal input and holds the rejected key, burst
+of up to 4,096 printable characters, or paste in memory. Use F12 then **r**
+to retry on the same session and connection, or F12 then **d** to discard.
+An uncertain write is never replayed automatically.

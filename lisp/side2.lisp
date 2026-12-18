@@ -125,6 +125,7 @@
    (transcript-key :initform nil :accessor store-transcript-key)
    (attached-key :initarg :attached-key :initform nil :accessor store-attached-key)
    (sizing-policy :initarg :sizing-policy :initform "desktop-primary" :accessor store-sizing-policy)
+   (send-problem :initform nil :accessor store-send-problem)
    (last-note   :initarg :last-note   :initform "" :accessor store-last-note)
    ;; Transient reduction context (never persisted across frames)
    (ctx-raw-msg :initform nil :accessor %store-ctx-raw-msg)
@@ -1175,12 +1176,25 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
 ;;; ============================================================================
 ;;; UI context stays here. cl-side2 owns encoding, request ids and replay policy.
 (defun %request (store context operation &rest args)
-  (let ((client (%sync-store-client-transport! store)))
-    (when (and client (cl-side2:client-transport client) (cl-side2:client-connected-p client))
-      (let ((id (apply operation client args)))
-        (setf (store-next-req-id store) (cl-side2:client-next-req-id client))
-        (when context (setf (gethash id (store-pending-reqs store)) context))
-        id))))
+  (flet ((reject (kind text)
+           (setf (store-send-problem store) text (store-last-note store) text)
+           (values nil kind)))
+    (handler-case
+        (let ((client (%sync-store-client-transport! store)))
+          (unless (and client (cl-side2:client-transport client) (cl-side2:client-connected-p client))
+            (return-from %request (reject :offline "Disconnected. Request was not sent.")))
+          (let ((id (apply operation client args)))
+            (setf (store-next-req-id store) (cl-side2:client-next-req-id client))
+            (when (and id context) (setf (gethash id (store-pending-reqs store)) context))
+            id))
+      (cl-side2:side2-backpressure-error ()
+        (reject :full "Send queue full. Request was not sent."))
+      (cl-side2:side2-rpc-error (e)
+        (if (eq (cl-side2:side2-rpc-error-outcome e) :not-sent)
+            (reject :rejected "Request was not sent.")
+            (reject :unknown "Delivery uncertain. Check the terminal before retrying.")))
+      (side2-error ()
+        (reject :unknown "Transport error. Check the terminal before retrying.")))))
 
 (defun %agent-peer (store agent)
   (when (store-is-fleet store) (agent-host agent)))
@@ -1218,23 +1232,24 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
       (when (and prev (not (equal prev (agent-key agent))))
         (let ((old (find-agent store (car prev) (cdr prev))))
           (when old (send-terminal-detach store old)))))
-    (setf (store-attached-key store) (agent-key agent)
-          (store-sizing-policy store) policy
-          (agent-unread agent) nil
-          (agent-attention agent) nil
-          (agent-sb-offset agent) 0
-          (agent-sb-rows agent) nil
-          (agent-sb-pending agent) nil)
-    (cl-side2:client-clear-local-flags (store-client store)
-                                       (agent-session-id agent)
-                                       :peer-id (agent-host agent))
-    (touch-agent-activity! agent)
-
-    (%request store agent #'cl-side2:attach-terminal (agent-session-id agent)
-              :sizing-policy policy :binary-frames-p t
-              :cols (when (equal policy "follow-active") cols)
-              :rows (when (equal policy "follow-active") rows)
-              :peer-id (%agent-peer store agent))))
+    (let ((id (%request store agent #'cl-side2:attach-terminal (agent-session-id agent)
+                        :sizing-policy policy :binary-frames-p t
+                        :cols (when (equal policy "follow-active") cols)
+                        :rows (when (equal policy "follow-active") rows)
+                        :peer-id (%agent-peer store agent))))
+      (unless id (return-from send-terminal-attach nil))
+      (setf (store-attached-key store) (agent-key agent)
+            (store-sizing-policy store) policy
+            (agent-unread agent) nil
+            (agent-attention agent) nil
+            (agent-sb-offset agent) 0
+            (agent-sb-rows agent) nil
+            (agent-sb-pending agent) nil)
+      (cl-side2:client-clear-local-flags (store-client store)
+                                         (agent-session-id agent)
+                                         :peer-id (agent-host agent))
+      (touch-agent-activity! agent)
+      id)))
 
 (defun send-terminal-detach (store agent)
   (when agent
@@ -1272,8 +1287,9 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
     (when key
       (when (and (eq (store-protocol store) :v2)
                  (cl-side2:client-connected-p (store-client store)))
-        (%request store nil #'cl-side2:unsubscribe-transcript (cdr key)
-                  :peer-id (when (store-is-fleet store) (car key))))
+        (unless (%request store nil #'cl-side2:unsubscribe-transcript (cdr key)
+                          :peer-id (when (store-is-fleet store) (car key)))
+          (return-from release-transcript nil)))
       (setf (store-transcript-key store) nil))))
 
 (defun send-transcript-find (store agent)
@@ -1285,7 +1301,9 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
                  (s (and same (cl-side2:fleet-find-session
                                (cl-side2:client-fleet (store-client store))
                                id :peer-id (agent-host agent)))))
-            (unless same (release-transcript store))
+            (unless same
+              (release-transcript store)
+              (when (store-transcript-key store) (return-from send-transcript-find nil)))
             ;; Reopening a closed view needs a snapshot even if the daemon
             ;; reused the same numeric epoch for a new stream.
             (let ((rid (%request store agent #'cl-side2:subscribe-transcript id :peer-id peer

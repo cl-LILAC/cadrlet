@@ -54,6 +54,9 @@
    (f12-open         :initform nil   :accessor app-f12-open)
    (pan-x            :initform 0     :accessor app-pan-x)
    (pan-y            :initform 0     :accessor app-pan-y)
+   (quote-next-key :initform nil :accessor app-quote-next-key)
+   (unsent-key :initform nil :accessor app-unsent-key)
+   (input-notice :initform nil :accessor app-input-notice)
    (tx-scroll        :initform 0     :accessor app-tx-scroll)
    (tx-anchor        :initform nil   :accessor app-tx-anchor)
    (tx-selected      :initform 0     :accessor app-tx-selected)
@@ -941,7 +944,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                           (member style '(:wipe :decode :curtain))))
          (old-snap (when want-fs-fx (snapshot-grid-cells (app-grid app)))))
     (when changed
-      (setf (app-ui-hitboxes app) nil)
+      (setf (app-ui-hitboxes app) nil (app-quote-next-key app) nil (app-input-notice app) nil)
       (when (eq (app-room app) :transcript)
         (release-transcript (app-store app))
         (setf (app-tx-anchor app) nil))
@@ -1224,7 +1227,11 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
       ((eq (app-room app) :terminal)
        (grid-fill g y 0 cols bar-bg fg)
        (grid-put g y 1 "F2" cyan bar-bg +attr-bold+)
-       (grid-put g y 4 "PASSTHROUGH -> side2d   F1-F7 rooms   F8 sizing   F9 theme   F12 cockpit" dim bar-bg 0 (- cols 4)))
+       (grid-put g y 4 (cond ((app-input-notice app))
+                             ((app-unsent-key app) "Unsent input. F12 r retry on original session, F12 d discard")
+                             ((app-quote-next-key app) "Next key goes to the terminal, including shortcuts")
+                             (t "PASSTHROUGH   F1-F7 rooms   F8 sizing   F11 quote next   F12 cockpit"))
+                 (if (or (app-unsent-key app) (app-input-notice app)) amber dim) bar-bg 0 (- cols 4)))
       (t
        (grid-fill g y 0 cols bar-bg fg)
        (let* ((flashing (< (safe-now-ms) (app-action-flash-ms app)))
@@ -4771,16 +4778,15 @@ on primary-screen sessions (agy, claude, codex, bash)."
            (when (> next 0)
              (ensure-terminal-scrollback app a))))))))
 
-(defun forward-key-to-side2 (app key)
-  (let ((st (app-store app))
-        (a (current-agent app)))
-    (when a
-      (unless (cl-side2:client-connected-p (%sync-store-client-transport! st))
-        (setf (app-last-echo app) "Disconnected. Input was not sent."
-              (app-dirty app) t)
-        (return-from forward-key-to-side2 nil))
-      (pulse-tx-led app)
-      (cond
+(defun %send-terminal-event (st a key)
+  (cond
+        ((and (consp key) (eq (first key) :text))
+         (send-terminal-input st a (second key)))
+        ((and (consp key) (eq (first key) :paste))
+         (%request st nil #'cl-side2:send-paste (agent-session-id a) (second key)
+                   :peer-id (%agent-peer st a)))
+        ((member key '(:f1 :f2 :f3 :f4 :f5 :f6 :f7 :f8 :f9 :f10 :f11 :f12 :insert))
+         (send-terminal-key st a (symbol-name key)))
         ((characterp key) (send-terminal-input st a (string key)))
         ((eq key :enter)     (send-terminal-key st a "Enter"))
         ((eq key :esc)       (send-terminal-key st a "Escape"))
@@ -4801,7 +4807,82 @@ on primary-screen sessions (agy, claude, codex, bash)."
         ((and (consp key) (eq (first key) :ctrl))
          (send-terminal-key st a (string (second key)) "ctrl"))
         ((and (consp key) (eq (first key) :alt))
-         (send-terminal-key st a (string (second key)) "alt"))))))
+         (send-terminal-key st a (string (second key)) "alt"))))
+
+(defun %input-notice (app text)
+  (setf (app-input-notice app) text (app-last-echo app) text (app-dirty app) t)
+  nil)
+
+(defun forward-key-to-side2 (app key &key retry)
+  (let* ((st (app-store app)) (a (current-agent app))
+         (client (%sync-store-client-transport! st))
+         (saved (app-unsent-key app)))
+    (unless (and a (cl-side2:client-connected-p client))
+      (return-from forward-key-to-side2 (%input-notice app "Disconnected. Input was not sent.")))
+    (when saved
+      ;; Keep the rest of a burst of printable characters together. Commands
+      ;; and Enter are never appended to a held key or paste.
+      (let ((held (fourth saved)))
+        (when (and (not retry) (characterp key) (eq a (first saved))
+                   (eq client (second saved)) (eql (cl-side2:client-conn-generation client) (third saved))
+                   (consp held) (eq (first held) :text) (< (length (second held)) 4096))
+          (vector-push-extend key (second held))
+          (return-from forward-key-to-side2
+            (%input-notice app "Typing held. F12 r retry, F12 d discard"))))
+      (unless retry
+        (return-from forward-key-to-side2
+          (%input-notice app "Input paused. F12 r retry unsent input, F12 d discard")))
+      (unless (and (eq a (first saved)) (eq client (second saved))
+                   (eql (cl-side2:client-conn-generation client) (third saved)))
+        (return-from forward-key-to-side2
+          (%input-notice app "Target changed. Input was not sent. F12 d to discard")))
+      ;; Consume before sending. Only a definitive queue rejection saves it again.
+      (setf key (fourth saved) (app-unsent-key app) nil))
+    (when key
+      (multiple-value-bind (id problem) (%send-terminal-event st a key)
+        (cond
+          (id (setf (app-input-notice app) nil)
+              (pulse-tx-led app) id)
+          ((eq problem :full)
+           (when (characterp key)
+             (let ((text (make-array 64 :element-type 'character :adjustable t :fill-pointer 0)))
+               (vector-push key text)
+               (setf key (list :text text))))
+           (setf (app-unsent-key app) (list a client (cl-side2:client-conn-generation client) key)
+                 (store-send-problem st) nil)
+           (%input-notice app "Queue full. Input held. F12 r retry, F12 d discard"))
+          (t (%input-notice app (or (shiftf (store-send-problem st) nil) "Input was not sent."))))))))
+
+(defun %paste-in-note (app text)
+  (note-clamp-col! app t)
+  (note-push-undo! app)
+  (let* ((row (app-note-row app)) (col (app-note-col app))
+         (lines (app-note-lines app)) (old (nth row lines))
+         (parts (split-lines-lf text)) (tail (last parts)))
+    (setf (first parts) (concatenate 'string (subseq old 0 col) (first parts))
+          (app-note-col app) (length (first tail))
+          (first tail) (concatenate 'string (first tail) (subseq old col))
+          (app-note-row app) (+ row (1- (length parts)))
+          (app-note-lines app) (append (subseq lines 0 row) parts (nthcdr (1+ row) lines))
+          (app-note-dirty app) t (app-dirty app) t)))
+
+(defun %handle-paste (app key)
+  ;; Never dispatch individual bytes as shortcuts, commands or Enter.
+  (let ((text (second key)))
+    (cond
+      ((or (app-dialog-mode app) (app-fuzzy-open app) (app-f12-open app))
+       (%input-notice app "Paste ignored while a menu is open."))
+      ((app-interactor-open app)
+       (setf (app-interactor-buf app) (concatenate 'string (app-interactor-buf app) text)))
+      ((eq (app-room app) :terminal) (forward-key-to-side2 app key))
+      ((eq (app-room app) :listener)
+       (setf (app-repl-input app) (concatenate 'string (app-repl-input app) text)
+             (app-repl-scroll app) 0))
+      ((and (eq (app-room app) :notebook) (eq (app-note-focus app) :editor)
+            (eq (app-note-vim-mode app) :insert))
+       (%paste-in-note app text))
+      (t (%input-notice app "Paste requires a text input or a terminal.")))
+    (setf (app-dirty app) t)))
 
 (defun answer-visible-option (app hit)
   ;; Mouse and keyboard events can arrive in batches between paints.
@@ -5019,6 +5100,23 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (jump-next-blocked app))
        (return-from handle-key))))
 
+  (when (member key '(:invalid-input :paste-too-large))
+    (return-from handle-key
+      (%input-notice app (if (eq key :paste-too-large) "Paste exceeds 256 KiB. Nothing sent."
+                             "Incomplete or invalid keyboard input."))))
+  (when (and (consp key) (eq (first key) :paste))
+    (setf (app-quote-next-key app) nil)
+    (return-from handle-key (%handle-paste app key)))
+  (when (and (eq (app-room app) :terminal) (not (app-f12-open app))
+             (not (app-fuzzy-open app)) (not (app-dialog-mode app))
+             (not (app-interactor-open app)))
+    (when (shiftf (app-quote-next-key app) nil)
+      (setf (app-dirty app) t)
+      (return-from handle-key (forward-key-to-side2 app key)))
+    (when (eq key :f11)
+      (setf (app-quote-next-key app) t (app-input-notice app) nil (app-dirty app) t)
+      (return-from handle-key)))
+
   ;; 1. Global hardware function keys, Alt+1..7/Alt+0 aliases & Interrupt-and-Return (work everywhere!)
   (cond
     ((or (eq key :f1) (equal key '(:alt #\1))) (switch-room app :desk) (return-from handle-key))
@@ -5153,6 +5251,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
       (cond
         ((app-f12-open app)
          (cond
+           ((and (app-unsent-key app) (member key '(#\r #\d)))
+            (setf (app-f12-open app) nil (app-dirty app) t)
+            (if (eql key #\r)
+                (forward-key-to-side2 app nil :retry t)
+                (setf (app-unsent-key app) nil (app-input-notice app) "Unsent input discarded.")))
            ((eq key :esc) (setf (app-f12-open app) nil (app-dirty app) t))
            ((or (eql key #\/) (eql key #\p)) (open-fuzzy-picker app))
            ((eql key #\+)
@@ -5697,12 +5800,13 @@ on primary-screen sessions (agy, claude, codex, bash)."
   (ensure-tty-shim)
   (%cadrlet-signals-init)
   (let ((sig-fd (%cadrlet-signal-fd))
-        (stdin-buf (make-array 256 :element-type '(unsigned-byte 8)))
+        (reader (make-key-reader))
+        (stdin-buf (make-array 4096 :element-type '(unsigned-byte 8)))
         (raw-ok (zerop (%cadrlet-tty-enter-raw 0))))
     (unwind-protect
          (progn
            ;; Enter alternate screen buffer + SGR-1006 click/wheel mouse mode
-           (fd-write-string 1 (format nil "~C[?1049h~C[2J" #\Escape #\Escape))
+           (fd-write-string 1 (format nil "~C[?1049h~C[2J~C[?2004h" #\Escape #\Escape #\Escape))
            (when (app-mouse-enabled app)
              (set-terminal-mouse-mode t))
            (load-notebook app)
@@ -5741,14 +5845,14 @@ on primary-screen sessions (agy, claude, codex, bash)."
              (when (app-want-tty-shell app)
                (setf (app-want-tty-shell app) nil)
                (set-terminal-mouse-mode nil)
-               (fd-write-string 1 (format nil "~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape))
+               (fd-write-string 1 (format nil "~C[?2004l~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape #\Escape))
                (when raw-ok (%cadrlet-tty-leave-raw 0))
                (let ((sh (find-interactive-shell-bin)))
                  (fd-write-string 1 (format nil "~%[cadrlet suspended -> ~A; type 'exit' to return]~%" sh))
                  (ignore-errors
                    (sb-ext:run-program sh '("-l") :input t :output t :error t :wait t)))
                (setf raw-ok (zerop (%cadrlet-tty-enter-raw 0)))
-               (fd-write-string 1 (format nil "~C[?1049h~C[2J" #\Escape #\Escape))
+               (fd-write-string 1 (format nil "~C[?1049h~C[2J~C[?2004h" #\Escape #\Escape #\Escape))
                (when (app-mouse-enabled app)
                  (set-terminal-mouse-mode t))
                (multiple-value-bind (r c) (tty-size 1)
@@ -5758,13 +5862,16 @@ on primary-screen sessions (agy, claude, codex, bash)."
                      (cell-grid-force-full (app-grid app)) t
                      (app-last-echo app) "; returned from interactive shell"
                      (app-dirty app) t))
+             (when (store-send-problem (app-store app))
+               (%input-notice app (shiftf (store-send-problem (app-store app)) nil)))
              (when (app-dirty app)
                (sync-transcript-view app)
                (render-app app))
              (let* ((ws (store-ws (app-store app)))
                     (ws-fd (if (and ws (ws-client-connected ws)) (ws-client-fd ws) -1))
                     (ser-fd (app-serial-fd app))
-                    (timeout-ms (ws-wait-ms ws (compute-poll-timeout-ms app)))
+                    (timeout-ms (key-reader-wait-ms reader (monotonic-ms)
+                                                    (ws-wait-ms ws (compute-poll-timeout-ms app))))
                     (write-fd (if (and ws (ws-client-stream ws)
                                        (cl-side2:transport-wants-write-p (ws-client-stream ws)))
                                   ws-fd -1))
@@ -5773,8 +5880,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
                (when (logtest (aref revs 0) +poll-in+)
                  (multiple-value-bind (n st) (fd-read-into 0 stdin-buf)
                    (when (eq st :ok)
-                     (dolist (k (decode-key-bytes stdin-buf n))
+                     (dolist (k (feed-key-bytes reader stdin-buf n (monotonic-ms)))
                        (handle-key app k)))))
+               (dolist (k (flush-key-reader reader (monotonic-ms))) (handle-key app k))
                ;; 1: signals (SIGWINCH / SIGTERM)
                (when (logtest (aref revs 1) +poll-in+)
                  (dolist (s (drain-signals))
@@ -5803,12 +5911,14 @@ on primary-screen sessions (agy, claude, codex, bash)."
                                   (setf (app-last-echo app) (format nil "; ~A" (store-last-note (app-store app)))))
                                 (pulse-rx-led app)
                                 (setf (app-dirty app) t))
-                            (cl-side2:side2-protocol-error () nil)))
+                            (error () (%input-notice app "Could not apply SIDE2 update. Refresh the view."))))
                          (:binary
-                          (ignore-errors
-                            (handle-side2-binary-frame (app-store app) (second ev))
-                            (pulse-rx-led app)
-                            (setf (app-dirty app) t)))))
+                          (handler-case
+                              (progn
+                                (handle-side2-binary-frame (app-store app) (second ev))
+                                (pulse-rx-led app)
+                                (setf (app-dirty app) t))
+                            (error () (%input-notice app "Could not apply terminal frame. Reattach to refresh."))))))
                    (side2-error (c)
                      (ws-close ws)
                      (store-handle-disconnect (app-store app) :reason (princ-to-string c) :now-ms (monotonic-ms))
@@ -5884,6 +5994,6 @@ on primary-screen sessions (agy, claude, codex, bash)."
       (when (>= (app-serial-fd app) 0) (%cadrlet-close-fd (app-serial-fd app)))
       (when (store-ws (app-store app)) (ws-close (store-ws (app-store app))))
       (set-terminal-mouse-mode nil)
-      (fd-write-string 1 (format nil "~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape))
+      (fd-write-string 1 (format nil "~C[?2004l~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape #\Escape))
       (when raw-ok (%cadrlet-tty-leave-raw 0))
       (preserve-note-draft app))))

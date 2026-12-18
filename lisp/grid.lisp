@@ -489,7 +489,7 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
     (loop while (and (< i len) (<= #x30 (aref bytes i) #x3f)) do (incf i))
     (loop while (and (< i len) (<= #x20 (aref bytes i) #x2f)) do (incf i))
     (when (>= i len)
-      (return-from decode-csi-sequence (values :esc 1)))
+      (return-from decode-csi-sequence (values nil 0)))
     (let* ((final (code-char (aref bytes i)))
            (params-str (map 'string #'code-char (subseq bytes start i)))
            (consumed (1+ (- i start))))
@@ -537,6 +537,7 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
               (11 :f1) (12 :f2) (13 :f3) (14 :f4)
               (15 :f5) (17 :f6) (18 :f7) (19 :f8)
               (20 :f9) (21 :f10) (23 :f11) (24 :f12)
+              (200 :paste-start) (201 :paste-end)
               (t (list :csi params-str final)))))
          (#\u
           ;; CSI-u / Kitty keyboard encoding: codepoint;modifiers u
@@ -547,6 +548,7 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
                           1))
                  (bits (max 0 (1- mod))))
             (cond
+              ((or (>= cp char-code-limit) (<= #xd800 cp #xdfff)) :invalid-input)
               ((= cp 13) :enter)
               ((= cp 27) :esc)
               ((= cp 9)  (if (logtest bits 1) :shift-tab :tab))
@@ -558,59 +560,118 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
          (t (list :csi params-str final)))
        consumed))))
 
-(defun decode-key-bytes (bytes &optional (len (length bytes)))
-  "Decode raw stdin byte vector into a list of structured key events."
-  (let ((i 0)
-        (out nil))
-    (loop while (< i len) do
-      (let ((b (aref bytes i)))
+(defconstant +max-paste-bytes+ (* 256 1024))
+(defparameter *paste-end-bytes* #(27 91 50 48 49 126))
+
+(defstruct key-reader
+  carry deadline paste (matched 0) overflow skip-csi)
+
+(defun %paste-byte (reader byte)
+  ;; The terminator can itself straddle reads. On overflow, keep discarding
+  ;; until it arrives, so the rest of the paste never becomes keyboard input.
+  (let ((buf (key-reader-paste reader))
+        (n (key-reader-matched reader)))
+    (if (< (length buf) (+ +max-paste-bytes+ (length *paste-end-bytes*)))
+        (vector-push-extend byte buf)
+        (setf (key-reader-overflow reader) t))
+    (setf n (cond ((= byte (aref *paste-end-bytes* n)) (1+ n))
+                  ((= byte 27) 1)
+                  (t 0)))
+    (setf (key-reader-matched reader) n)
+    (when (= n (length *paste-end-bytes*))
+      (setf (key-reader-paste reader) nil (key-reader-matched reader) 0)
+      (cond ((shiftf (key-reader-overflow reader) nil) :paste-too-large)
+            (t (handler-case
+                   (list :paste (sb-ext:octets-to-string buf :end (- (length buf) n)
+                                                             :external-format :utf-8))
+                 (error () :invalid-input)))))))
+
+(defun key-reader-wait-ms (reader now timeout)
+  (let ((deadline (key-reader-deadline reader)))
+    (if deadline (min timeout (max 0 (- deadline now))) timeout)))
+
+(defun flush-key-reader (reader now)
+  (when (and (key-reader-deadline reader) (>= now (key-reader-deadline reader)))
+    (let ((carry (shiftf (key-reader-carry reader) nil)))
+      (setf (key-reader-deadline reader) nil)
+      (list (if (and (= 1 (length carry)) (= 27 (aref carry 0))) :esc :invalid-input)))))
+
+(defun feed-key-bytes (reader input len now)
+  "Keep only an incomplete control sequence or UTF-8 scalar between reads."
+  (let* ((carry (shiftf (key-reader-carry reader) nil))
+         (bytes (if carry (concatenate '(vector (unsigned-byte 8)) carry (subseq input 0 len)) input))
+         (end (+ (length carry) len))
+         (i 0) (out nil))
+    (setf (key-reader-deadline reader) nil)
+    (labels ((defer (ms)
+               (setf (key-reader-carry reader) (subseq bytes i end)
+                     (key-reader-deadline reader) (+ now ms)
+                     i end))
+             (character-event (alt)
+               (let* ((start (if alt (1+ i) i))
+                      (b (aref bytes start))
+                      (size (cond ((< b 128) 1) ((<= #xc2 b #xdf) 2)
+                                  ((<= #xe0 b #xef) 3) ((<= #xf0 b #xf4) 4) (t 0))))
+                 (cond
+                   ((or (zerop size)
+                        (loop for j from (1+ start) below (min end (+ start size))
+                              thereis (not (<= #x80 (aref bytes j) #xbf))))
+                    (push :invalid-input out) (setf i (1+ start)))
+                   ((> (+ start size) end) (defer 1000))
+                   (t
+                    (let ((ch (if (= size 1) (code-char b)
+                                  (ignore-errors
+                                    (char (sb-ext:octets-to-string
+                                           (subseq bytes start (+ start size))
+                                           :external-format :utf-8) 0)))))
+                      (push (cond ((null ch) :invalid-input) (alt (list :alt ch)) (t ch)) out))
+                    (setf i (+ start size)))))))
+      (loop for i-valid = (< i end) for b = (and i-valid (aref bytes i)) while i-valid do
         (cond
-          ((= b 27) ; ESC
+          ((key-reader-paste reader)
+           (let ((event (%paste-byte reader b))) (when event (push event out)))
+           (incf i))
+          ((key-reader-skip-csi reader)
+           (when (<= #x40 b #x7e) (setf (key-reader-skip-csi reader) nil))
+           (incf i))
+          ((= b 27)
            (cond
-             ((= (1+ i) len)
-              (push :esc out) (incf i))
-             ((= (aref bytes (1+ i)) (char-code #\[))
-              (multiple-value-bind (k used)
-                  (decode-csi-sequence bytes (+ i 2) len)
-                (push k out)
-                (incf i (+ 2 used))))
-             ((and (= (aref bytes (1+ i)) (char-code #\O))
-                   (< (+ i 2) len))
-              (let ((ch (code-char (aref bytes (+ i 2)))))
-                (push (case ch
-                        (#\A :up) (#\B :down) (#\C :right) (#\D :left)
-                        (#\P :f1) (#\Q :f2) (#\R :f3) (#\S :f4)
-                        (#\H :home) (#\F :end)
-                        (t (list :ss3 ch)))
-                      out)
-                (incf i 3)))
-             (t
-              ;; Alt+<char>
-              (push (list :alt (code-char (aref bytes (1+ i)))) out)
-              (incf i 2))))
+             ((= (1+ i) end) (defer 50))
+             ((= (aref bytes (1+ i)) 91)
+              (multiple-value-bind (key used)
+                  (decode-csi-sequence bytes (+ i 2) (min end (+ i 96)))
+                (cond
+                  (key
+                   (incf i (+ 2 used))
+                   (case key
+                     (:paste-start
+                      (setf (key-reader-paste reader)
+                            (make-array 256 :element-type '(unsigned-byte 8)
+                                            :adjustable t :fill-pointer 0)))
+                     (:paste-end nil)
+                     (otherwise (push key out))))
+                  ((>= (- end i) 96)
+                   (push :invalid-input out)
+                   (setf (key-reader-skip-csi reader) t) (incf i 96))
+                  (t (defer 500)))))
+             ((= (aref bytes (1+ i)) 79)
+              (if (>= (+ i 2) end) (defer 500)
+                  (let ((ch (code-char (aref bytes (+ i 2)))))
+                    (push (case ch
+                            (#\A :up) (#\B :down) (#\C :right) (#\D :left)
+                            (#\P :f1) (#\Q :f2) (#\R :f3) (#\S :f4)
+                            (#\H :home) (#\F :end) (t (list :ss3 ch))) out)
+                    (incf i 3))))
+             (t (character-event t))))
           ((= b 13) (push :enter out) (incf i))
           ((= b 10) (push (list :ctrl #\j) out) (incf i))
           ((= b 9) (push :tab out) (incf i))
           ((or (= b 127) (= b 8)) (push :backspace out) (incf i))
-          ((< b 32)
-           (push (list :ctrl (code-char (+ b 96))) out)
-           (incf i))
-          ((< b 128)
-           (push (code-char b) out)
-           (incf i))
-          (t
-           ;; UTF-8 multibyte sequence
-           (let ((seq-len (cond ((= (logand b #xe0) #xc0) 2)
-                                ((= (logand b #xf0) #xe0) 3)
-                                ((= (logand b #xf8) #xf0) 4)
-                                (t 1))))
-             (if (<= (+ i seq-len) len)
-                 (let ((s (ignore-errors
-                            (sb-ext:octets-to-string
-                             (subseq bytes i (+ i seq-len))
-                             :external-format :utf-8))))
-                   (when (and s (> (length s) 0))
-                     (push (char s 0) out))
-                   (incf i seq-len))
-                 (incf i)))))))
+          ((< b 32) (push (list :ctrl (code-char (+ b 96))) out) (incf i))
+          (t (character-event nil)))))
     (nreverse out)))
+
+(defun decode-key-bytes (bytes &optional (len (length bytes)))
+  "Decode one complete input buffer. Interactive input uses a persistent reader."
+  (let ((reader (make-key-reader)))
+    (nconc (feed-key-bytes reader bytes len 0) (flush-key-reader reader 1000))))
