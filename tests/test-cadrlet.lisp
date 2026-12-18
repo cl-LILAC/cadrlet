@@ -292,6 +292,13 @@
               (json-parse
                "{\"type\":\"response\",\"request\":\"terminal.rename\",\"id\":999,\"ok\":true,
                  \"result\":{\"host\":\"steam-machine1\",\"session_id\":20,\"name\":\"Confirmed\"}}"))
+             (check "uncorrelated rename cannot overwrite newer state"
+                    (not (equal (agent-pane-name a20) "Confirmed")))
+             (side2-rename-terminal st a20 "Request")
+             (handle-side2-message st
+                (jhash "type" "response" "id" (jget (json-parse (first sent)) "id")
+                       "request" "terminal.rename" "ok" :true
+                       "result" (jhash "host" "steam-machine1" "session_id" 20 "name" "Confirmed")))
              (check "rename-response-sync"
                     (and (string= (agent-pane-name a20) "Confirmed")
                          (string= (agent-title a20) "Confirmed")

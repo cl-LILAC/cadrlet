@@ -5794,6 +5794,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
                ;; Periodic animation tick (~4.5 Hz), blocked bell, idle screensaver, HW refresh
                (let ((now (monotonic-ms))
                      (now-wall (get-universal-time)))
+                 ;; The shared client uses its own process-relative clock.
+                 (when (and ws (ws-client-connected ws))
+                   (cl-side2:client-expire-requests (store-client (app-store app))))
                  ;; Detect S3 suspend/resume via wall-clock jump (CLOCK_MONOTONIC pauses during S3)
                  (detect-wake-and-schedule-reconnect app now-wall now)
                  ;; Automatic non-blocking WS reconnect after S3 wake or transient link drop

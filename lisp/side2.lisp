@@ -1049,6 +1049,9 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
        (when (eq (store-protocol store) :v2)
          (refresh-all-fleet-hosts! store)))
 
+      (:callback-error
+       (setf (%store-ctx-last-error-p store) t
+             (store-last-note store) "SIDE2 update failed. Refresh the view."))
       (:resync-required
        (setf (store-last-note store)
              (format nil "resync required (~A)" payload)))
