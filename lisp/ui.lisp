@@ -98,6 +98,8 @@
    (hw               :initform (make-hw-snapshot) :accessor app-hw)
    (last-hw-ms       :initform 0     :accessor app-last-hw-ms)
    (last-wall-sec    :initform (get-universal-time) :accessor app-last-wall-sec)
+   (connect-attempt :initform nil :accessor app-connect-attempt)
+   (connect-worker :initform nil :accessor app-connect-worker)
    (next-reconnect-ms :initform 0    :accessor app-next-reconnect-ms)
    (reattach-on-welcome :initform nil :accessor app-reattach-on-welcome)
    (pending-remote-key-until-ms :initform 0 :accessor app-pending-remote-key-until-ms)
@@ -260,7 +262,8 @@
     (setf (app-rx-flash-ms app) (+ (safe-now-ms) dur-ms))))
 
 (defun compute-poll-timeout-ms (app &optional (now-ms (safe-now-ms)))
-  "Adaptive poll-fds timeout: 220ms only when visibly animating/flashing/reconnecting, else 2000ms deep sleep."
+  "Check an active dial promptly, and sleep longer when the screen is quiet."
+  (when (app-connect-attempt app) (return-from compute-poll-timeout-ms 30))
   (let ((st (app-store app)))
     (if (or (app-screensaver-on app)
             (> (app-prev-blocked app) 0)
@@ -896,29 +899,120 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
 ;;; Room Switching, Connection & Helpers
 ;;; ============================================================================
 
+(defstruct connection-attempt
+  target candidate deadline cancel-writer
+  (lock (sb-thread:make-mutex :name "SIDE2 connection handoff"))
+  cancelled done failure)
+
+(defun %dial-worker (job reader)
+  ;; Only the UI thread may change the store. The worker owns the new
+  ;; socket until it publishes a completed result under the handoff lock.
+  (let ((ws (connection-attempt-candidate job)) (failure nil))
+    (unwind-protect
+         (handler-case
+             (ws-connect ws :timeout-ms (max 1 (- (connection-attempt-deadline job) (monotonic-ms)))
+                            :cancel-fd reader)
+           (side2-error (c) (setf failure c))
+           (error () (setf failure (make-condition 'side2-disconnected
+                                                    :reason "Connection setup failed"))))
+      (%cadrlet-close-fd reader)
+      (let ((discard
+              (sb-thread:with-mutex ((connection-attempt-lock job))
+                (setf (connection-attempt-failure job) failure
+                      (connection-attempt-done job) t)
+                (connection-attempt-cancelled job))))
+        (when discard (ws-close ws))))))
+
+(defun %close-cancel-pipe (job)
+  (let ((fd (shiftf (connection-attempt-cancel-writer job) nil)))
+    (when fd (%cadrlet-close-fd fd))))
+
+(defun cancel-connect (app)
+  (let ((job (shiftf (app-connect-attempt app) nil)))
+    (when job
+      (%close-cancel-pipe job)
+      (when (sb-thread:with-mutex ((connection-attempt-lock job))
+              (setf (connection-attempt-cancelled job) t)
+              (connection-attempt-done job))
+        (ws-close (connection-attempt-candidate job))))
+    (setf (app-next-reconnect-ms app) 0 (app-dirty app) t)
+    :cancelled))
+
+(defun %connection-failed (app condition)
+  (let* ((st (app-store app)) (now (monotonic-ms))
+         (backoff (cl-side2:client-backoff (store-client st))))
+    (store-handle-disconnect st :reason (princ-to-string condition) :now-ms now)
+    (setf (app-restart-cond app) condition
+          (app-next-reconnect-ms app) (if (app-offline-p app) 0
+                                          (+ now (cl-side2:backoff-next-delay-ms backoff)))
+          (app-last-echo app) (princ-to-string condition)
+          (app-dirty app) t)
+    :error))
+
+(defun poll-connect (app)
+  (let* ((job (app-connect-attempt app)) (store (app-store app)))
+    (cond
+      ((null job) nil)
+      ((or (app-offline-p app)
+           (not (eq (store-ws store) (connection-attempt-target job))))
+       (cancel-connect app))
+      ((>= (monotonic-ms) (connection-attempt-deadline job))
+       (cancel-connect app)
+       (%connection-failed app (make-condition 'side2-disconnected :reason "Connection timed out")))
+      ((sb-thread:with-mutex ((connection-attempt-lock job)) (connection-attempt-done job))
+       (%close-cancel-pipe job)
+       (setf (app-connect-attempt app) nil)
+       (let ((ws (connection-attempt-candidate job)))
+         (when (connection-attempt-failure job)
+           (ws-close ws)
+           (return-from poll-connect (%connection-failed app (connection-attempt-failure job))))
+         (setf (store-ws store) ws)
+         (store-note-connected store (monotonic-ms))
+         (setf (app-restart-cond app) nil (app-next-reconnect-ms app) 0
+               (app-last-echo app) (format nil "(connected ~A ~A)"
+                                           (ws-client-url-summary ws)
+                                           (or (ws-client-negotiated-protocol ws)
+                                               (protocol-subprotocol-string (ws-client-protocol ws))))
+               (app-dirty app) t)
+         :connected))
+      (t :connecting))))
+
 (defun attempt-connect (app)
-  (let ((ws (store-ws (app-store app))))
+  "Start one cancellable connection attempt without blocking input or painting."
+  (let* ((store (app-store app)) (ws (store-ws store)))
     (unless ws (return-from attempt-connect :demo))
+    (when (app-connect-attempt app) (return-from attempt-connect :connecting))
     (setf (app-offline-p app) nil)
+    ;; A libc resolver may still be returning after cancellation. Bound
+    ;; workers to one, even if reconnect is pressed repeatedly.
+    (when (and (app-connect-worker app) (sb-thread:thread-alive-p (app-connect-worker app)))
+      (setf (app-next-reconnect-ms app) (+ (monotonic-ms) 200))
+      (return-from attempt-connect :connecting))
+    (when (ws-client-connected ws)
+      (ws-close ws)
+      (store-handle-disconnect store :reason "Reconnecting" :now-ms (monotonic-ms)))
+    (setf (app-next-reconnect-ms app) 0
+          (app-reattach-on-welcome app) (eq (app-room app) :terminal)
+          (app-dirty app) t (app-last-echo app) "Connecting to SIDE2")
     (handler-case
-        (progn
-          (ws-connect ws :timeout-ms 4000)
-          (store-note-connected (app-store app) (monotonic-ms))
-          (setf (app-restart-cond app) nil
-                (app-next-reconnect-ms app) 0
-                (app-last-echo app) (format nil "(connected ~A ~A)"
-                                            (ws-client-url-summary ws)
-                                            (or (ws-client-negotiated-protocol ws)
-                                                (protocol-subprotocol-string (ws-client-protocol ws))))
-                (app-dirty app) t)
-          :connected)
-      (side2-error (c)
-        (store-handle-disconnect (app-store app) :reason (princ-to-string c) :now-ms (monotonic-ms))
-        (setf (app-restart-cond app) c
-              (app-next-reconnect-ms app) (+ (monotonic-ms) 2500)
-              (app-last-echo app) (format nil "; ~A" c)
-              (app-dirty app) t)
-        :error))))
+        (multiple-value-bind (status reader writer) (%cadrlet-cancel-pipe)
+          (unless (zerop status) (error "Could not create cancellation pipe"))
+          (let ((started nil))
+            (unwind-protect
+                 (let ((job (make-connection-attempt :target ws :candidate (copy-ws-client ws)
+                                                      :deadline (+ (monotonic-ms) 4000)
+                                                      :cancel-writer writer)))
+                   (setf (app-connect-worker app)
+                         (sb-thread:make-thread (lambda () (%dial-worker job reader))
+                                                :name "Cadrlet SIDE2 connection")
+                         started t
+                         (app-connect-attempt app) job)
+                   :connecting)
+              (unless started
+                (%cadrlet-close-fd reader)
+                (%cadrlet-close-fd writer)))))
+      (error () (%connection-failed app (make-condition 'side2-disconnected
+                                                        :reason "Could not start connection worker"))))))
 
 (defun record-hw-sample! (app)
   (let ((hw (app-hw app)))
@@ -1209,6 +1303,10 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
        (grid-fill g y 0 cols err-bg fg-s)
        (grid-put g y 1 "Unsaved note   [s] Save   [d] Discard   [Esc] Cancel"
                  amber err-bg +attr-bold+ (max 0 (- cols 2))))
+      ((and (app-connect-attempt app) (not (member (app-room app) '(:notebook :listener :terminal)))
+            (not (app-interactor-open app)))
+       (grid-fill g y 0 cols bar-bg fg)
+       (grid-put g y 1 "Connecting to SIDE2   [o] Work offline" amber bar-bg 0 (max 1 (- cols 2))))
       ((and (app-restart-cond app) (not (member (app-room app) '(:notebook :listener :terminal))))
        (grid-fill g y 0 cols err-bg fg-s)
        (let ((msg (format nil "! ~A" (app-restart-cond app)))
@@ -5224,10 +5322,12 @@ on primary-screen sessions (agy, claude, codex, bash)."
     (return-from handle-key))
 
   ;; 3. Inline Restart strip
-  (when (and (app-restart-cond app) (not (member (app-room app) '(:notebook :listener :terminal))))
+  (when (and (or (app-restart-cond app) (app-connect-attempt app))
+             (not (member (app-room app) '(:notebook :listener :terminal))))
     (cond
       ((eql key #\r) (attempt-connect app) (return-from handle-key))
       ((eql key #\o)
+       (cancel-connect app)
        (setf (app-restart-cond app) nil (app-offline-p app) t
              (app-next-reconnect-ms app) 0)
        (switch-room app :notebook)
@@ -5787,6 +5887,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
     (setf (app-last-wall-sec app) now-wall)
     (when (and (not (app-offline-p app)) (> (abs gap) 8) (store-ws (app-store app)))
       (let ((ws (store-ws (app-store app))))
+        (cancel-connect app)
         (ws-close ws)
         (store-handle-disconnect (app-store app) :reason "S3 suspend/wake" :now-ms now-ms)
         (setf (app-reattach-on-welcome app)
@@ -5841,6 +5942,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
            (when (store-ws (app-store app))
              (attempt-connect app))
            (loop while (app-running app) do
+             (poll-connect app)
              ;; Ctrl+O full-TTY interactive shell escape (for vim, htop, doas, ssh)
              (when (app-want-tty-shell app)
                (setf (app-want-tty-shell app) nil)
@@ -5921,12 +6023,8 @@ on primary-screen sessions (agy, claude, codex, bash)."
                             (error () (%input-notice app "Could not apply terminal frame. Reattach to refresh."))))))
                    (side2-error (c)
                      (ws-close ws)
-                     (store-handle-disconnect (app-store app) :reason (princ-to-string c) :now-ms (monotonic-ms))
-                     (setf (app-restart-cond app) c
-                           (app-reattach-on-welcome app)
-                           (or (app-reattach-on-welcome app) (eq (app-room app) :terminal))
-                           (app-next-reconnect-ms app) (+ (monotonic-ms) 2500)
-                           (app-dirty app) t))))
+                     (setf (app-reattach-on-welcome app) (eq (app-room app) :terminal))
+                     (%connection-failed app c))))
                ;; 3: USB-Serial
                (when (and (>= ser-fd 0) (logtest (aref revs 3) +poll-in+))
                  (multiple-value-bind (bytes st) (fd-read-octets ser-fd 1024)
@@ -5943,18 +6041,10 @@ on primary-screen sessions (agy, claude, codex, bash)."
                    (cl-side2:client-expire-requests (store-client (app-store app))))
                  ;; Detect S3 suspend/resume via wall-clock jump (CLOCK_MONOTONIC pauses during S3)
                  (detect-wake-and-schedule-reconnect app now-wall now)
-                 ;; Automatic non-blocking WS reconnect after S3 wake or transient link drop
-                 (when (and ws
-                            (not (ws-client-connected ws))
-                            (> (app-next-reconnect-ms app) 0)
+                 (when (and ws (not (app-offline-p app)) (not (app-connect-attempt app))
+                            (not (ws-client-connected ws)) (plusp (app-next-reconnect-ms app))
                             (>= now (app-next-reconnect-ms app)))
-                   (attempt-connect app)
-                   (if (ws-client-connected ws)
-                       (setf (app-next-reconnect-ms app) 0
-                             (app-restart-cond app) nil
-                             (app-last-echo app) "; reconnected to side2-ws"
-                             (app-dirty app) t)
-                       (setf (app-next-reconnect-ms app) (+ (monotonic-ms) 2500))))
+                   (attempt-connect app))
                  ;; Optional alert bell when blocked count increases (zero-alloc)
                  (let ((bl-n (count-blocked-agents (app-store app))))
                    (when (and (app-bell-enabled app) (> bl-n (app-prev-blocked app)))
@@ -5992,6 +6082,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                    (record-hw-sample! app))))))
       ;; Always restore terminal cleanly
       (when (>= (app-serial-fd app) 0) (%cadrlet-close-fd (app-serial-fd app)))
+      (cancel-connect app)
       (when (store-ws (app-store app)) (ws-close (store-ws (app-store app))))
       (set-terminal-mouse-mode nil)
       (fd-write-string 1 (format nil "~C[?2004l~C[0m~C[?25h~C[?1049l" #\Escape #\Escape #\Escape #\Escape))

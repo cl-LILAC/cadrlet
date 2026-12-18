@@ -39,7 +39,9 @@ int cadrlet_write_all(int fd, const uint8_t *buf, int len);
 int cadrlet_close_fd(int fd);
 
 /* TCP client connect with timeout (portable across 32-bit musl & 64-bit glibc) */
+int cadrlet_cancel_pipe(int *reader, int *writer);
 int cadrlet_tcp_connect(const char *host, int port, int timeout_ms);
+int cadrlet_tcp_connect_cancel(const char *host, int port, int timeout_ms, int cancel_fd);
 
 /* AF_UNIX stream socket connect (for greetd IPC, etc.) */
 int cadrlet_unix_connect(const char *path);

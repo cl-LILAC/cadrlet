@@ -140,11 +140,16 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
             ((= n -2) :again)
             (t (error 'side2-disconnected :reason "socket write failed"))))))
 
-(defun %ws-connect-one-endpoint (client host port path tls subproto require-subproto timeout-ms)
+(defun %check-connect-cancel (fd)
+  (when (and (>= fd 0) (plusp (aref (poll-fds (list fd) 0) 0)))
+    (error 'side2-disconnected :reason "Connection cancelled")))
+
+(defun %ws-connect-one-endpoint (client host port path tls subproto require-subproto timeout-ms cancel-fd)
   "Connect the native socket and hand I/O, verification and framing to cl-side2."
   (let* ((deadline (+ (cl-side2:monotonic-ms) timeout-ms))
          (target (if (string-equal host "localhost") "127.0.0.1" host))
-         (fd (%cadrlet-tcp-connect target port timeout-ms))
+         (fd (if (minusp cancel-fd) (%cadrlet-tcp-connect target port timeout-ms)
+                 (%cadrlet-tcp-connect-cancel target port timeout-ms cancel-fd)))
          (tr nil) (free-tls nil) (owned t))
     (when (minusp fd)
       (error 'side2-disconnected :host host :reason "TCP connection failed"))
@@ -164,6 +169,7 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
                    (cl-side2:open-verified-tls-io fd host :ca-file (ws-client-tls-ca-file client))
                    (values #'plain-read (lambda (buf start end) (%ws-write fd buf start end))))
              (setf free-tls cleanup)
+             (%check-connect-cancel cancel-fd)
              (let ((left (- deadline (cl-side2:monotonic-ms))))
                (unless (plusp left)
                  (error 'side2-disconnected :host host :reason "connection timed out"))
@@ -175,7 +181,8 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
                          :token (when (plusp (length (ws-client-token client)))
                                   (ws-client-token client)))))
              (loop for now = (cl-side2:monotonic-ms)
-                   for events = (cl-side2:transport-poll tr now)
+                   for events = (progn (%check-connect-cancel cancel-fd)
+                                       (cl-side2:transport-poll tr now))
                    do (case (caar events)
                         (:open
                          (setf (ws-client-host client) host (ws-client-port client) port
@@ -187,12 +194,12 @@ Returns (values fin opcode payload-octets consumed) or (values nil nil nil 0) if
                          (return client))
                         (:error (error (second (first events))))
                         (:close (error 'side2-disconnected :host host :reason "EOF during handshake")))
-                      (poll-fds (list fd) (max 0 (- deadline (cl-side2:monotonic-ms)))
+                      (poll-fds (list fd cancel-fd) (max 0 (- deadline (cl-side2:monotonic-ms)))
                                 (if (cl-side2:transport-wants-write-p tr) fd -1))))
         (unless (and tr (eq tr (ws-client-stream client)))
           (if tr (cl-side2:transport-close tr) (release)))))))
 
-(defun ws-connect (client &key (timeout-ms 4000))
+(defun ws-connect (client &key (timeout-ms 4000) (cancel-fd -1))
   "Connect WS-CLIENT TCP socket and perform RFC 6455 HTTP/1.1 Upgrade handshake via cl-side2.
 Iterates configured fallback endpoints (e.g. LAN + Tailscale) until one succeeds."
   (ws-close client)
@@ -215,12 +222,13 @@ Iterates configured fallback endpoints (e.g. LAN + Tailscale) until one succeeds
     (loop for ep in eps
           for idx from 0
           for left = (- deadline (cl-side2:monotonic-ms))
-          for ep-timeout = (if (< idx (1- n-eps)) (min left 1800) left)
+          for ep-timeout = (if (< idx (1- n-eps)) (min 1800 (ceiling left (- n-eps idx))) left)
           while (plusp ep-timeout) do
+            (%check-connect-cancel cancel-fd)
             (destructuring-bind (h p path &optional tls) ep
               (handler-case
                   (progn
-                    (%ws-connect-one-endpoint client h p path tls subproto require-subproto ep-timeout)
+                    (%ws-connect-one-endpoint client h p path tls subproto require-subproto ep-timeout cancel-fd)
                     (setf (ws-client-active-endpoint-idx client) idx)
                     (return-from ws-connect client))
                 (side2-auth-error (e)

@@ -1,3 +1,6 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 
 #include "cadrlet_tty.h"
@@ -194,7 +197,31 @@ int cadrlet_close_fd(int fd) {
     return close(fd);
 }
 
+int cadrlet_cancel_pipe(int *reader, int *writer) {
+    int fds[2];
+    *reader = *writer = -1;
+#ifdef __linux__
+    if (pipe2(fds, O_CLOEXEC) < 0) return -1;
+#else
+    if (pipe(fds) < 0) return -1;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) < 0 ||
+        fcntl(fds[1], F_SETFD, FD_CLOEXEC) < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return -1;
+    }
+#endif
+    *reader = fds[0];
+    *writer = fds[1];
+    return 0;
+}
+
 int cadrlet_tcp_connect(const char *host, int port, int timeout_ms) {
+    return cadrlet_tcp_connect_cancel(host, port, timeout_ms, -1);
+}
+
+int cadrlet_tcp_connect_cancel(const char *host, int port, int timeout_ms, int cancel_fd) {
+    const int64_t deadline = cadrlet_monotonic_ms() + (timeout_ms > 0 ? timeout_ms : 3000);
     struct addrinfo hints, *res = NULL, *rp = NULL;
     char port_str[16];
     int sock = -1;
@@ -208,22 +235,30 @@ int cadrlet_tcp_connect(const char *host, int port, int timeout_ms) {
     if (getaddrinfo(host, port_str, &hints, &res) != 0) return -1;
 
     for (rp = res; rp != NULL; rp = rp->ai_next) {
+        struct pollfd p[2] = {{-1, POLLOUT, 0}, {cancel_fd, POLLIN, 0}};
+        if (cadrlet_monotonic_ms() >= deadline ||
+            (cancel_fd >= 0 && poll(&p[1], 1, 0) > 0)) break;
         sock = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (sock < 0) continue;
         (void)fcntl(sock, F_SETFD, FD_CLOEXEC);
-        (void)cadrlet_set_nonblock(sock, 1);
+        if (cadrlet_set_nonblock(sock, 1) < 0) {
+            close(sock);
+            sock = -1;
+            continue;
+        }
 
         int rc = connect(sock, rp->ai_addr, rp->ai_addrlen);
         if (rc == 0) {
             break;
         }
         if (errno == EINPROGRESS) {
-            struct pollfd p;
-            p.fd = sock;
-            p.events = POLLOUT;
-            p.revents = 0;
-            int pr = poll(&p, 1, timeout_ms > 0 ? timeout_ms : 3000);
-            if (pr > 0) {
+            p[0].fd = sock;
+            int pr;
+            do {
+                int remaining = (int)(deadline - cadrlet_monotonic_ms());
+                pr = remaining > 0 ? poll(p, 2, remaining) : 0;
+            } while (pr < 0 && errno == EINTR);
+            if (pr > 0 && !p[1].revents && (p[0].revents & POLLOUT)) {
                 int so_err = 0;
                 socklen_t slen = sizeof(so_err);
                 if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {

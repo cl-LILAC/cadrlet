@@ -1746,8 +1746,13 @@
                          :token "e2e-mesh-bearer-tok"
                          :protocol :v2))
                     (st (make-instance 'side2-store :ws ws :protocol :v2)))
-               (ws-connect ws :timeout-ms 2500)
-               (store-note-connected st)
+               (let ((app (make-instance 'cadrlet-app :store st :grid (make-grid 80 24))))
+                 (check "v2-dial-starts-without-foreground-handshake"
+                        (and (eq (attempt-connect app) :connecting)
+                             (not (ws-client-connected ws))
+                             (eq (attempt-connect app) :connecting)))
+                 (loop while (eq (poll-connect app) :connecting) do (sleep 0.005))
+                 (setf ws (store-ws st)))
                (check "v2-e2e-fallback-won-second-endpoint"
                       (and (ws-client-connected ws)
                            (= (ws-client-port ws) live-port)
@@ -1772,6 +1777,38 @@
     (when server-thread (ignore-errors (sb-thread:join-thread server-thread :timeout 2)))
     (when closed-sock (ignore-errors (sb-bsd-sockets:socket-close closed-sock)))
     (ignore-errors (sb-bsd-sockets:socket-close live-sock))))
+
+(let ((listener (make-instance 'sb-bsd-sockets:inet-socket :type :stream :protocol :tcp)))
+  (unwind-protect
+       (progn
+         (sb-bsd-sockets:socket-bind listener #(127 0 0 1) 0)
+         (sb-bsd-sockets:socket-listen listener 2)
+         (let* ((port (nth-value 1 (sb-bsd-sockets:socket-name listener)))
+                (ws (make-ws-client :host "127.0.0.1" :port port :protocol :v2))
+                (store (make-instance 'side2-store :ws ws :protocol :v2))
+                (app (make-instance 'cadrlet-app :store store :grid (make-grid 80 24))))
+           (dolist (action '(:cancel :supersede))
+             (setf (app-room app) :desk)
+             (check "dial-active" (eq (attempt-connect app) :connecting))
+             ;; Wait for a real TCP connection, withholding the upgrade.
+             (assert (plusp (aref (poll-fds (list (sb-bsd-sockets:socket-file-descriptor listener))
+                                            1500) 0)))
+             (let ((incoming (sb-bsd-sockets:socket-accept listener)))
+               (unwind-protect
+                    (progn
+                      (render-app-to-grid app)
+                      (ecase action
+                        (:cancel (handle-key app #\o))
+                        (:supersede (setf (store-ws store) (copy-ws-client ws))
+                                    (poll-connect app)))
+                      (sb-thread:join-thread (app-connect-worker app) :timeout 1)
+                      (check "cancelled-or-superseded-worker-cannot-publish-or-retry"
+                             (and (not (app-connect-attempt app))
+                                  (zerop (app-next-reconnect-ms app))
+                                  (not (cl-side2:client-connected-p (store-client store)))
+                                  (not (ws-client-connected (store-ws store))))))
+                 (sb-bsd-sockets:socket-close incoming))))))
+    (sb-bsd-sockets:socket-close listener)))
 
 ;; 6b. Direct side2-grid zero-churn painting + allocation check (100 S2F2 frames)
 (let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))

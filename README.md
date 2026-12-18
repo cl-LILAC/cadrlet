@@ -43,8 +43,13 @@ changes prompts for Save, Discard or Cancel. A failed save keeps the buffer.
 When the main loop unwinds with edits, Cadrlet writes a private Markdown
 draft under `$XDG_STATE_HOME/cadrlet/` (default `~/.local/state/cadrlet/`)
 and prints its path. A forced kill or power loss cannot run this handler.
-In the Desk reconnect strip, `o` pauses automatic retries until a manual
-reconnect. Letter keys stay with the editor and listener.
+Cadrlet gives the entire endpoint list four seconds per connection attempt.
+The UI remains interactive while resolving, dialing and waiting for the
+upgrade. In Desk, `o` cancels a pending attempt and pauses automatic retries
+until a manual reconnect. Letter keys stay with the editor and listener.
+Retries use jittered exponential backoff capped at 30 seconds. One worker
+owns setup. If the system resolver is still returning after cancellation,
+a new dial waits for it without blocking the UI.
 
 ## Quick Build & Run
 

@@ -105,6 +105,18 @@
   (port sb-alien:int)
   (timeout-ms sb-alien:int))
 
+(sb-alien:define-alien-routine ("cadrlet_cancel_pipe" %cadrlet-cancel-pipe)
+    sb-alien:int
+  (reader sb-alien:int :out)
+  (writer sb-alien:int :out))
+
+(sb-alien:define-alien-routine ("cadrlet_tcp_connect_cancel" %cadrlet-tcp-connect-cancel)
+    sb-alien:int
+  (host sb-alien:c-string)
+  (port sb-alien:int)
+  (timeout-ms sb-alien:int)
+  (cancel-fd sb-alien:int))
+
 (sb-alien:define-alien-routine ("cadrlet_unix_connect" %cadrlet-unix-connect)
     sb-alien:int
   (path sb-alien:c-string))
