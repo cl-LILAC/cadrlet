@@ -1791,8 +1791,14 @@
              (setf (app-room app) :desk)
              (check "dial-active" (eq (attempt-connect app) :connecting))
              ;; Wait for a real TCP connection, withholding the upgrade.
-             (assert (plusp (aref (poll-fds (list (sb-bsd-sockets:socket-file-descriptor listener))
-                                            1500) 0)))
+             ;; The tty shim returns zero events on EINTR. Retry within
+             ;; the original budget and only accept when readable.
+             (let ((fds (list (sb-bsd-sockets:socket-file-descriptor listener)))
+                   (deadline (+ (monotonic-ms) 1500)))
+               (assert (loop for remaining = (- deadline (monotonic-ms))
+                             while (plusp remaining)
+                             thereis (logtest +poll-in+ (aref (poll-fds fds remaining) 0)))
+                       () "No loopback connection for ~S within 1500 ms" action))
              (let ((incoming (sb-bsd-sockets:socket-accept listener)))
                (unwind-protect
                     (progn
