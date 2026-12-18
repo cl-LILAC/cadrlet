@@ -2082,6 +2082,216 @@
                                               (string= (jget m "host" "") "pop-os")))
                              r-sent)))))))
 
+;; Peer IDs are part of the identity. Lists can race workspace replies, a
+;; newer refresh or a welcome on a new connection.
+(let* ((tr (cl-side2:make-mock-transport))
+       (st (make-instance 'side2-store :protocol :v2 :transport tr))
+       (client (store-client st))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 35)))
+       (session (jhash "session_id" "7" "harness" "codex" "unread" :true))
+       (terms (jhash "terminals" (vector session session)))
+       (tab (jhash "tab_id" "3" "space_id" "2" "title" "build"
+                   "shells" (vector (jhash "session_id" "7" "pane_name" "worker"))))
+       (space (jhash "space_id" "2" "name" "project"))
+       (workspace (jhash "spaces" (vector space space) "tabs" (vector tab tab)))
+       (peer (jhash "id" "remote" "state" "connected"))
+       (welcome (jhash "type" "welcome" "protocol" "side2.v2" "peer_id" "local"
+                       "hosts" (vector (jhash "id" "local") peer peer)
+                       "terminals" (vector session session) "workspace" workspace)))
+  (flet ((connect ()
+           (cl-side2:client-connect client)
+           (cl-side2:client-poll client)
+           (handle-side2-message st welcome))
+         (request-id (method)
+           (loop for p in (cl-side2:mock-transport-sent-messages tr)
+                 for msg = (json-parse (cdr p))
+                 when (and (equal method (jget msg "type")) (equal "remote" (jget msg "host")))
+                   return (jget msg "id")))
+         (reply (id payload)
+           (handle-side2-message st (jhash "type" "response" "id" id "ok" :true "payload" payload)))
+         (leaves ()
+           (loop for node across (build-desk-tree app) when (desk-node-agent node)
+                   collect (agent-key (desk-node-agent node)))))
+    (connect)
+    (let ((old (request-id "terminal.list")))
+      (cl-side2:client-disconnect client)
+      (cl-side2:mock-transport-clear-sent tr)
+      (connect)
+      (reply old terms)
+      (check "reconnect-rejects-old-list" (= 1 (length (store-agents st)))))
+    (reply (request-id "workspace.get") workspace)
+    (reply (request-id "terminal.list") terms)
+    (check "workspace-before-terminal-list-joins-by-peer-and-session"
+           (and (= 2 (length (store-hosts st))) (= 2 (hash-table-count (store-spaces st)))
+                (every (lambda (a) (and (eql 3 (agent-tab-id a))
+                                        (equal "project" (agent-space-name a))
+                                        (equal "worker" (agent-pane-name a))))
+                       (store-agents st))))
+    (let ((remote (find-agent st "remote" 7)))
+      (select-agent app remote)
+      ;; Even a store that already contains the same row twice must converge.
+      (push remote (store-agents st))
+      (reply (send-terminal-list st "remote") terms)
+      (check "list-repairs-existing-duplicate-without-replacing-selection"
+             (and (= 2 (length (store-agents st))) (eq remote (current-agent app))))
+      (cl-side2:mock-transport-clear-sent tr)
+      (dotimes (i 40)
+        (handle-side2-message st (jhash "type" "event" "host" "local" "event" "fleet.updated"
+                                        "payload" peer))
+        (handle-side2-message st (jhash "type" "event" "host" "remote" "event" "terminal.status"
+                                        "payload" (jhash "session_id" 7 "unread" :true)))
+        (render-app-to-grid app))
+      (check "fleet-burst-bounds-in-flight-reads"
+             (and (request-id "terminal.list") (<= (length (cl-side2:mock-transport-sent-messages tr)) 6)))
+      (let ((id (request-id "terminal.list")))
+        (cl-side2:mock-transport-clear-sent tr)
+        (reply id terms)
+        (reply id terms)
+        (check "fleet-burst-one-follow-up-even-with-replayed-reply"
+               (and (request-id "terminal.list") (= 1 (length (cl-side2:mock-transport-sent-messages tr))))))
+      (check "unread-one-leaf-per-peer-session-after-replay"
+             (and (= 2 (length (store-agents st))) (eq remote (current-agent app))
+                  (= 2 (length (leaves))) (member '("remote" . 7) (leaves) :test #'equal)
+                  (member '("local" . 7) (leaves) :test #'equal)))
+      (desk-set-cursor-node! app (aref (build-desk-tree app) 0))
+      (handle-key app :enter)
+      (check "unread-summary-jumps-to-canonical-leaf"
+             (equal (desk-agent-key (find-agent st "local" 7)) (app-desk-cursor-key app)))
+      ;; An older list may still be in flight when a fresh list prunes a peer.
+      (let ((old (send-terminal-list st "remote")))
+        (reply (send-terminal-list st "remote") (jhash "terminals" #()))
+        (reply old terms)
+        (check "out-of-order-lists-cannot-revive-removed-agents"
+               (and (null (find-agent st "remote" 7)) (= 1 (length (store-agents st))))))
+      (handle-side2-message st welcome)
+      (reply (send-terminal-list st "remote") terms)
+      (reply (send-workspace-get st "remote") workspace)
+      (check "repeated-welcome-and-reverse-order-refresh"
+             (and (= 2 (length (store-agents st))) (= 2 (length (leaves)))
+                  (eql 3 (agent-tab-id (find-agent st "remote" 7)))))
+      (let ((old (send-workspace-get st "remote")))
+        (handle-side2-message st (jhash "type" "event" "host" "remote" "event" "workspace.updated"
+                                        "payload" (jhash "spaces" #() "tabs" #())))
+        (reply old workspace)
+        (check "replaced-workspace-cannot-leave-ghost-groups"
+               (and (null (agent-tab-id (find-agent st "remote" 7)))
+                    (null (agent-space-id (find-agent st "remote" 7)))
+                    (eql 3 (agent-tab-id (find-agent st "local" 7))))))
+      (let ((old (send-terminal-list st "remote")))
+        (dotimes (i 3)
+          (handle-side2-message st (jhash "type" "terminal.removed" "host" "remote" "session_id" 7))
+          (handle-side2-message st (jhash "type" "terminal.status" "host" "remote" "session_id" 7)))
+        (reply old terms)
+        (check "live-removal-wins-over-previously-issued-list"
+               (equal '(("local" . 7)) (leaves))))
+      (dotimes (i 10)
+        (handle-side2-message st (jhash "type" "terminal.created" "host" "remote" "session_id" "7"))
+        (handle-side2-message st (jhash "type" "terminal.snapshot" "host" "remote" "session_id" 7
+                                        "cols" 40 "rows" 2 "lines" (vector (jhash "y" 0 "text" "ready")))))
+      (check "repeated-creation-and-frames-restore-one-session"
+             (and (= 2 (length (leaves))) (= 1 (count '("remote" . 7) (leaves) :test #'equal))
+                  (equal "ready" (cl-side2:grid-row-text (agent-v2-grid (find-agent st "remote" 7)) 0)))))))
+
+;; A subscription ID scopes the UID namespace even if a new stream reuses
+;; the same session, epoch and cursor. A late push must not enter either cache.
+(let* ((tr (cl-side2:make-mock-transport))
+       (st (make-instance 'side2-store :protocol :v2 :transport tr))
+       (client (store-client st))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 35))))
+  (cl-side2:client-connect client)
+  (cl-side2:client-poll client)
+  (handle-side2-message st (jhash "type" "welcome" "peer_id" "local"
+                                  "terminals" (vector (jhash "session_id" "8"))))
+  (cl-side2:mock-transport-clear-sent tr)
+  (let ((a (current-agent app)))
+    (labels ((entry (uid pos text &optional (rev 1))
+               (jhash "uid" uid "display_pos" pos "rev" rev "role" "user" "text" text))
+             (batch (id entries)
+               (jhash "session_id" "8" "subscription_id" id "epoch" "1" "entries" entries))
+             (snapshot (rid id)
+               (let ((data (batch id (vector (entry "1" 0 "same")))))
+                 (setf (gethash "reset" data) :true)
+                 (handle-side2-message st (jhash "type" "response" "ok" :true "id" rid "payload" data))))
+             (deliver (id &rest entries)
+               (handle-side2-message st (jhash "type" "event" "event" "transcript.entries"
+                                               "host" "local" "payload" (batch id (coerce entries 'vector))))))
+      (switch-room app :transcript)
+      (sync-transcript-view app)
+      (let ((rid (jget (json-parse (cdar (cl-side2:mock-transport-sent-messages tr))) "id")))
+        (dotimes (i 10) (handle-key app #\r))
+        (check "coalesce-in-flight-subscribe" (= 1 (length (cl-side2:mock-transport-sent-messages tr))))
+        (snapshot rid "10"))
+      (let ((late (send-transcript-find st a)))
+        (switch-room app :desk)
+        (switch-room app :transcript)
+        (sync-transcript-view app)
+        (snapshot (store-transcript-request st) "11")
+        (snapshot late "10"))
+      (dotimes (i 20)
+        (deliver "11" (entry "3" 2 "old") (entry 1 0 "same") (entry "2" 1 "same"))
+        (deliver "11" (entry "3" 2 "revised" 2))
+        (deliver "10" (entry "4" 3 "obsolete")))
+      (check "overlap-and-obsolete-subscription-preserve-genuine-repeated-text"
+             (and (equal '("same" "same" "revised") (mapcar #'transcript-turn-summary (agent-tx-turns a)))
+                  (= 3 (hash-table-count (agent-tx-index a)))
+                  (= 3 (length (cl-side2:session-transcript-list
+                                (cl-side2:fleet-find-session (cl-side2:client-fleet client) 8))))
+                  (= 6 (length (build-transcript-display-lines (agent-tx-turns a) 80)))))
+      (switch-room app :desk)
+      (deliver "11" (entry "5" 4 "after release"))
+      (check "no-transcript-push-after-leaving-log" (= 3 (length (agent-tx-turns a))))
+      (switch-room app :transcript)
+      (cl-side2:client-disconnect client)
+      (cl-side2:mock-transport-clear-sent tr)
+      (cl-side2:client-connect client)
+      (cl-side2:client-poll client)
+      (sync-transcript-view app)
+      (check "reconnect-waits-for-welcome-before-subscribing"
+             (null (cl-side2:mock-transport-sent-messages tr)))
+      (handle-side2-message st (jhash "type" "welcome" "peer_id" "local"
+                                      "terminals" (vector (jhash "session_id" "8"))))
+      (cl-side2:mock-transport-clear-sent tr)
+      (dotimes (i 3) (sync-transcript-view app))
+      (check "reconnect-subscribes-once-without-stale-cursor"
+             (let* ((sent (cl-side2:mock-transport-sent-messages tr))
+                    (msg (json-parse (cdar sent))))
+               (and (= 1 (length sent)) (equal "transcript.subscribe" (jget msg "type"))
+                    (null (jget msg "epoch")) (null (jget msg "cursor"))))))))
+
+;; The v1 bridge returns byte offsets. Repeated refreshes must not create
+;; parallel catch-up chains or append a rotated file to the previous one.
+(let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v1+))
+       (st (make-instance 'side2-store :protocol :v1 :transport tr))
+       (client (store-client st))
+       (a (make-instance 'side2-agent :host "local" :session-id 8))
+       (line (format nil "{\"type\":\"USER_INPUT\",\"content\":\"λ\"}~%"))
+       (bytes (length (cl-side2:string-to-utf8-octets line))))
+  (cl-side2:client-connect client)
+  (cl-side2:client-poll client)
+  (setf (store-agents st) (list a))
+  (flet ((reply (msg)
+           (let ((id (jget (json-parse (cdr (cl-side2:mock-transport-pop-sent tr))) "id")))
+             (handle-side2-message st (jhash "type" "response" "id" id "ok" :true "result" msg)))))
+    (dotimes (i 8) (send-transcript-find st a))
+    (check "one-v1-find" (= 1 (length (cl-side2:mock-transport-sent-messages tr))))
+    (reply (jhash "found" :true "path" "/fixture"))
+    (dotimes (i 10) (send-transcript-tail st a))
+    (check "one-v1-tail-per-offset" (= 1 (length (cl-side2:mock-transport-sent-messages tr))))
+    (reply (jhash "data" line "next_offset" bytes "file_size" (* 2 bytes)))
+    (reply (jhash "data" line "next_offset" (* 2 bytes) "file_size" (* 2 bytes)))
+    (check "v1-genuine-repeat-at-next-offset" (= 2 (length (agent-tx-turns a))))
+    (send-transcript-tail st a)
+    (reply (jhash "data" line "next_offset" (* 2 bytes) "file_size" (* 3 bytes)))
+    (check "v1-repeated-range-stops-catch-up"
+           (and (= 2 (length (agent-tx-turns a))) (null (cl-side2:mock-transport-sent-messages tr))))
+    (send-transcript-tail st a)
+    (reply (jhash "data" (concatenate 'string line line) "next_offset" (* 3 bytes) "file_size" (* 3 bytes)))
+    (check "v1-overlap-appends-only-new-utf8-bytes" (= 3 (length (agent-tx-turns a))))
+    (send-transcript-tail st a)
+    (reply (jhash "data" line "next_offset" bytes "file_size" bytes "truncated" :true))
+    (check "v1-truncation-replaces-old-rows"
+           (and (= bytes (agent-tx-offset a)) (= 1 (length (agent-tx-turns a)))))))
+
 ;; 6d. Full F5 NOTE Minimal Vim Modal Editing Suite
 (let* ((st (make-instance 'side2-store))
        (app (make-instance 'cadrlet-app :store st :grid (make-grid 120 34)))
@@ -2422,20 +2632,33 @@
            (progn
              (ws-connect ws)
              (store-note-connected store)
-             (let ((welcome nil) (reply nil) (deadline (+ (safe-now-ms) 5000)))
+             (let ((welcome nil) (reply nil) (deadline (+ (safe-now-ms) 5000))
+                   (session (sb-ext:posix-getenv "CADRLET_TEST_SESSION"))
+                   (initial nil))
                (cl-side2:client-send-request
                 (store-client store) "ping" nil
                 :on-success (lambda (value) (declare (ignore value)) (setf reply t)))
-               (loop until (and welcome reply) do
-                 (assert (< (safe-now-ms) deadline) () "Timed out waiting for welcome and ping")
+               (loop until (and welcome reply (zerop (cl-side2:client-pending-count (store-client store)))) do
+                 (assert (< (safe-now-ms) deadline) () "Timed out waiting for welcome, ping and terminal list")
                  (poll-fds (list (ws-client-fd ws)) (ws-wait-ms ws 100)
                            (if (cl-side2:transport-wants-write-p (ws-client-stream ws))
                                (ws-client-fd ws) -1))
                  (dolist (raw (ws-poll-messages ws))
-                   (when (eq :welcome (handle-side2-raw-message store raw))
-                     (setf welcome t))))
+                   (multiple-value-bind (kind failed) (handle-side2-raw-message store raw)
+                     (assert (not failed) () "Private SIDE2 snapshot failed")
+                     (when (eq :welcome kind)
+                       (setf welcome t)
+                       (when session
+                         (setf initial (find-agent store (store-server-host store) (parse-integer session)))
+                         ;; Overlap the welcome fan-out with an explicit refresh.
+                         (refresh-all-fleet-hosts! store))))))
                (check "private v2 handshake and correlated ping"
                       (and welcome reply (= (1+ attempt) (ws-client-generation ws))))
+               (when session
+                 (check "private v2 reconnect and overlapping lists keep a single agent"
+                        (and initial (equal (list initial) (store-agents store)) (agent-alive initial)
+                             (= 1 (count initial (build-desk-tree (make-instance 'cadrlet-app :store store))
+                                         :key #'desk-node-agent)))))
                (when (= attempt 1)
                  ;; Revocation exercises a server-initiated close.
                  (uiop:run-program

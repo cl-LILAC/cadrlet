@@ -1196,6 +1196,21 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                  (sy-store-quota-lowest-pct sy) (sy-store-quota-lowest-pct snapshot)
                  (sy-store-quota-sync sy) (sy-store-quota-sync snapshot))))))))
 
+(defun sync-transcript-view (app &optional refresh)
+  "Track the foreground session across room changes, selection and reconnect."
+  (let* ((st (app-store app))
+         (key (store-transcript-key st)))
+    (when (and (cl-side2:client-connected-p (store-client st))
+               (not (store-awaiting-welcome st)))
+      (let ((a (when (eq (app-room app) :transcript) (current-agent app))))
+        (cond ((null a) (when key (release-transcript st)))
+              ((or refresh (not (equal (agent-key a) key)))
+               (unless refresh
+                 (setf (app-tx-follow app) t (app-tx-anchor app) nil))
+               (if (and (eq (store-protocol st) :v1) (agent-tx-path a))
+                   (send-transcript-tail st a)
+                   (send-transcript-find st a))))))))
+
 (defun switch-room (app target &key remember-return)
   (let* ((changed (not (eq (app-room app) target)))
          (style (app-transition-style app))
@@ -1242,10 +1257,7 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (when a
            (when (agent-unread a)
              (send-terminal-clear-flags st a))
-           (when (and (store-ws st) (ws-client-connected (store-ws st)))
-             (if (agent-tx-path a)
-                 (send-transcript-tail st a)
-                 (send-transcript-find st a)))))
+           (sync-transcript-view app)))
         (:notebook
          (setf (app-note-vim-mode app) :normal
                (app-note-pending-key app) nil
@@ -1596,21 +1608,11 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (host-order nil)
          (host-map (make-hash-table :test #'equal))
          (nodes nil))
-    ;; Auto-expanded Unread section at top whenever any agent is done-unread (hidden when empty)
+    ;; Keep the unread count, group preview and jump target. Each session
+    ;; has just one selectable leaf, with a stable key under its own tab.
     (when unr-ags
-      (let* ((u-key '(:unread))
-             (u-col (not (null (gethash u-key collapsed)))))
-        (push (make-desk-node :kind :unread :key u-key :parent-key nil :depth 0
-                              :label "UNREAD" :agents unr-ags :collapsed u-col)
-              nodes)
-        (unless u-col
-          (dolist (a unr-ags)
-            (push (make-desk-node :kind :agent
-                                  :key (list :unread-agent (agent-host a) (agent-session-id a))
-                                  :parent-key u-key :depth 1
-                                  :label (format nil "~A @~A" (agent-display-name a) (agent-host a))
-                                  :agent a :agents (list a))
-                  nodes)))))
+      (push (make-desk-node :kind :unread :key '(:unread) :label "UNREAD" :agents unr-ags)
+            nodes))
     ;; Seed known hosts in stable declared order
     (dolist (h (store-hosts st))
       (setf (gethash (host-id h) host-map) h)
@@ -1770,7 +1772,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                 (let* ((loc (format nil "~A / ~A"
                                     (if (> (length (agent-space-name a)) 0) (agent-space-name a) "-")
                                     (if (> (length (agent-tab-title a)) 0) (agent-tab-title a) "-")))
-                       (meta (format nil "#~D ~Dx~D ~A" (agent-session-id a) (agent-cols a) (agent-rows a) badge)))
+                       (meta (if (eq (desk-node-kind node) :unread)
+                                 (format nil "@~A #~D" (agent-host a) (agent-session-id a))
+                                 (format nil "#~D ~Dx~D ~A" (agent-session-id a) (agent-cols a) (agent-rows a) badge))))
                   (grid-put g ry rx glyph scol bg +attr-bold+)
                   (grid-put g ry (+ rx 2) (agent-harness a) fg-s bg +attr-bold+ 8)
                   (grid-put g ry (+ rx 11) (agent-display-name a) cyan bg 0 (max 8 (- rw (length meta) 14)))
@@ -1859,11 +1863,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                           (add-hitbox! app y 1 split (list :desk-node ni indent))
                           (case (desk-node-kind nd)
                             (:unread
-                             (let ((caret (if (desk-node-collapsed nd) "▸" "▾"))
-                                   (badge (format nil "λ~D" (length (desk-node-agents nd)))))
-                               (grid-put g y 2 caret (if is-cur cyan green) rbg +attr-bold+)
-                               (grid-put g y 4 "λ" green rbg +attr-bold+)
-                               (grid-put g y 6 "UNREAD (DONE)" (if is-cur cyan green) rbg +attr-bold+
+                             (let ((badge (format nil "λ~D" (length (desk-node-agents nd)))))
+                               (grid-put g y 2 "λ" green rbg +attr-bold+)
+                               (grid-put g y 4 "UNREAD (DONE)  [u] jump" (if is-cur cyan green) rbg +attr-bold+
                                          (max 8 (- split 8 (length badge))))
                                (grid-put g y (max 14 (- split (length badge) 1)) badge green rbg +attr-bold+)))
                             (:host
@@ -2315,18 +2317,6 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
               (app-tx-follow app) nil
               (app-tx-scroll app) (or line-pos 0)
               (app-dirty app) t)))))
-
-(defun sync-transcript-view (app)
-  (let ((st (app-store app)))
-    (when (and (eq (store-protocol st) :v2)
-               (cl-side2:client-connected-p (store-client st)))
-      (let ((a (when (eq (app-room app) :transcript) (current-agent app)))
-            (key (store-transcript-key st)))
-        (cond ((null a) (when key (release-transcript st)))
-              ((not (and key (string= (car key) (agent-host a))
-                         (= (cdr key) (agent-session-id a))))
-               (setf (app-tx-follow app) t (app-tx-anchor app) nil)
-               (send-transcript-find st a)))))))
 
 (defun %anchored-transcript-scroll (app a turns lines)
   (let ((anchor (app-tx-anchor app)))
@@ -3618,7 +3608,8 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           "  Tab        Switch between Tree View and Flat Urgency List"
           "  g <key>    Jump directly to any visible agent by its highlighted tag"
           "  1..9       Answer the selected agent's pending side2_ask_user option"
-          "  Enter      On agent: attach F2 Term  |  On group: expand / collapse"
+          "  Enter      Attach F2 Term on an agent, expand or collapse a group"
+          "  u          Jump to the next unread agent, also available on the UNREAD count"
           "  n / +      Open Add Space / Add Tab / Add Shell dialog"
           "  d / Del    Open Delete Shell / Delete Tab / Delete Space dialog (confirm)"
           "  R          Rename focused Shell, Tab, or Space (pre-filled modal; blank clears shell)"
@@ -5268,6 +5259,8 @@ on primary-screen sessions (agy, claude, codex, bash)."
                (cond
                  ((and (eq (desk-node-kind nd) :agent) dbl)
                   (switch-room app :terminal))
+                 ((eq (desk-node-kind nd) :unread)
+                  (jump-next-unread app))
                  ((and (not (eq (desk-node-kind nd) :agent))
                        (or dbl (<= x (+ indent 2))))
                   (if (desk-node-collapsed nd)
@@ -5820,7 +5813,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
           (let* ((nodes (build-desk-tree app))
                  (nd (when (> (length nodes) 0) (aref nodes (desk-cursor-index app nodes)))))
             (when nd
-              (if (and (not (eq (desk-node-kind nd) :agent)) (not (desk-node-collapsed nd)))
+              (if (and (member (desk-node-kind nd) '(:host :space :tab)) (not (desk-node-collapsed nd)))
                   (setf (gethash (desk-node-key nd) (app-desk-collapsed app)) t
                         (app-dirty app) t)
                   (when (desk-node-parent-key nd)
@@ -5834,6 +5827,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
               (cond
                 ((eq (desk-node-kind nd) :agent)
                  (switch-room app :terminal))
+                ((eq (desk-node-kind nd) :unread) (jump-next-unread app))
                 ((desk-node-collapsed nd)
                  (remhash (desk-node-key nd) (app-desk-collapsed app))
                  (setf (app-dirty app) t))
@@ -5842,11 +5836,12 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ((and tree-mode (eql key #\Space))
           (let* ((nodes (build-desk-tree app))
                  (nd (when (> (length nodes) 0) (aref nodes (desk-cursor-index app nodes)))))
-            (when (and nd (not (eq (desk-node-kind nd) :agent)))
-              (if (desk-node-collapsed nd)
-                  (remhash (desk-node-key nd) (app-desk-collapsed app))
-                  (setf (gethash (desk-node-key nd) (app-desk-collapsed app)) t))
-              (setf (app-dirty app) t))))
+            (cond ((and nd (eq (desk-node-kind nd) :unread)) (jump-next-unread app))
+                  ((and nd (not (eq (desk-node-kind nd) :agent)))
+                   (if (desk-node-collapsed nd)
+                       (remhash (desk-node-key nd) (app-desk-collapsed app))
+                       (setf (gethash (desk-node-key nd) (app-desk-collapsed app)) t))
+                   (setf (app-dirty app) t)))))
          ((eq key :enter)
           (if tree-mode
               (let* ((nodes (build-desk-tree app))
@@ -5855,6 +5850,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                   ((null nd) nil)
                   ((eq (desk-node-kind nd) :agent)
                    (switch-room app :terminal))
+                  ((eq (desk-node-kind nd) :unread) (jump-next-unread app))
                   (t
                    (if (desk-node-collapsed nd)
                        (remhash (desk-node-key nd) (app-desk-collapsed app))
@@ -5918,11 +5914,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
               (when (string= (transcript-turn-role tr) "TOOL")
                 (setf (transcript-turn-open tr) (not (transcript-turn-open tr))
                       (app-dirty app) t)))))
-         ((eql key #\r)
-          (when a
-            (if (agent-tx-path a)
-                (send-transcript-tail (app-store app) a)
-                (send-transcript-find (app-store app) a)))))))
+         ((eql key #\r) (sync-transcript-view app :refresh)))))
     ((eq (app-room app) :yard)
      (cond
        ((eq key :tab)

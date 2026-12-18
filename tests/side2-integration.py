@@ -39,11 +39,14 @@ def main():
                 if daemon.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("Private side2d failed to start")
                 time.sleep(.01)
+            # Keep one real session alive across both authenticated connections.
+            sid = int(subprocess.check_output(
+                [exe, "ctl", "--socket", sock, "term-new", "/bin/cat"], env=env, timeout=10))
             token = json.loads(subprocess.check_output(
                 [exe, "ctl", "--socket", sock, "token", "issue", "cadrlet-test",
-                 "--scopes", "workspace:read,term:read", "--json"], env=env, timeout=10))
+                 "--scopes", "workspace:read,term:meta,term:read,prompt:read", "--json"], env=env, timeout=10))
             env.update(SIDE2D=str(exe), CADRLET_TEST_SOCKET=str(sock), CADRLET_TEST_PORT=str(port), CADRLET_TEST_TOKEN=token["token"],
-                       CADRLET_TEST_TOKEN_ID=token["token_id"])
+                       CADRLET_TEST_TOKEN_ID=token["token_id"], CADRLET_TEST_SESSION=str(sid))
             subprocess.run(["make", "test-128m"], env=env, check=True, timeout=180)
         finally:
             daemon.terminate()

@@ -104,6 +104,8 @@
   (detail "" :type string)
   (open nil))
 
+(defstruct snapshot-read operation peer again stale)
+
 ;;; ============================================================================
 ;;; Connection & Fleet State Manager (backed by cl-side2:side2-client)
 ;;; ============================================================================
@@ -117,12 +119,16 @@
    (is-fleet    :initarg :is-fleet    :initform nil :accessor store-is-fleet)
    (hosts       :initarg :hosts       :initform nil :accessor store-hosts)
    (spaces      :initarg :spaces      :initform (make-hash-table :test #'equal) :accessor store-spaces)
+   (placements :initform (make-hash-table :test #'equal) :accessor store-placements)
    (agents      :initarg :agents      :initform nil :accessor store-agents)
    (answer-ids :initform (make-hash-table :test #'equal) :reader store-answer-ids)
    (questions   :initarg :questions   :initform nil :accessor store-questions)
    (next-req-id :initarg :next-req-id :initform 1   :accessor store-next-req-id)
    (pending-reqs :initarg :pending-reqs :initform (make-hash-table :test #'equal) :accessor store-pending-reqs)
+   (awaiting-welcome :initform nil :accessor store-awaiting-welcome)
    (transcript-key :initform nil :accessor store-transcript-key)
+   (transcript-request :initform nil :accessor store-transcript-request)
+   (subscription-id :initform nil :accessor store-subscription-id)
    (attached-key :initarg :attached-key :initform nil :accessor store-attached-key)
    (sizing-policy :initarg :sizing-policy :initform "desktop-primary" :accessor store-sizing-policy)
    (send-problem :initform nil :accessor store-send-problem)
@@ -134,7 +140,9 @@
 
 (declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach)
          (ftype (function (t &optional t) t) send-workspace-get send-terminal-list)
-         (ftype (function (t) t) refresh-all-fleet-hosts!)
+         (ftype (function (t) t) release-transcript)
+         (ftype (function (t t t &optional t) t) %read-snapshot)
+         (ftype (function (t &optional t) t) refresh-all-fleet-hosts!)
          (ftype (function (t t t &optional t t) t) send-terminal-scrollback)
          (ftype (function (t t t) t) %on-cl-side2-event))
 
@@ -186,6 +194,7 @@
 
 (defun store-note-connected (store &optional (now-ms (safe-now-ms)))
   "Notify cl-side2:side2-client that (store-ws store) completed TCP+WS handshake."
+  (setf (store-awaiting-welcome store) t)
   (let ((cl (%sync-store-client-transport! store)))
     (when cl
       (cl-side2:backoff-note-connected (cl-side2:client-backoff cl) now-ms))
@@ -340,11 +349,54 @@
                 for projected = (%project-question store q)
                 unless (question-pending-p store projected) collect projected))))
 
-(defun %project-session->agent! (store s &key raw-obj)
-  "Project cl-side2:side2-session S into CADRLET's side2-agent list (creating or updating in-place)."
+(defun %place-agent! (store agent session placement)
+  "Apply a workspace binding, or clear one removed by a replacement workspace."
+  (let* ((tab (car placement))
+         (pane (cdr placement))
+         (tid (and tab (cl-side2:tab-id tab)))
+         (space-id (and tab (cl-side2:tab-space-id tab)))
+         (space (and space-id (plusp space-id) space-id))
+         (title (if tab (cl-side2:tab-title tab) ""))
+         (name (if pane (cl-side2:pane-name pane) ""))
+         (harness (and pane (cl-side2:pane-harness pane))))
+    (setf (agent-tab-id agent) (and tid (plusp tid) tid)
+          (agent-space-id agent) space
+          (agent-space-name agent) (or (space-name-for store (agent-host agent) space) "")
+          (agent-tab-title agent) title
+          (agent-pane-name agent) name
+          (agent-title agent) (cond ((plusp (length name)) name)
+                                    (tab title)
+                                    (t (cl-side2:session-title session)))
+          (cl-side2:session-tab-id session) (agent-tab-id agent)
+          (cl-side2:session-space-id session) space
+          (cl-side2:session-pane-name session) name
+          (cl-side2:session-tab-title session) title)
+    (when (plusp (length harness)) (setf (agent-harness agent) harness))))
+
+(defun %project-tabs-from-fleet! (store)
+  ;; A workspace can precede its terminals. Keep one placement per peer
+  ;; and session so a later creation or list can join it in either order.
+  (let ((fleet (cl-side2:client-fleet (store-client store)))
+        (old (store-placements store))
+        (placements (make-hash-table :test #'equal)))
+    (dolist (tab (cl-side2:fleet-list-tabs fleet))
+      (let ((host (%resolve-peer-id store (cl-side2:tab-peer-id tab))))
+        (dolist (pane (cl-side2:tab-shells tab))
+          (let ((sid (cl-side2:pane-session-id pane)))
+            (when (and sid (plusp sid) (member (cl-side2:pane-kind pane) '(nil "" "terminal") :test #'equal))
+              (setf (gethash (cons host sid) placements) (cons tab pane)))))))
+    (setf (store-placements store) placements)
+    (dolist (a (store-agents store))
+      (let* ((key (agent-key a))
+             (placement (gethash key placements))
+             (s (cl-side2:fleet-find-session fleet (cdr key) :peer-id (car key))))
+        (when (and s (or placement (gethash key old)))
+          (%place-agent! store a s placement))))))
+
+(defun %update-agent! (store s existing &optional raw-obj)
+  "Reuse the UI object for this peer/session, including its grid and reader state."
   (let* ((host (cl-side2:session-peer-id s))
          (sid (cl-side2:session-id s))
-         (existing (find-agent store host sid))
          (prev-state (when existing (agent-state existing)))
          (prev-gen (if existing (agent-generation existing) 0))
          (prev-att (when existing (agent-attention existing)))
@@ -426,43 +478,33 @@
                        (not (eq (agent-unread a) prev-unr)))))
       (touch-agent-activity! a))
     (unless existing
-      (setf (store-agents store) (append (store-agents store) (list a))))
+      (let ((placement (gethash (agent-key a) (store-placements store))))
+        (when placement (%place-agent! store a s placement))))
     a))
 
-(defun %project-tabs-from-fleet! (store &optional peer-id)
-  "Propagate tab_id, space_id, tab_title, pane_name (including explicit/absent clear) from cl-side2 fleet tabs."
-  (let ((fleet (cl-side2:client-fleet (store-client store))))
-    (dolist (tab (cl-side2:fleet-list-tabs fleet :peer-id peer-id))
-      (let ((tab-host (%resolve-peer-id store (cl-side2:tab-peer-id tab)))
-            (tab-id (cl-side2:tab-id tab))
-            (space-id (cl-side2:tab-space-id tab))
-            (tab-title (cl-side2:tab-title tab)))
-        (dolist (pane (cl-side2:tab-shells tab))
-          (let ((kind (cl-side2:pane-kind pane))
-                (sid (cl-side2:pane-session-id pane)))
-            (when (and (integerp sid)
-                       (or (null kind) (string= kind "") (string= kind "terminal")))
-              (let ((a (find-agent store tab-host sid))
-                    (s (cl-side2:fleet-find-session fleet sid :peer-id tab-host)))
-                (when a
-                  (when (and (integerp tab-id) (> tab-id 0))
-                    (setf (agent-tab-id a) tab-id))
-                  (when (and (integerp space-id) (> space-id 0))
-                    (setf (agent-space-id a) space-id)
-                    (let ((sn (space-name-for store (agent-host a) space-id)))
-                      (when (> (length sn) 0)
-                        (setf (agent-space-name a) sn))))
-                  (let ((pn (cl-side2:pane-name pane))
-                        (h (cl-side2:pane-harness pane)))
-                    (when (and (stringp h) (> (length h) 0))
-                      (setf (agent-harness a) h))
-                    (when (stringp tab-title)
-                      (setf (agent-tab-title a) tab-title))
-                    (setf (agent-pane-name a) pn
-                          (agent-title a) (if (> (length pn) 0) pn (agent-tab-title a)))
-                    (when s
-                      (setf (cl-side2:session-pane-name s) pn
-                            (cl-side2:session-tab-title s) (agent-tab-title a)))))))))))))
+(defun %project-session->agent! (store s &key raw-obj)
+  (let* ((existing (find-agent store (cl-side2:session-peer-id s) (cl-side2:session-id s)))
+         (a (%update-agent! store s existing raw-obj)))
+    (unless existing (setf (store-agents store) (append (store-agents store) (list a))))
+    a))
+
+(defun %sync-agents-from-fleet! (store &optional peer)
+  ;; The shared fleet has already pruned just the peer whose list arrived.
+  ;; Rebuild from its unique keys so an old duplicate cannot survive a refresh.
+  (let ((previous (make-hash-table :test #'equal))
+        (fleet (cl-side2:client-fleet (store-client store))))
+    (dolist (a (store-agents store))
+      (setf (gethash (agent-key a) previous) a))
+    (setf (store-agents store)
+          (loop for s in (cl-side2:fleet-list-sessions fleet)
+                for host = (cl-side2:session-peer-id s)
+                for old = (gethash (cons host (cl-side2:session-id s)) previous)
+                ;; A response for a different peer cannot reopen a locally
+                ;; closed session or change its optimistic UI state.
+                if (or (null peer) (equal host peer)) collect (%update-agent! store s old)
+                else if old collect old))
+    (%sync-questions-from-fleet! store)
+    (sort-agents! store)))
 
 ;;; ============================================================================
 ;;; Unified Terminal Grid Projection (JSON v1/v2 + S2F2 Binary v2 -> runs)
@@ -769,27 +811,64 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
 ;;; Pending Request Context Helpers & cl-side2 Event Projection Hook
 ;;; ============================================================================
 
+(defun %pending-id (store raw-id)
+  "Match a reply to the integer or decimal-string ID used on send."
+  (cond ((gethash raw-id (store-pending-reqs store)) raw-id)
+        ((integerp raw-id) (write-to-string raw-id))
+        ((stringp raw-id) (ignore-errors (parse-integer raw-id)))))
+
 (defun %pop-pending-ctx (store raw-id)
-  "Look up and remove CADRLET request context for RAW-ID (matching integer or decimal-string IDs)."
-  (when raw-id
-    (let ((ht (store-pending-reqs store)))
-      (multiple-value-bind (v found) (gethash raw-id ht)
-        (when found
-          (remhash raw-id ht)
-          (return-from %pop-pending-ctx v)))
-      (let ((alt (cond
-                   ((integerp raw-id) (format nil "~D" raw-id))
-                   ((stringp raw-id) (ignore-errors (parse-integer raw-id)))
-                   (t nil))))
-        (when alt
-          (multiple-value-bind (v found) (gethash alt ht)
-            (when found
-              (remhash alt ht)
-              (return-from %pop-pending-ctx v)))))))
-  nil)
+  (let* ((id (%pending-id store raw-id))
+         (ht (store-pending-reqs store))
+         (ctx (gethash id ht)))
+    (when (equal id (store-transcript-request store))
+      (setf (store-transcript-request store) nil))
+    (remhash id ht)
+    ctx))
+
+(defun %release-missing-transcript (store)
+  (let ((key (store-transcript-key store)))
+    (when (and key (not (find-agent store (car key) (cdr key))))
+      (release-transcript store))))
+
+(defun %invalidate-snapshot (store operation host)
+  ;; An in-flight list predates this lifecycle event. Let it finish, then
+  ;; read once more so we also pick up unrelated sessions from that peer.
+  (loop for ctx being the hash-values of (store-pending-reqs store)
+        when (and (snapshot-read-p ctx)
+                  (eq operation (snapshot-read-operation ctx))
+                  (or (null (snapshot-read-peer ctx)) (equal host (snapshot-read-peer ctx))))
+          do (setf (snapshot-read-stale ctx) t)))
+
+(defun %apply-transcript-tail (store agent res)
+  ;; The bridge restarts a truncated file at its recent tail. Otherwise
+  ;; NEXT_OFFSET is the exclusive byte boundary of the returned range.
+  (let* ((data (jget res "data" ""))
+         (next (cl-side2:parse-u64-id (jget res "next_offset" 0)))
+         (size (cl-side2:parse-u64-id (jget res "file_size" 0)))
+         (offset (agent-tx-offset agent)))
+    (cond ((truthy-json (jget res "truncated"))
+           (setf (agent-tx-turns agent) nil)
+           (clrhash (agent-tx-index agent)))
+          ((<= next offset) (return-from %apply-transcript-tail nil))
+          ((plusp offset)
+           ;; An overlapping read may contain a prefix already displayed.
+           (let* ((bytes (cl-side2:string-to-utf8-octets data))
+                  (skip (- (length bytes) (- next offset))))
+             (when (plusp skip)
+               (setf data (sb-ext:octets-to-string bytes :start skip :external-format :utf-8))))))
+    (setf (agent-tx-offset agent) next)
+    (incf (agent-tx-version agent))
+    (when (plusp (length data))
+      (parse-jsonl-chunk agent data)
+      (when (> size next) (send-transcript-tail store agent)))))
 
 (defun %handle-projected-response! (store req-name raw-id res)
   (let ((ctx (%pop-pending-ctx store raw-id)))
+    (when (eq ctx :retired) (return-from %handle-projected-response! nil))
+    (when (and (snapshot-read-p ctx) (snapshot-read-stale ctx))
+      (return-from %handle-projected-response!
+        (%read-snapshot store (snapshot-read-operation ctx) (snapshot-read-peer ctx))))
     (cond
       ((member req-name '("question.answer" "prompt.answer") :test #'string=)
        (when (typep ctx 'side2-question)
@@ -857,6 +936,10 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
                (setf (agent-space-name a) res-name))))
          (setf (store-last-note store)
                (format nil "renamed space #~A -> ~A" (or res-spid "?") res-name))))
+      ((string= req-name "transcript.subscribe")
+       (when (typep ctx 'side2-agent)
+         (setf (store-subscription-id store)
+               (cl-side2:parse-u64-id (jget res "subscription_id") :allow-nil t))))
       ((string= req-name "transcript.find")
        (when (and (typep ctx 'side2-agent) (hash-table-p res) (truthy-json (jget res "found")))
          (let ((path (jget res "path")))
@@ -866,29 +949,13 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
            (send-transcript-tail store ctx))))
       ((string= req-name "transcript.tail")
        (when (and (typep ctx 'side2-agent) (hash-table-p res))
-         (let ((data (jget res "data" ""))
-               (next-off (jget res "next_offset" 0))
-               (fsize (jget res "file_size" 0)))
-           (setf (agent-tx-offset ctx) next-off)
-           (when (> (length data) 0)
-             (parse-jsonl-chunk ctx data))
-           ;; Keep catching up automatically if more bytes remain in transcript
-           (when (and (> fsize next-off) (> (length data) 0))
-             (send-transcript-tail store ctx)))))
+         (%apply-transcript-tail store ctx res)))
       ((string= req-name "prompt.list")
        (%sync-questions-from-fleet! store)
        (sort-agents! store))
       ((or (string= req-name "inbox.list") (string= req-name "terminal.list"))
-       (let* ((fleet (cl-side2:client-fleet (store-client store)))
-              (seen (make-hash-table :test #'equal)))
-         (dolist (s (cl-side2:fleet-list-sessions fleet))
-           (let ((a (%project-session->agent! store s)))
-             (setf (gethash (agent-key a) seen) t)))
-         (setf (store-agents store)
-               (remove-if-not (lambda (a) (gethash (agent-key a) seen))
-                              (store-agents store)))
-         (%sync-questions-from-fleet! store)
-         (sort-agents! store)))
+       (%sync-agents-from-fleet! store (or (jget res "peer_id") (jget res "host")
+                                           (and (snapshot-read-p ctx) (snapshot-read-peer ctx)))))
       ((string= req-name "workspace.get")
        (%sync-spaces-from-fleet! store)
        (%project-tabs-from-fleet! store))
@@ -985,7 +1052,17 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
            ;; First probe used start_row=0; if history exceeds one chunk, fetch the tail chunk right away
            (when (and want-tail (> total (+ start-row nlines)))
              (let ((tail-start (max 0 (- total chunk))))
-               (send-terminal-scrollback store a tail-start chunk nil)))))))))
+               (send-terminal-scrollback store a tail-start chunk nil)))))))
+    (when (and (snapshot-read-p ctx) (snapshot-read-again ctx))
+      (%read-snapshot store (snapshot-read-operation ctx) (snapshot-read-peer ctx)))
+    (when (member req-name '("terminal.list" "inbox.list" "terminal.close" "tab.close" "space.delete")
+                  :test #'equal)
+      (%release-missing-transcript store))))
+
+(defun %event-peer (store msg)
+  (let ((data (cl-side2:event-payload msg)))
+    (or (jget data "peer_id") (jget data "host")
+        (jget msg "peer_id") (jget msg "host") (store-server-host store))))
 
 (defun %on-cl-side2-event (store kind payload)
   "Event hook invoked by cl-side2:side2-client after each deterministic state reduction."
@@ -995,11 +1072,18 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
          (raw-msg (cl-side2:event-payload (%store-ctx-raw-msg store))))
     (case kind
       (:welcome
+       ;; A fresh welcome replaces all sessions, including their streams.
+       (release-transcript store)
+       (maphash (lambda (id ctx)
+                  (when (snapshot-read-p ctx)
+                    (setf (gethash id (store-pending-reqs store)) :retired)))
+                (store-pending-reqs store))
        (let* ((host (cl-side2:fleet-default-peer-id fleet))
               (hosts-vec (and (hash-table-p raw-msg) (jget raw-msg "hosts")))
               (fleet-p (or (> (hash-table-count (cl-side2:fleet-hosts fleet)) 1)
                            (and (vectorp hosts-vec) (plusp (length hosts-vec))))))
          (setf (store-server-host store) host
+               (store-awaiting-welcome store) nil
                (store-protocol store) (cl-side2:client-protocol cl)
                (store-is-fleet store) fleet-p
                (store-agents store) nil
@@ -1008,11 +1092,8 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
          (when (> (length (store-hosts store)) 1)
            (setf (store-is-fleet store) t))
          (%sync-spaces-from-fleet! store)
-         (dolist (s (cl-side2:fleet-list-sessions fleet))
-           (%project-session->agent! store s))
          (%project-tabs-from-fleet! store)
-         (%sync-questions-from-fleet! store)
-         (sort-agents! store)
+         (%sync-agents-from-fleet! store)
          (setf (store-last-note store)
                (format nil "connected to ~A (~D agents, ~D prompts)"
                        host (length (store-agents store)) (length (store-questions store))))
@@ -1020,20 +1101,26 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
            (refresh-all-fleet-hosts! store))))
 
       (:workspace-updated
+       (%invalidate-snapshot store #'cl-side2:get-workspace
+                             (%event-peer store (%store-ctx-raw-msg store)))
        (%sync-spaces-from-fleet! store)
        (%project-tabs-from-fleet! store))
 
       ((:terminal-created :terminal-status :terminal-exited :terminal-detached)
+       (when (eq kind :terminal-created)
+         (%invalidate-snapshot store #'cl-side2:list-terminals (cl-side2:session-peer-id payload)))
        (%project-session->agent! store payload :raw-obj raw-msg)
        (sort-agents! store))
 
       (:terminal-removed
+       (%invalidate-snapshot store #'cl-side2:list-terminals (cl-side2:session-peer-id payload))
        (let* ((s payload)
               (a (find-agent store (cl-side2:session-peer-id s) (cl-side2:session-id s))))
          (when a
            (setf (store-agents store) (remove a (store-agents store))
                  (store-last-note store)
                  (format nil "removed #~D @ ~A" (agent-session-id a) (agent-host a))))
+         (%release-missing-transcript store)
          (sort-agents! store)))
 
       (:terminal-frame
@@ -1068,7 +1155,7 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
          (setf (store-is-fleet store) t))
        (%sync-hosts-from-fleet! store)
        (when (eq (store-protocol store) :v2)
-         (refresh-all-fleet-hosts! store)))
+         (refresh-all-fleet-hosts! store :coalesce)))
 
       (:callback-error
        (setf (%store-ctx-last-error-p store) t
@@ -1082,11 +1169,12 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
          (%handle-projected-response! store req-name raw-id res)))
 
       (:rpc-error
-       (setf (%store-ctx-last-error-p store) t)
        (let* ((err payload)
               (req-name (cl-side2:side2-rpc-error-method err))
               (raw-id (cl-side2:side2-rpc-error-request-id err))
               (ctx (%pop-pending-ctx store raw-id)))
+         (when (eq ctx :retired) (return-from %on-cl-side2-event nil))
+         (setf (%store-ctx-last-error-p store) t)
          ;; Restore the optimistic dismissal only while this exact question
          ;; remains pending. A newer epoch may already have replaced it.
          (when (and (typep ctx 'side2-question)
@@ -1112,6 +1200,8 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
                 (store-pending-reqs store))
        (clrhash (store-pending-reqs store))
        (setf (store-attached-key store) nil (store-transcript-key store) nil
+             (store-subscription-id store) nil (store-transcript-request store) nil
+             (store-awaiting-welcome store) t
              (store-last-note store) (format nil "disconnected: ~A" payload)))
 
       (:unknown-event
@@ -1150,9 +1240,33 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
               (cl-side2:session-generation s) (cl-side2:grid-generation (cl-side2:session-grid s)))
         (%project-grid-to-agent! store s :is-snapshot is-snapshot)))))
 
+(defun %current-transcript-push-p (store msg)
+  ;; Tagged streams can reuse epochs and UIDs after reopening. Older
+  ;; producers omit subscription_id and rely on the shared epoch reducer.
+  (let* ((data (cl-side2:event-payload msg))
+         (sub (jget data "subscription_id"))
+         (key (store-transcript-key store)))
+    (or (null sub)
+        (and key (eql (cl-side2:parse-u64-id sub) (store-subscription-id store))
+             (equal (car key) (%event-peer store msg))
+             (eql (cdr key) (cl-side2:parse-u64-id (jget data "session_id") :allow-nil t))))))
+
 (defun handle-side2-message (store msg)
   "Project a single decoded message while the shared client applies it."
-  (let ((decoded (if (stringp msg) (json-parse msg) msg)))
+  (let* ((decoded (if (stringp msg) (json-parse msg) msg))
+         (type (jget decoded "type"))
+         (id (jget decoded "id")))
+    ;; cl-side2 reduces a reply BEFORE notifying the UI. Complete a superseded
+    ;; read with its original envelope, withholding the obsolete snapshot from
+    ;; both the fleet and the view. Keep generation and correlation checks.
+    (when (equal type "response")
+      (let ((ctx (gethash (%pending-id store id) (store-pending-reqs store))))
+        (when (or (eq :retired ctx) (and (snapshot-read-p ctx) (snapshot-read-stale ctx)))
+          (setf decoded (jhash "type" type "id" id "ok" (jget decoded "ok")
+                               "conn_generation" (jget decoded "conn_generation"))))))
+    (when (and (equal (if (equal type "event") (jget decoded "event") type) "transcript.entries")
+               (not (%current-transcript-push-p store decoded)))
+      (return-from handle-side2-message (values nil nil)))
     (setf (%store-ctx-raw-msg store) decoded
           (%store-ctx-last-kind store) nil
           (%store-ctx-last-error-p store) nil)
@@ -1283,40 +1397,53 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
               :peer-id (%agent-peer store agent))))
 
 (defun release-transcript (store)
-  (let ((key (store-transcript-key store)))
+  (let ((key (store-transcript-key store))
+        (pending (store-transcript-request store)))
     (when key
       (when (and (eq (store-protocol store) :v2)
                  (cl-side2:client-connected-p (store-client store)))
         (unless (%request store nil #'cl-side2:unsubscribe-transcript (cdr key)
                           :peer-id (when (store-is-fleet store) (car key)))
           (return-from release-transcript nil)))
-      (setf (store-transcript-key store) nil))))
+      (when pending (setf (gethash pending (store-pending-reqs store)) :retired))
+      (setf (store-transcript-request store) nil
+            (store-subscription-id store) nil
+            (store-transcript-key store) nil))))
+
+(defun %transcript-request (store agent operation &rest args)
+  ;; Only one foreground read may own the next cursor, including during
+  ;; automatic v1 catch-up or while an asynchronous v2 lookup is pending.
+  (when (and agent (not (store-awaiting-welcome store)))
+    (let ((key (agent-key agent)))
+      (unless (equal key (store-transcript-key store))
+        (release-transcript store)
+        (when (store-transcript-key store) (return-from %transcript-request nil)))
+      (unless (store-transcript-request store)
+        (let ((id (apply #'%request store agent operation args)))
+          (when id
+            (setf (store-transcript-key store) key
+                  (store-transcript-request store) id)))))))
 
 (defun send-transcript-find (store agent)
   (when agent
     (let ((id (agent-session-id agent)) (peer (%agent-peer store agent)))
       (if (eq (store-protocol store) :v2)
-          (let* ((key (agent-key agent))
-                 (same (equal key (store-transcript-key store)))
-                 (s (and same (cl-side2:fleet-find-session
-                               (cl-side2:client-fleet (store-client store))
-                               id :peer-id (agent-host agent)))))
-            (unless same
-              (release-transcript store)
-              (when (store-transcript-key store) (return-from send-transcript-find nil)))
-            ;; Reopening a closed view needs a snapshot even if the daemon
-            ;; reused the same numeric epoch for a new stream.
-            (let ((rid (%request store agent #'cl-side2:subscribe-transcript id :peer-id peer
+          ;; Reopening a closed view needs a snapshot even if the daemon
+          ;; reused the same numeric epoch for a new stream.
+          (let ((s (and (store-subscription-id store)
+                        (equal (agent-key agent) (store-transcript-key store))
+                        (cl-side2:fleet-find-session (cl-side2:client-fleet (store-client store))
+                                                     id :peer-id (agent-host agent)))))
+            (%transcript-request store agent #'cl-side2:subscribe-transcript id :peer-id peer
                                  :epoch (and s (cl-side2:session-transcript-epoch s))
-                                 :cursor (and s (cl-side2:session-transcript-cursor s)))))
-              (when rid (setf (store-transcript-key store) key))
-              rid))
-          (%request store agent #'cl-side2:find-transcript id :peer-id peer)))))
+                                 :cursor (and s (cl-side2:session-transcript-cursor s))))
+          (%transcript-request store agent #'cl-side2:find-transcript id :peer-id peer)))))
 
 (defun send-transcript-tail (store agent)
   (when (and agent (agent-tx-path agent))
-    (%request store agent #'cl-side2:tail-transcript (agent-tx-path agent) (agent-tx-offset agent)
-              :peer-id (%agent-peer store agent))))
+    (%transcript-request store agent #'cl-side2:tail-transcript
+                         (agent-tx-path agent) (agent-tx-offset agent)
+                         :peer-id (%agent-peer store agent))))
 
 (defun send-space-create (store host name &key cwd (template "shell"))
   (when (%clean-field name)
@@ -1337,29 +1464,40 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
                       :test #'string=)))))
 
 
+(defun %read-snapshot (store operation host &optional coalesce)
+  "Bound automatic refreshes to one pending request and one follow-up per peer and method."
+  (let* ((pending (store-pending-reqs store))
+         (peer (or host (when (eq (store-protocol store) :v2) (store-server-host store))))
+         (old (loop for id being the hash-keys of pending using (hash-value ctx)
+                    when (and (snapshot-read-p ctx)
+                              (eq operation (snapshot-read-operation ctx))
+                              (equal peer (snapshot-read-peer ctx)))
+                      return id)))
+    (if (and old coalesce)
+        (progn (setf (snapshot-read-again (gethash old pending)) t) old)
+        (let ((id (%request store (make-snapshot-read :operation operation :peer peer)
+                            operation :peer-id host)))
+          ;; An explicit refresh supersedes an older in-flight snapshot only
+          ;; after the replacement was actually queued.
+          (when (and id old) (setf (gethash old pending) :retired))
+          id))))
+
 (defun send-workspace-get (store &optional host)
-  (%request store nil #'cl-side2:get-workspace :peer-id host))
+  (%read-snapshot store #'cl-side2:get-workspace host))
 
 (defun send-terminal-list (store &optional host)
-  (%request store nil #'cl-side2:list-terminals :peer-id host))
+  (%read-snapshot store #'cl-side2:list-terminals host))
 
-(defun refresh-all-fleet-hosts! (store)
-  "Fan out workspace.get, terminal.list and prompt.list with \"host\" for every connected host in :v2 mode.
-Falls back to single-host refresh in :v1 mode."
+(defun refresh-all-fleet-hosts! (store &optional coalesce)
+  "Refresh connected peers individually in v2 and the whole inbox in v1."
   (let ((cl (%sync-store-client-transport! store)))
     (when (and cl (cl-side2:client-transport cl) (cl-side2:client-connected-p cl))
       (if (eq (store-protocol store) :v2)
           (let ((hosts (remove-if-not #'%host-connected-p (store-hosts store))))
-            (if hosts
-                (dolist (h hosts)
-                  (let ((pid (host-id h)))
-                    (send-workspace-get store pid)
-                    (send-terminal-list store pid)
-                    (%request store nil #'cl-side2:list-prompts :peer-id pid)))
-                (progn
-                  (send-workspace-get store (store-server-host store))
-                  (send-terminal-list store (store-server-host store))
-                  (%request store nil #'cl-side2:list-prompts :peer-id (store-server-host store)))))
+            (dolist (pid (if hosts (mapcar #'host-id hosts) (list (store-server-host store))))
+              (%read-snapshot store #'cl-side2:get-workspace pid coalesce)
+              (%read-snapshot store #'cl-side2:list-terminals pid coalesce)
+              (%read-snapshot store #'cl-side2:list-prompts pid coalesce)))
           (progn
             (send-terminal-list store)
             (send-workspace-get store))))))
