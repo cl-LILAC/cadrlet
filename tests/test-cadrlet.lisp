@@ -987,6 +987,48 @@
     (handle-key app '(:mouse :right 20 10 :press))
     (check "f2-right-click-snaps-live" (= (agent-sb-offset a) 0))))
 
+(let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
+       (st (make-instance 'side2-store :transport tr :protocol :v2))
+       (client (store-client st))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 24)))
+       (a (make-instance 'side2-agent :host "local" :session-id 8))
+       (b (make-instance 'side2-agent :host "remote" :session-id 8)))
+  (cl-side2:client-connect client)
+  (cl-side2:client-poll client 1000)
+  (setf (store-agents st) (list a b) (store-is-fleet st) t (app-room app) :transcript)
+  (sync-transcript-view app)
+  (sync-transcript-view app)
+  (setf (app-selected-key app) (agent-key b))
+  (sync-transcript-view app)
+  (switch-room app :desk)
+  (let ((wire (mapcar (lambda (p) (json-parse (cdr p))) (cl-side2:mock-transport-sent-messages tr))))
+    (check "transcript-switch-host-and-leave-releases-exactly-once"
+           (equal (mapcar (lambda (msg) (list (jget msg "type") (jget msg "host"))) wire)
+                  '(("transcript.subscribe" "local") ("transcript.unsubscribe" "local")
+                    ("transcript.subscribe" "remote") ("transcript.unsubscribe" "remote")))))
+  (setf (app-selected-key app) (agent-key a) (app-room app) :transcript)
+  (flet ((feed (start end epoch)
+           (cl-side2::%reduce-transcript-entries
+            client (cl-side2:jhash
+                    "session_id" "8" "peer_id" "local" "epoch" epoch
+                    "entries" (coerce (loop for i from start below end
+                                           collect (cl-side2:jhash "uid" (write-to-string i) "rev" 1
+                                                                   "display_pos" i "role" "user" "text" "hello"))
+                                      'vector)))))
+    (feed 0 170 1)
+    (setf (app-tx-follow app) nil (app-tx-scroll app) 40)
+    (render-transcript app)
+    (let ((anchor (third (app-tx-anchor app))))
+      (feed 170 171 1)
+      (render-transcript app)
+      (check "transcript-reader-preserves-scroll-under-trimming"
+             (and (eq anchor (third (app-tx-anchor app))) (= 38 (app-tx-scroll app))
+                  (= 160 (length (agent-tx-turns a))) (= 160 (hash-table-count (agent-tx-index a))))))
+    (feed 0 1 2)
+    (check "transcript-window-resets"
+           (and (= 1 (length (agent-tx-turns a))) (= 1 (hash-table-count (agent-tx-index a)))
+                (not (agent-tx-partial a))))))
+
 ;; 6j. Phase 2.3 cl-side2/core integration: v1+v2 reduction, lifecycle, S2F2, TranscriptStream,
 ;;     CRUD via mock-transport, scrollback resilience, handshake, token fallback & PAM greeter isolation
 (let* ((tr-v2 (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
@@ -1071,6 +1113,7 @@
            (and (= (length (agent-tx-turns a)) 2)
                 (string= (transcript-turn-role (first (agent-tx-turns a))) "USER")
                 (search "running" (transcript-turn-summary (second (agent-tx-turns a))))))
+    (setf (transcript-turn-open (second (agent-tx-turns a))) t)
     ;; Revise t1 rev 2 (complete), then send stale rev 1 (must NOT overwrite rev 2!)
     (handle-side2-raw-message
      st-v2
@@ -1084,6 +1127,7 @@
        \"data\":{\"peer_id\":\"steam-machine1\",\"session_id\":\"~D\",\"epoch\":\"1\",\"change_cursor\":\"12\",
          \"entries\":[{\"uid\":\"t1\",\"display_pos\":1,\"rev\":1,\"role\":\"tool\",\"kind\":\"tool\",\"tool_name\":\"bash\",\"status\":\"running\",\"detail\":\"stale\"}]}}"
              big-sid))
+    (check "v2-transcript-fold-preserved" (transcript-turn-open (second (agent-tx-turns a))))
     (check "v2-transcript-monotonic-rev"
            (and (= (length (agent-tx-turns a)) 2)
                 (string= (transcript-turn-summary (second (agent-tx-turns a))) "bash")

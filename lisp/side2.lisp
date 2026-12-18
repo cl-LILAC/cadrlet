@@ -66,6 +66,9 @@
    ;; Transcript tail / v2 TranscriptStream state
    (tx-path      :initarg :tx-path      :initform nil :accessor agent-tx-path)
    (tx-offset    :initarg :tx-offset    :initform 0   :accessor agent-tx-offset)
+   (tx-index :initform (make-hash-table :test #'equal) :reader agent-tx-index)
+   (tx-version :initform 0 :accessor agent-tx-version)
+   (tx-partial :initform nil :accessor agent-tx-partial)
    (tx-turns     :initarg :tx-turns     :initform nil :accessor agent-tx-turns)))
 
 (defun agent-display-name (a)
@@ -95,6 +98,7 @@
             (string-upcase (agent-state a)))))
 
 (defstruct transcript-turn
+  uid (pos 0)
   (role "ASST" :type string)
   (summary "" :type string)
   (detail "" :type string)
@@ -118,6 +122,7 @@
    (questions   :initarg :questions   :initform nil :accessor store-questions)
    (next-req-id :initarg :next-req-id :initform 1   :accessor store-next-req-id)
    (pending-reqs :initarg :pending-reqs :initform (make-hash-table :test #'equal) :accessor store-pending-reqs)
+   (transcript-key :initform nil :accessor store-transcript-key)
    (attached-key :initarg :attached-key :initform nil :accessor store-attached-key)
    (sizing-policy :initarg :sizing-policy :initform "desktop-primary" :accessor store-sizing-policy)
    (last-note   :initarg :last-note   :initform "" :accessor store-last-note)
@@ -560,44 +565,59 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
         (cl-side2:grid-clear-dirty g)))
     a))
 
+(defun %update-transcript-turn (turn entry)
+  ;; Keep the same object, including the reader's fold state.
+  (let* ((name (cl-side2:chat-entry-tool-name entry))
+         (status (cl-side2:chat-entry-status entry))
+         (text (cl-side2:chat-entry-text entry))
+         (detail (cl-side2:chat-entry-detail entry))
+         (role (cond ((or (string-equal (cl-side2:chat-entry-role entry) "tool")
+                          (string-equal (cl-side2:chat-entry-kind entry) "tool")
+                          (plusp (length name))) "TOOL")
+                     ((string-equal (cl-side2:chat-entry-role entry) "user") "USER")
+                     (t "ASST")))
+         (result (if (and (string= role "TOOL") (plusp (length text))) text
+                     (if (plusp (length detail)) detail text))))
+    (setf (transcript-turn-role turn) role
+          (transcript-turn-summary turn)
+          (cond ((zerop (length name)) text)
+                ((and (plusp (length status)) (not (string-equal status "complete")))
+                 (format nil "~A [~A]" name status))
+                (t name))
+          (transcript-turn-detail turn) (subseq result 0 (min 2000 (length result))))))
+
 (defun %project-transcript-from-session! (store s)
-  "Project cl-side2 v2 TranscriptStream entries into CADRLET's agent-tx-turns."
+  "Retain the latest 160 turns and revise only changed entries."
   (let ((a (find-agent store (cl-side2:session-peer-id s) (cl-side2:session-id s))))
     (when a
-      (let* ((entries (cl-side2:session-transcript-list s))
-             (turns
-               (loop for e in entries
-                     for role-raw = (cl-side2:chat-entry-role e)
-                     for kind-raw = (cl-side2:chat-entry-kind e)
-                     for role = (cond
-                                  ((or (string-equal role-raw "tool")
-                                       (string-equal kind-raw "tool")
-                                       (> (length (cl-side2:chat-entry-tool-name e)) 0))
-                                   "TOOL")
-                                  ((string-equal role-raw "user") "USER")
-                                  (t "ASST"))
-                     for summary = (if (string= role "TOOL")
-                                       (let ((tn (cl-side2:chat-entry-tool-name e))
-                                             (st (cl-side2:chat-entry-status e)))
-                                         (if (> (length tn) 0)
-                                             (if (and (stringp st) (> (length st) 0)
-                                                      (not (string-equal st "complete")))
-                                                 (format nil "~A [~A]" tn st)
-                                                 tn)
-                                             (cl-side2:chat-entry-text e)))
-                                       (cl-side2:chat-entry-text e))
-                     for detail = (if (> (length (cl-side2:chat-entry-detail e)) 0)
-                                      (cl-side2:chat-entry-detail e)
-                                      (cl-side2:chat-entry-text e))
-                     collect (make-transcript-turn
-                              :role role
-                              :summary summary
-                              :detail (subseq detail 0 (min 2000 (length detail)))
-                              :open nil))))
-        (setf (agent-tx-turns a)
-              (if (> (length turns) 160)
-                  (subseq turns (- (length turns) 160))
-                  turns))))))
+      (let ((index (agent-tx-index a))
+            (changes (cl-side2:session-transcript-changes s))
+            (removed (cl-side2:session-transcript-removed-uids s))
+            (reset (cl-side2:session-transcript-reset-p s)))
+        (when (or changes removed reset) (incf (agent-tx-version a)))
+        (when reset
+          (setf (agent-tx-turns a) nil (agent-tx-partial a) nil)
+          (clrhash index))
+        (when (cl-side2:session-transcript-truncated-p s) (setf (agent-tx-partial a) t))
+        (dolist (uid removed)
+          (let ((turn (gethash uid index)))
+            (when turn
+              (remhash uid index)
+              (setf (agent-tx-turns a) (delete turn (agent-tx-turns a) :count 1)))))
+        (dolist (entry (last changes 160))
+          (let* ((uid (cl-side2:chat-entry-uid entry))
+                 (pos (cl-side2:chat-entry-display-pos entry))
+                 (turn (gethash uid index)))
+            (unless turn
+              (setf turn (make-transcript-turn :uid uid :pos pos)
+                    (gethash uid index) turn
+                    (agent-tx-turns a) (merge 'list (agent-tx-turns a) (list turn) #'<
+                                              :key #'transcript-turn-pos))
+              (when (> (hash-table-count index) 160)
+                (remhash (transcript-turn-uid (pop (agent-tx-turns a))) index)))
+            (%update-transcript-turn turn entry)))
+        (when (> (hash-table-count (cl-side2:session-transcript-entries s)) 160)
+          (setf (agent-tx-partial a) t))))))
 
 ;;; ============================================================================
 ;;; Legacy v1 JSONL Transcript Parser (Claude Code, Codex, Antigravity)
@@ -1090,7 +1110,7 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
                     (setf (agent-sb-pending (first ctx)) nil)))
                 (store-pending-reqs store))
        (clrhash (store-pending-reqs store))
-       (setf (store-attached-key store) nil
+       (setf (store-attached-key store) nil (store-transcript-key store) nil
              (store-last-note store) (format nil "disconnected: ~A" payload)))
 
       (:unknown-event
@@ -1247,16 +1267,32 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
     (%request store nil #'cl-side2:resize-terminal (agent-session-id agent) cols rows
               :peer-id (%agent-peer store agent))))
 
+(defun release-transcript (store)
+  (let ((key (store-transcript-key store)))
+    (when key
+      (when (and (eq (store-protocol store) :v2)
+                 (cl-side2:client-connected-p (store-client store)))
+        (%request store nil #'cl-side2:unsubscribe-transcript (cdr key)
+                  :peer-id (when (store-is-fleet store) (car key))))
+      (setf (store-transcript-key store) nil))))
+
 (defun send-transcript-find (store agent)
   (when agent
     (let ((id (agent-session-id agent)) (peer (%agent-peer store agent)))
       (if (eq (store-protocol store) :v2)
-          (let ((s (cl-side2:fleet-find-session (cl-side2:client-fleet (store-client store))
-                                                id :peer-id (agent-host agent))))
-            (%request store agent #'cl-side2:subscribe-transcript id :peer-id peer
-                      :epoch (and s (cl-side2:session-transcript-epoch s))
-                      :cursor (and s (plusp (cl-side2:session-transcript-cursor s))
-                                   (cl-side2:session-transcript-cursor s))))
+          (let* ((key (agent-key agent))
+                 (same (equal key (store-transcript-key store)))
+                 (s (and same (cl-side2:fleet-find-session
+                               (cl-side2:client-fleet (store-client store))
+                               id :peer-id (agent-host agent)))))
+            (unless same (release-transcript store))
+            ;; Reopening a closed view needs a snapshot even if the daemon
+            ;; reused the same numeric epoch for a new stream.
+            (let ((rid (%request store agent #'cl-side2:subscribe-transcript id :peer-id peer
+                                 :epoch (and s (cl-side2:session-transcript-epoch s))
+                                 :cursor (and s (cl-side2:session-transcript-cursor s)))))
+              (when rid (setf (store-transcript-key store) key))
+              rid))
           (%request store agent #'cl-side2:find-transcript id :peer-id peer)))))
 
 (defun send-transcript-tail (store agent)

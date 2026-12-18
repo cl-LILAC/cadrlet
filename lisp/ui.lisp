@@ -55,6 +55,7 @@
    (pan-x            :initform 0     :accessor app-pan-x)
    (pan-y            :initform 0     :accessor app-pan-y)
    (tx-scroll        :initform 0     :accessor app-tx-scroll)
+   (tx-anchor        :initform nil   :accessor app-tx-anchor)
    (tx-selected      :initform 0     :accessor app-tx-selected)
    (tx-follow        :initform t     :accessor app-tx-follow)
    ;; F4 Glish / Listener state
@@ -941,6 +942,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
          (old-snap (when want-fs-fx (snapshot-grid-cells (app-grid app)))))
     (when changed
       (setf (app-ui-hitboxes app) nil)
+      (when (eq (app-room app) :transcript)
+        (release-transcript (app-store app))
+        (setf (app-tx-anchor app) nil))
       (when (eq (app-room app) :terminal)
         (let* ((store (app-store app)) (key (store-attached-key store)))
           (when key
@@ -2044,6 +2048,29 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
               (app-tx-scroll app) (or line-pos 0)
               (app-dirty app) t)))))
 
+(defun sync-transcript-view (app)
+  (let ((st (app-store app)))
+    (when (and (eq (store-protocol st) :v2)
+               (cl-side2:client-connected-p (store-client st)))
+      (let ((a (when (eq (app-room app) :transcript) (current-agent app)))
+            (key (store-transcript-key st)))
+        (cond ((null a) (when key (release-transcript st)))
+              ((not (and key (string= (car key) (agent-host a))
+                         (= (cdr key) (agent-session-id a))))
+               (setf (app-tx-follow app) t (app-tx-anchor app) nil)
+               (send-transcript-find st a)))))))
+
+(defun %anchored-transcript-scroll (app a turns lines)
+  (let ((anchor (app-tx-anchor app)))
+    (if (and anchor (eq a (first anchor))
+             (/= (agent-tx-version a) (second anchor)))
+        (let* ((ti (position (third anchor) turns))
+               (start (and ti (position ti lines :key #'first)))
+               (selected (position (fifth anchor) turns)))
+          (setf (app-tx-selected app) (or selected ti 0))
+          (if start (+ start (fourth anchor)) 0))
+        (app-tx-scroll app))))
+
 (defun render-transcript (app)
   (let* ((g (app-grid app))
          (cols (cell-grid-cols g))
@@ -2082,7 +2109,7 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
               (max-scr (max 0 (- total avail)))
               (scr (if (app-tx-follow app)
                        max-scr
-                       (max 0 (min max-scr (app-tx-scroll app)))))
+                       (max 0 (min max-scr (%anchored-transcript-scroll app a turns dlines)))))
               (pct (if (zerop max-scr) 100 (round (* 100.0 (/ scr max-scr))))))
          (setf (app-tx-scroll app) scr)
          ;; Keep tx-selected in sync with visible viewport when scrolling
@@ -2091,10 +2118,16 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
                  (bot-ti (first (aref dlines (min (1- total) (+ scr avail -1))))))
              (when (or (< (app-tx-selected app) top-ti) (> (app-tx-selected app) bot-ti))
                (setf (app-tx-selected app) (if (app-tx-follow app) bot-ti top-ti)))))
-         (let ((hdr (format nil "LOG · ~A@~A :: ~A (~D turns · ~D%~A)"
+         (setf (app-tx-anchor app)
+               (when (and (not (app-tx-follow app)) (< scr total))
+                 (let ((ti (first (aref dlines scr))))
+                   (list a (agent-tx-version a) (nth ti turns)
+                         (- scr (position ti dlines :key #'first))
+                         (nth (app-tx-selected app) turns)))))
+         (let ((hdr (format nil "LOG · ~A@~A :: ~A (~D turns~A · ~D%~A)"
                             (agent-harness a) (agent-host a)
                             (agent-header-label a)
-                            (length turns) pct (if (app-tx-follow app) " FOLLOW" "")))
+                            (length turns) (if (agent-tx-partial a) " recent" "") pct (if (app-tx-follow app) " FOLLOW" "")))
                (hint "j/k scroll  n/p turn  Space fold  G end  r tail"))
            (grid-put g 1 2 hdr cyan bg +attr-bold+ (max 12 (- cols (length hint) 4)))
            (grid-put g 1 (max 2 (- cols (length hint) 1)) hint dim bg))
@@ -5726,6 +5759,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
                      (app-last-echo app) "; returned from interactive shell"
                      (app-dirty app) t))
              (when (app-dirty app)
+               (sync-transcript-view app)
                (render-app app))
              (let* ((ws (store-ws (app-store app)))
                     (ws-fd (if (and ws (ws-client-connected ws)) (ws-client-fd ws) -1))
