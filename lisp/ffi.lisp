@@ -147,6 +147,19 @@
 (defun fd-write-string (fd str)
   (fd-write-octets fd (sb-ext:string-to-octets str :external-format :utf-8)))
 
+(defun %ensure-writable-octets (buf cap)
+  "Touch one byte per 4 KiB page of BUF so SBCL gencgc unprotects any promoted
+PROT_READ page in Lisp before a foreign routine writes into BUF."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buf)
+           (type fixnum cap))
+  (let ((n (min cap (length buf))))
+    (declare (type fixnum n))
+    (when (> n 0)
+      (loop for i of-type fixnum from 0 below n by 4096
+            do (setf (aref buf i) 0))
+      (setf (aref buf (the fixnum (1- n))) 0)))
+  (values))
+
 (defun fd-read-into (fd buf &optional (max-bytes (length buf)))
   "Read up to MAX-BYTES from FD directly into preallocated octet vector BUF (zero allocation).
 Returns (values n status) where status is :ok (n > 0), :again (0), :eof (0), or :error (0)."
@@ -155,6 +168,7 @@ Returns (values n status) where status is :ok (n > 0), :again (0), :eof (0), or 
   (let ((cap (min max-bytes (length buf))))
     (declare (type fixnum cap))
     (sb-sys:with-pinned-objects (buf)
+      (%ensure-writable-octets buf cap)
       (let ((n (%cadrlet-read-fd fd (sb-sys:vector-sap buf) cap)))
         (cond
           ((> n 0) (values n :ok))
@@ -166,6 +180,7 @@ Returns (values n status) where status is :ok (n > 0), :again (0), :eof (0), or 
   "Returns (values octets status) where status is :ok, :again, :eof, or :error."
   (let ((buf (make-array max-bytes :element-type '(unsigned-byte 8))))
     (sb-sys:with-pinned-objects (buf)
+      (%ensure-writable-octets buf max-bytes)
       (let ((n (%cadrlet-read-fd fd (sb-sys:vector-sap buf) max-bytes)))
         (cond
           ((> n 0) (values (subseq buf 0 n) :ok))
@@ -196,6 +211,7 @@ Returns (values n status) where status is :ok (n > 0), :again (0), :eof (0), or 
 (defun drain-signals ()
   (let ((buf (make-array 32 :element-type '(unsigned-byte 8))))
     (sb-sys:with-pinned-objects (buf)
+      (%ensure-writable-octets buf 32)
       (let ((n (%cadrlet-signal-drain (sb-sys:vector-sap buf) 32)))
         (if (> n 0)
             (loop for i below n collect (aref buf i))

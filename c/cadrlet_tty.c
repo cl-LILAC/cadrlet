@@ -100,9 +100,14 @@ int cadrlet_signal_fd(void) {
 }
 
 int cadrlet_signal_drain(uint8_t *buf, int cap) {
-    if (g_sig_pipe[0] < 0 || cap <= 0) return 0;
-    ssize_t n = read(g_sig_pipe[0], buf, (size_t)cap);
+    if (g_sig_pipe[0] < 0 || !buf || cap <= 0) return 0;
+    /* Bounce through C stack memory so read(2) never hits EFAULT on an SBCL
+     * gencgc PROT_READ write-barrier page. */
+    uint8_t tmp[64];
+    int want = cap < (int)sizeof(tmp) ? cap : (int)sizeof(tmp);
+    ssize_t n = read(g_sig_pipe[0], tmp, (size_t)want);
     if (n < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ? 0 : -1;
+    if (n > 0) memcpy(buf, tmp, (size_t)n);
     return (int)n;
 }
 
@@ -148,13 +153,25 @@ int cadrlet_poll_io(const int *fds, int n, int timeout_ms, uint16_t *revents_out
 }
 
 int cadrlet_read_fd(int fd, uint8_t *buf, int cap) {
-    if (fd < 0 || cap <= 0) return -1;
+    if (fd < 0 || !buf || cap <= 0) return -1;
+    /* Always read into C stack memory first, then memcpy into BUF.
+     * On SBCL gencgc without soft card marks (e.g., 32-bit x86), promoted Lisp
+     * heap pages are mprotect(PROT_READ); kernel copy_to_user() returns EFAULT
+     * (and drops TTY bytes!) instead of raising SIGSEGV for the write barrier. */
+    uint8_t tmp[4096];
+    int want = cap < (int)sizeof(tmp) ? cap : (int)sizeof(tmp);
     for (;;) {
-        ssize_t n = read(fd, buf, (size_t)cap);
+        ssize_t n = read(fd, tmp, (size_t)want);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) return -2;
             return -1;
+        }
+        if (n > 0) {
+            memcpy(buf, tmp, (size_t)n);
+            /* Scrub stack copy (stdin may carry Wi-Fi passphrases or tokens). */
+            volatile uint8_t *p = tmp;
+            for (ssize_t i = 0; i < n; i++) p[i] = 0;
         }
         return (int)n;
     }

@@ -3048,5 +3048,41 @@
   (check "bg-dirty-coalesces-within-render-interval"
          (= (compute-poll-timeout-ms app 1040) (- +bg-render-interval-ms+ 40))))
 
+;;; ============================================================================
+;;; 16. GC Write-Barrier Safe FFI Reads (Bounce Buffer + Multi-Chunk)
+;;; ============================================================================
+(ensure-tty-shim)
+(multiple-value-bind (rc rfd wfd) (%cadrlet-cancel-pipe)
+  (check "ffi-read-pipe-created" (and (zerop rc) (>= rfd 0) (>= wfd 0)))
+  (unwind-protect
+       (progn
+         (%cadrlet-set-nonblock rfd 1)
+         (let ((buf (make-array 4096 :element-type '(unsigned-byte 8)))
+               (payload (sb-ext:string-to-octets "jjj" :external-format :utf-8)))
+           (sb-ext:gc :full t)
+           (check "ffi-read-into-empty-returns-again"
+                  (multiple-value-bind (n st) (fd-read-into rfd buf)
+                    (and (zerop n) (eq st :again))))
+           (fd-write-octets wfd payload)
+           (check "ffi-read-into-after-full-gc"
+                  (multiple-value-bind (n st) (fd-read-into rfd buf)
+                    (and (= n 3) (eq st :ok)
+                         (equalp (subseq buf 0 3) payload)))))
+         ;; Multi-chunk read larger than the 4096-byte C bounce buffer
+         (let ((big (make-array 9000 :element-type '(unsigned-byte 8))))
+           (dotimes (i 9000) (setf (aref big i) (mod (* i 31) 251)))
+           (fd-write-octets wfd big)
+           (let ((got (fd-read-exact rfd 9000)))
+             (check "ffi-read-exact-multi-chunk"
+                    (and got (= (length got) 9000) (equalp got big)))))
+         (%cadrlet-close-fd wfd)
+         (setf wfd -1)
+         (let ((buf (make-array 64 :element-type '(unsigned-byte 8))))
+           (check "ffi-read-into-eof-after-close"
+                  (multiple-value-bind (n st) (fd-read-into rfd buf)
+                    (and (zerop n) (eq st :eof))))))
+    (when (>= rfd 0) (%cadrlet-close-fd rfd))
+    (when (>= wfd 0) (%cadrlet-close-fd wfd))))
+
 (format t "CADRLET TESTS: ~D passed, ~D failed~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
