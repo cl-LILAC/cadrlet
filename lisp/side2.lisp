@@ -140,8 +140,9 @@
 
 (declaim (ftype (function (t t) t) send-transcript-tail send-terminal-detach)
          (ftype (function (t &optional t) t) send-workspace-get send-terminal-list)
-         (ftype (function (t) t) release-transcript)
+         (ftype (function (t) t) release-transcript %host-connected-p)
          (ftype (function (t t t &optional t) t) %read-snapshot)
+         (ftype (function (t t &optional t) t) refresh-fleet-hosts!)
          (ftype (function (t &optional t) t) refresh-all-fleet-hosts!)
          (ftype (function (t t t &optional t t) t) send-terminal-scrollback)
          (ftype (function (t t t) t) %on-cl-side2-event))
@@ -1151,11 +1152,21 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
        (%sync-questions-from-fleet! store))
 
       (:fleet-updated
-       (when (> (hash-table-count (cl-side2:fleet-hosts fleet)) 1)
-         (setf (store-is-fleet store) t))
-       (%sync-hosts-from-fleet! store)
-       (when (eq (store-protocol store) :v2)
-         (refresh-all-fleet-hosts! store :coalesce)))
+       (let ((prev-connected (mapcar #'host-id
+                                     (remove-if-not #'%host-connected-p (store-hosts store)))))
+         (when (> (hash-table-count (cl-side2:fleet-hosts fleet)) 1)
+           (setf (store-is-fleet store) t))
+         (%sync-hosts-from-fleet! store)
+         (when (eq (store-protocol store) :v2)
+           ;; Routine RTT/heartbeat fleet.updated broadcasts keep the same
+           ;; connected peer set; only fan out snapshots for newly connected peers.
+           (let ((newly-connected
+                   (loop for h in (store-hosts store)
+                         when (and (%host-connected-p h)
+                                   (not (member (host-id h) prev-connected :test #'equal)))
+                           collect (host-id h))))
+             (when newly-connected
+               (refresh-fleet-hosts! store newly-connected :coalesce))))))
 
       (:callback-error
        (setf (%store-ctx-last-error-p store) t
@@ -1488,19 +1499,25 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
 (defun send-terminal-list (store &optional host)
   (%read-snapshot store #'cl-side2:list-terminals host))
 
-(defun refresh-all-fleet-hosts! (store &optional coalesce)
-  "Refresh connected peers individually in v2 and the whole inbox in v1."
+(defun refresh-fleet-hosts! (store peer-ids &optional coalesce)
+  "Refresh only the named v2 PEER-IDS (or whole inbox in v1)."
   (let ((cl (%sync-store-client-transport! store)))
     (when (and cl (cl-side2:client-transport cl) (cl-side2:client-connected-p cl))
       (if (eq (store-protocol store) :v2)
-          (let ((hosts (remove-if-not #'%host-connected-p (store-hosts store))))
-            (dolist (pid (if hosts (mapcar #'host-id hosts) (list (store-server-host store))))
-              (%read-snapshot store #'cl-side2:get-workspace pid coalesce)
-              (%read-snapshot store #'cl-side2:list-terminals pid coalesce)
-              (%read-snapshot store #'cl-side2:list-prompts pid coalesce)))
+          (dolist (pid peer-ids)
+            (%read-snapshot store #'cl-side2:get-workspace pid coalesce)
+            (%read-snapshot store #'cl-side2:list-terminals pid coalesce)
+            (%read-snapshot store #'cl-side2:list-prompts pid coalesce))
           (progn
             (send-terminal-list store)
             (send-workspace-get store))))))
+
+(defun refresh-all-fleet-hosts! (store &optional coalesce)
+  "Refresh connected peers individually in v2 and the whole inbox in v1."
+  (let ((hosts (remove-if-not #'%host-connected-p (store-hosts store))))
+    (refresh-fleet-hosts! store
+                          (if hosts (mapcar #'host-id hosts) (list (store-server-host store)))
+                          coalesce)))
 
 (defun tab-shells-for (store host tab-id)
   "Return the flat list of CL-SIDE2:SIDE2-PANE shells for (HOST, TAB-ID), or NIL."

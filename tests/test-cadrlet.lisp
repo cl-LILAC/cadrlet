@@ -2142,6 +2142,10 @@
         (handle-side2-message st (jhash "type" "event" "host" "remote" "event" "terminal.status"
                                         "payload" (jhash "session_id" 7 "unread" :true)))
         (render-app-to-grid app))
+      (check "fleet-heartbeat-sends-zero-rpcs"
+             (null (cl-side2:mock-transport-sent-messages tr)))
+      (dotimes (i 40)
+        (refresh-all-fleet-hosts! st :coalesce))
       (check "fleet-burst-bounds-in-flight-reads"
              (and (request-id "terminal.list") (<= (length (cl-side2:mock-transport-sent-messages tr)) 6)))
       (let ((id (request-id "terminal.list")))
@@ -2998,6 +3002,51 @@
              (and (search "Wi-Fi operation failed" (view))
                   (not (search "untrusted backend" (view)))))
       (key :esc))))
+
+;;; ============================================================================
+;;; 15. Unclosed Paste Timeout, Screensaver Priority & Background Repaint Pacing
+;;; ============================================================================
+(let* ((reader (make-key-reader))
+       (start (sb-ext:string-to-octets (format nil "~C[200~Asecret" #\Escape #\~) :external-format :utf-8))
+       (jkey (sb-ext:string-to-octets "j" :external-format :utf-8)))
+  (check "unclosed-paste-starts-capture-and-schedules-wait"
+         (and (null (feed-key-bytes reader start (length start) 1000))
+              (not (null (key-reader-paste reader)))
+              (<= (key-reader-wait-ms reader 1000 5000) +paste-timeout-ms+)))
+  (let ((buf (key-reader-paste reader)))
+    (check "unclosed-paste-times-out-scrubs-and-recovers"
+           (and (null (flush-key-reader reader (+ 1000 (- +paste-timeout-ms+ 1))))
+                (equal '(:invalid-input) (flush-key-reader reader (+ 1000 +paste-timeout-ms+)))
+                (null (key-reader-paste reader))
+                (every #'zerop buf)
+                (equal '(#\j) (feed-key-bytes reader jkey 1 (+ 1000 +paste-timeout-ms+ 10)))))))
+
+(let* ((reader (make-key-reader))
+       (junk (make-array 100 :element-type '(unsigned-byte 8) :initial-element (char-code #\1))))
+  (setf (aref junk 0) 27 (aref junk 1) 91)
+  (check "oversized-csi-skip-recovers-on-timeout"
+         (and (equal '(:invalid-input) (feed-key-bytes reader junk 100 2000))
+              (key-reader-skip-csi reader)
+              (<= (key-reader-wait-ms reader 2000 5000) +skip-csi-timeout-ms+)
+              (progn (flush-key-reader reader (+ 2000 +skip-csi-timeout-ms+))
+                     (not (key-reader-skip-csi reader))))))
+
+(let* ((st (make-instance 'side2-store :protocol :v2))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 80 24))))
+  (setf (pending-note-action app) (lambda () nil)
+        (app-screensaver-on app) t)
+  (handle-key app #\j)
+  (check "screensaver-wakes-before-hidden-note-prompt"
+         (and (not (app-screensaver-on app))
+              (not (null (pending-note-action app)))))
+  (setf (app-screensaver-on app) t)
+  (check "screensaver-uses-lighter-poll-interval"
+         (= (compute-poll-timeout-ms app 1000) +screensaver-tick-ms+))
+  (setf (app-screensaver-on app) nil
+        (app-bg-dirty app) t
+        (app-last-render-ms app) 1000)
+  (check "bg-dirty-coalesces-within-render-interval"
+         (= (compute-poll-timeout-ms app 1040) (- +bg-render-interval-ms+ 40))))
 
 (format t "CADRLET TESTS: ~D passed, ~D failed~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

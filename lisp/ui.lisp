@@ -145,7 +145,9 @@
    (hw-watts-hist    :initform nil   :accessor app-hw-watts-hist)
    (hw-load-hist     :initform nil   :accessor app-hw-load-hist)
    (hw-wifi-hist     :initform nil   :accessor app-hw-wifi-hist)
-   (dirty            :initform t     :accessor app-dirty)))
+   (dirty            :initform t     :accessor app-dirty)
+   (bg-dirty         :initform nil   :accessor app-bg-dirty)
+   (last-render-ms   :initform 0     :accessor app-last-render-ms)))
 
 (defun sync-globals (app)
   (let* ((st (app-store app))
@@ -269,13 +271,20 @@
   (when app
     (setf (app-rx-flash-ms app) (+ (safe-now-ms) dur-ms))))
 
+(defconstant +bg-render-interval-ms+ 120)
+(defconstant +screensaver-tick-ms+ 500)
+
 (defun compute-poll-timeout-ms (app &optional (now-ms (safe-now-ms)))
   "Check an active dial promptly, and sleep longer when the screen is quiet."
   (when (app-connect-attempt app) (return-from compute-poll-timeout-ms 30))
   (when (app-workers app) (return-from compute-poll-timeout-ms 60))
+  (when (app-bg-dirty app)
+    (return-from compute-poll-timeout-ms
+      (max 0 (- (+ (app-last-render-ms app) +bg-render-interval-ms+) now-ms))))
+  (when (app-screensaver-on app)
+    (return-from compute-poll-timeout-ms +screensaver-tick-ms+))
   (let ((st (app-store app)))
-    (if (or (app-screensaver-on app)
-            (> (app-prev-blocked app) 0)
+    (if (or (> (app-prev-blocked app) 0)
             (and (eq (app-room app) :desk) (any-working-agent-p st))
             (> (app-next-reconnect-ms app) 0)
             (< now-ms (app-rx-flash-ms app))
@@ -4883,7 +4892,9 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
   (let ((ansi (grid-diff-ansi (app-grid app))))
     (when (> (length ansi) 0)
       (fd-write-string 1 ansi)))
-  (setf (app-dirty app) nil))
+  (setf (app-dirty app) nil
+        (app-bg-dirty app) nil
+        (app-last-render-ms app) (safe-now-ms)))
 
 ;;; ============================================================================
 ;;; Input Handling & Main Event Loop
@@ -5346,18 +5357,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (handle-key app #\r))))))
 
 (defun handle-key (app key)
-  (when (pending-note-action app)
-    (resolve-note-action app key)
-    (return-from handle-key))
   (when (app-tty-active app)
     (setf (app-last-input-ms app) (monotonic-ms)))
 
-  ;; Wi-Fi owns all input, including paste, mouse and global shortcuts.
-  (when (app-wifi app)
-    (return-from handle-key (handle-wifi-key app key)))
-
-  ;; 0a. SGR-1006 Mouse events
-  (when (and (consp key) (eq (first key) :mouse))
+  ;; 0a. SGR-1006 Mouse events wake screensaver before any hidden modal
+  (when (and (app-screensaver-on app) (consp key) (eq (first key) :mouse))
     (handle-mouse app key)
     (return-from handle-key))
 
@@ -5379,6 +5383,19 @@ on primary-screen sessions (agy, claude, codex, bash)."
        (when (and (consp key) (eq (first key) :alt) (member (second key) '(#\a #\A)))
          (jump-next-blocked app))
        (return-from handle-key))))
+
+  (when (pending-note-action app)
+    (resolve-note-action app key)
+    (return-from handle-key))
+
+  ;; Wi-Fi owns all input, including paste, mouse and global shortcuts.
+  (when (app-wifi app)
+    (return-from handle-key (handle-wifi-key app key)))
+
+  ;; SGR-1006 Mouse events
+  (when (and (consp key) (eq (first key) :mouse))
+    (handle-mouse app key)
+    (return-from handle-key))
 
   (when (member key '(:invalid-input :paste-too-large))
     (return-from handle-key
@@ -6142,7 +6159,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
                      (app-dirty app) t))
              (when (store-send-problem (app-store app))
                (%input-notice app (shiftf (store-send-problem (app-store app)) nil)))
-             (when (app-dirty app)
+             (when (or (app-dirty app)
+                       (and (app-bg-dirty app)
+                            (>= (- (safe-now-ms) (app-last-render-ms app)) +bg-render-interval-ms+)))
                (sync-transcript-view app)
                (render-app app))
              (let* ((ws (store-ws (app-store app)))
@@ -6188,15 +6207,19 @@ on primary-screen sessions (agy, claude, codex, bash)."
                                 (handle-side2-post-message! app ev-kind)
                                 (when rpc-err-p
                                   (setf (app-last-echo app) (format nil "; ~A" (store-last-note (app-store app)))))
-                                (pulse-rx-led app)
-                                (setf (app-dirty app) t))
+                                (unless (app-screensaver-on app)
+                                  (pulse-rx-led app)
+                                  (if (member ev-kind '(:welcome :prompt-created :prompt-resolved :response :rpc-error))
+                                      (setf (app-dirty app) t)
+                                      (setf (app-bg-dirty app) t))))
                             (error () (%input-notice app "Could not apply SIDE2 update. Refresh the view."))))
                          (:binary
                           (handler-case
                               (progn
                                 (handle-side2-binary-frame (app-store app) (second ev))
-                                (pulse-rx-led app)
-                                (setf (app-dirty app) t))
+                                (unless (app-screensaver-on app)
+                                  (pulse-rx-led app)
+                                  (setf (app-dirty app) t)))
                             (error () (%input-notice app "Could not apply terminal frame. Reattach to refresh."))))))
                    (side2-error (c)
                      (ws-close ws)
@@ -6236,14 +6259,15 @@ on primary-screen sessions (agy, claude, codex, bash)."
                    (when (and (> (app-action-flash-ms app) 0) (>= now-s (app-action-flash-ms app)))
                      (setf (app-action-flash-ms app) 0 (app-dirty app) t)))
                  ;; Living telemetry spinner / pulse / screensaver clock tick
-                 (when (> (- now (app-last-anim-ms app)) 220)
-                   (incf (app-anim-tick app))
-                   (setf (app-last-anim-ms app) now)
-                   (when (or (app-screensaver-on app)
-                             (> (app-prev-blocked app) 0)
-                             (and (eq (app-room app) :desk)
-                                  (any-working-agent-p (app-store app))))
-                     (setf (app-dirty app) t)))
+                 (let ((tick-ms (if (app-screensaver-on app) +screensaver-tick-ms+ 220)))
+                   (when (> (- now (app-last-anim-ms app)) tick-ms)
+                     (incf (app-anim-tick app))
+                     (setf (app-last-anim-ms app) now)
+                     (when (or (app-screensaver-on app)
+                               (> (app-prev-blocked app) 0)
+                               (and (eq (app-room app) :desk)
+                                    (any-working-agent-p (app-store app))))
+                       (setf (app-dirty app) t))))
                  ;; Auto idle screensaver
                  (when (and (not (app-screensaver-on app))
                             (integerp (app-idle-secs app))

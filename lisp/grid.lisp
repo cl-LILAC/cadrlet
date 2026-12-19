@@ -561,10 +561,12 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
        consumed))))
 
 (defconstant +max-paste-bytes+ (* 256 1024))
+(defconstant +paste-timeout-ms+ 2000)
+(defconstant +skip-csi-timeout-ms+ 500)
 (defparameter *paste-end-bytes* #(27 91 50 48 49 126))
 
 (defstruct key-reader
-  carry deadline paste (matched 0) overflow skip-csi)
+  carry deadline paste paste-deadline (matched 0) overflow skip-csi skip-csi-deadline)
 
 (defun %paste-byte (reader byte)
   ;; The terminator can itself straddle reads. On overflow, keep discarding
@@ -579,7 +581,9 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
                   (t 0)))
     (setf (key-reader-matched reader) n)
     (when (= n (length *paste-end-bytes*))
-      (setf (key-reader-paste reader) nil (key-reader-matched reader) 0)
+      (setf (key-reader-paste reader) nil
+            (key-reader-paste-deadline reader) nil
+            (key-reader-matched reader) 0)
       ;; Bracketed paste may contain a Wi-Fi passphrase.
       (unwind-protect
            (cond ((shiftf (key-reader-overflow reader) nil) :paste-too-large)
@@ -590,14 +594,36 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
         (fill buf 0)))))
 
 (defun key-reader-wait-ms (reader now timeout)
-  (let ((deadline (key-reader-deadline reader)))
-    (if deadline (min timeout (max 0 (- deadline now))) timeout)))
+  (let ((wait timeout))
+    (dolist (deadline (list (key-reader-deadline reader)
+                            (key-reader-paste-deadline reader)
+                            (key-reader-skip-csi-deadline reader))
+             wait)
+      (when deadline
+        (setf wait (min wait (max 0 (- deadline now))))))))
 
 (defun flush-key-reader (reader now)
-  (when (and (key-reader-deadline reader) (>= now (key-reader-deadline reader)))
-    (let ((carry (shiftf (key-reader-carry reader) nil)))
-      (setf (key-reader-deadline reader) nil)
-      (list (if (and (= 1 (length carry)) (= 27 (aref carry 0))) :esc :invalid-input)))))
+  (let ((out nil))
+    (when (and (key-reader-paste reader)
+               (key-reader-paste-deadline reader)
+               (>= now (key-reader-paste-deadline reader)))
+      ;; Never allow an unclosed bracketed paste to lock out keyboard/mouse input forever.
+      (let ((buf (shiftf (key-reader-paste reader) nil)))
+        (setf (key-reader-paste-deadline reader) nil
+              (key-reader-matched reader) 0
+              (key-reader-overflow reader) nil)
+        (when buf (fill buf 0))
+        (push :invalid-input out)))
+    (when (and (key-reader-skip-csi reader)
+               (key-reader-skip-csi-deadline reader)
+               (>= now (key-reader-skip-csi-deadline reader)))
+      (setf (key-reader-skip-csi reader) nil
+            (key-reader-skip-csi-deadline reader) nil))
+    (when (and (key-reader-deadline reader) (>= now (key-reader-deadline reader)))
+      (let ((carry (shiftf (key-reader-carry reader) nil)))
+        (setf (key-reader-deadline reader) nil)
+        (push (if (and (= 1 (length carry)) (= 27 (aref carry 0))) :esc :invalid-input) out)))
+    (nreverse out)))
 
 (defun feed-key-bytes (reader input len now)
   "Keep only an incomplete control sequence or UTF-8 scalar between reads."
@@ -632,10 +658,16 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
       (loop for i-valid = (< i end) for b = (and i-valid (aref bytes i)) while i-valid do
         (cond
           ((key-reader-paste reader)
-           (let ((event (%paste-byte reader b))) (when event (push event out)))
+           (let ((event (%paste-byte reader b)))
+             (when event (push event out))
+             (when (key-reader-paste reader)
+               (setf (key-reader-paste-deadline reader) (+ now +paste-timeout-ms+))))
            (incf i))
           ((key-reader-skip-csi reader)
-           (when (<= #x40 b #x7e) (setf (key-reader-skip-csi reader) nil))
+           (if (<= #x40 b #x7e)
+               (setf (key-reader-skip-csi reader) nil
+                     (key-reader-skip-csi-deadline reader) nil)
+               (setf (key-reader-skip-csi-deadline reader) (+ now +skip-csi-timeout-ms+)))
            (incf i))
           ((= b 27)
            (cond
@@ -650,12 +682,15 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
                      (:paste-start
                       (setf (key-reader-paste reader)
                             (make-array 256 :element-type '(unsigned-byte 8)
-                                            :adjustable t :fill-pointer 0)))
+                                            :adjustable t :fill-pointer 0)
+                            (key-reader-paste-deadline reader) (+ now +paste-timeout-ms+)))
                      (:paste-end nil)
                      (otherwise (push key out))))
                   ((>= (- end i) 96)
                    (push :invalid-input out)
-                   (setf (key-reader-skip-csi reader) t) (incf i 96))
+                   (setf (key-reader-skip-csi reader) t
+                         (key-reader-skip-csi-deadline reader) (+ now +skip-csi-timeout-ms+))
+                   (incf i 96))
                   (t (defer 500)))))
              ((= (aref bytes (1+ i)) 79)
               (if (>= (+ i 2) end) (defer 500)
