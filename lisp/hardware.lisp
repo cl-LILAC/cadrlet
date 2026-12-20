@@ -41,11 +41,16 @@
     (when s (ignore-errors (parse-integer s :junk-allowed t)))))
 
 (defun find-backlight-dir ()
-  (dolist (p '("/sys/class/backlight/eeepc"
-               "/sys/class/backlight/intel_backlight"
-               "/sys/class/backlight/acpi_video0"))
-    (when (probe-file (concatenate 'string p "/max_brightness"))
-      (return p))))
+  (or (dolist (p '("/sys/class/backlight/eeepc"
+                   "/sys/class/backlight/intel_backlight"
+                   "/sys/class/backlight/backlight"
+                   "/sys/class/backlight/acpi_video0"))
+        (when (probe-file (concatenate 'string p "/max_brightness"))
+          (return p)))
+      (let ((found (first (ignore-errors (directory "/sys/class/backlight/*/max_brightness")))))
+        (when found
+          (string-right-trim
+           "/" (namestring (make-pathname :name nil :type nil :defaults found)))))))
 
 (declaim (ftype (function (t) t) split-whitespace)
          (ftype (function (&optional t) (values t t)) read-pointer-config))
