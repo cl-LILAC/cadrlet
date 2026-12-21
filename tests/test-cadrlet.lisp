@@ -95,6 +95,12 @@
 
 ;; 4. Key decoder tests
 (check "key-f1" (equal (decode-key-bytes #(27 79 80)) '(:f1)))
+(check "key-linux-f1" (equal (decode-key-bytes #(27 91 91 65)) '(:f1)))
+(check "key-linux-f2" (equal (decode-key-bytes #(27 91 91 66)) '(:f2)))
+(check "key-linux-f3" (equal (decode-key-bytes #(27 91 91 67)) '(:f3)))
+(check "key-linux-f4" (equal (decode-key-bytes #(27 91 91 68)) '(:f4)))
+(check "key-linux-f5" (equal (decode-key-bytes #(27 91 91 69)) '(:f5)))
+(check "key-linux-f1-f5-pair" (equal (decode-key-bytes #(27 91 91 65 27 91 91 69)) '(:f1 :f5)))
 (check "key-f8" (equal (decode-key-bytes #(27 91 49 57 126)) '(:f8)))
 (check "key-f9" (equal (decode-key-bytes #(27 91 50 48 126)) '(:f9)))
 (check "key-f12" (equal (decode-key-bytes #(27 91 50 52 126)) '(:f12)))
@@ -1044,6 +1050,8 @@
            (and (split-ok #(27 91 65) '(:up))
                 (split-ok #(27 91 53 59 50 126) '((:shift :pgup)))
                 (split-ok #(27 79 81) '(:f2))
+                (split-ok #(27 91 91 65) '(:f1))
+                (split-ok #(27 91 91 69) '(:f5))
                 (split-ok (cl-side2:string-to-utf8-octets "aé☀😍") (coerce "aé☀😍" 'list))
                 (split-ok (cl-side2:string-to-utf8-octets (format nil "~Cé" #\Escape)) '((:alt #\é)))
                 (split-ok paste (list (list :paste paste-text)))))
