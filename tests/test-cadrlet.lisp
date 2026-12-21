@@ -2402,6 +2402,11 @@
     (check "vim-visual-delete"
            (and (eq (app-note-vim-mode app) :normal)
                 (string= (first (app-note-lines app)) "aef")))
+    ;; Reverse selection includes both endpoints and the whole intervening line.
+    (setf (app-note-row app) 2 (app-note-col app) 1)
+    (send-keys '(#\v #\k #\k #\y))
+    (check "vim-multiline-visual-yank"
+           (string= (app-note-yank-buf app) (format nil "ef~%123456~%uv")))
     ;; Line VISUAL (V): yank + delete + render
     (setf (app-note-row app) 0 (app-note-col app) 0)
     (send-keys '(#\V #\j))

@@ -2898,7 +2898,8 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
     (let* ((lines (app-note-lines app))
            (mode (app-note-vim-mode app)))
       (if (eq mode :vline)
-          (let ((selected (loop for i from r0 to r1 collect (copy-seq (nth i lines)))))
+          (let ((selected (loop for line in (nthcdr r0 lines)
+                                repeat (1+ (- r1 r0)) collect (copy-seq line))))
             (setf (app-note-yank-buf app) selected
                   (app-note-yank-linewise app) t)
             (when delete-p
@@ -2924,12 +2925,13 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                    (if (= r0 r1)
                        (subseq l0 sc0 (max sc0 ec1))
                        (with-output-to-string (out)
-                         (write-string (subseq l0 sc0) out)
-                         (loop for i from (1+ r0) below r1 do
-                           (write-char #\Newline out)
-                           (write-string (nth i lines) out))
+                         (write-string l0 out :start sc0)
+                         (loop for line in (nthcdr (1+ r0) lines)
+                               repeat (- r1 r0 1) do
+                                 (write-char #\Newline out)
+                                 (write-string line out))
                          (write-char #\Newline out)
-                         (write-string (subseq l1 0 ec1) out)))))
+                         (write-string l1 out :end ec1)))))
             (setf (app-note-yank-buf app) yanked
                   (app-note-yank-linewise app) nil)
             (when delete-p
@@ -3270,31 +3272,30 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                (in-vis (and (not focus-list) (member vmode '(:visual :vline)))))
           (multiple-value-bind (vr0 vc0 vr1 vc1)
               (if in-vis (note-visual-bounds app) (values -1 0 -1 0))
-            (loop for i below avail
-                  for li = (+ start i)
-                  for y = (+ 3 i)
-                  while (< li (length lines)) do
-                    (let ((ln (nth li lines)))
-                      (cond
-                        ((and in-vis (>= li vr0) (<= li vr1) (eq vmode :vline))
-                         (grid-fill g y ex ew sel-bg fg-s)
-                         (grid-put g y ex ln fg-s sel-bg 0 ew))
-                        ((and in-vis (>= li vr0) (<= li vr1) (eq vmode :visual))
-                         (let* ((llen (length ln))
-                                (s0 (if (= li vr0) (min llen vc0) 0))
-                                (s1 (if (= li vr1) (min llen (1+ vc1)) llen)))
-                           (when (> s0 0)
-                             (grid-put g y ex (subseq ln 0 s0) fg-s bg 0 (min ew s0)))
-                           (if (> s1 s0)
-                               (when (< s0 ew)
-                                 (grid-put g y (+ ex s0) (subseq ln s0 s1)
-                                           fg-s sel-bg +attr-bold+ (min (- ew s0) (- s1 s0))))
-                               (when (< s0 ew)
-                                 (grid-fill g y (+ ex s0) 1 sel-bg fg-s)))
-                           (when (and (< s1 llen) (< s1 ew))
-                             (grid-put g y (+ ex s1) (subseq ln s1) fg-s bg 0 (- ew s1)))))
-                        (t
-                         (grid-put g y ex ln fg-s bg 0 ew))))))
+            (loop for ln in (nthcdr start lines)
+                  for li from start
+                  for y from 3
+                  repeat avail do
+                    (cond
+                      ((and in-vis (>= li vr0) (<= li vr1) (eq vmode :vline))
+                       (grid-fill g y ex ew sel-bg fg-s)
+                       (grid-put g y ex ln fg-s sel-bg 0 ew))
+                      ((and in-vis (>= li vr0) (<= li vr1) (eq vmode :visual))
+                       (let* ((llen (length ln))
+                              (s0 (if (= li vr0) (min llen vc0) 0))
+                              (s1 (if (= li vr1) (min llen (1+ vc1)) llen)))
+                         (when (> s0 0)
+                           (grid-put g y ex (subseq ln 0 s0) fg-s bg 0 (min ew s0)))
+                         (if (> s1 s0)
+                             (when (< s0 ew)
+                               (grid-put g y (+ ex s0) (subseq ln s0 s1)
+                                         fg-s sel-bg +attr-bold+ (min (- ew s0) (- s1 s0))))
+                             (when (< s0 ew)
+                               (grid-fill g y (+ ex s0) 1 sel-bg fg-s)))
+                         (when (and (< s1 llen) (< s1 ew))
+                           (grid-put g y (+ ex s1) (subseq ln s1) fg-s bg 0 (- ew s1)))))
+                      (t
+                       (grid-put g y ex ln fg-s bg 0 ew)))))
           ;; Footer row (rows - 2): Ex command prompt OR Vim mode status & hints
           (let ((fy (- rows 2)))
             (grid-fill g fy (if show-side (1+ split) 0) (if show-side (- cols split 1) cols) bar-bg fg)
