@@ -3092,5 +3092,243 @@
     (when (>= rfd 0) (%cadrlet-close-fd rfd))
     (when (>= wfd 0) (%cadrlet-close-fd wfd))))
 
+;;; ============================================================================
+;;; 17. Milestone 4: LILAC OS Hardware, Generix WM Switcher & Local Files
+;;; ============================================================================
+
+;; 17a. LILAC OS & Reform hardware/system room (mock lilac-ctl) + non-LILAC degradation
+(let* ((calls nil)
+       (*lilac-ctl-runner*
+         (lambda (args)
+           (push args calls)
+           (cond
+             ((equal args '("--sexp" "audio" "status"))
+              (values "(:default-sink 42 :nodes ((:id 42 :kind :sink :volume 0.75 :muted nil)))" 0))
+             ((equal args '("--sexp" "world" "status"))
+              (values "(:active \"gen-42\" :known-good \"gen-41\" :trial \"gen-43\")" 0))
+             ((equal args '("--sexp" "list"))
+              (values "((:name :hostd :state :running) (:name :pipewire :state :failed))" 0))
+             ((and (string= (first args) "audio") (string= (second args) "volume"))
+              (values "ok" 0))
+             ((and (string= (first args) "audio") (string= (second args) "mute"))
+              (values "ok" 0))
+             ((and (string= (first args) "power") (string= (second args) "profile"))
+              (values "ok" 0))
+             (t (values "" 1))))))
+  (check "m4-lilac-os-present-mock" (lilac-os-present-p))
+  (let ((ls (read-lilac-snapshot))
+        (hw (read-hw-snapshot)))
+    (check "m4-lilac-snapshot-parsed"
+           (and (lilac-snapshot-available-p ls)
+                (equal "gen-42" (lilac-snapshot-desktop-gen ls))
+                (equal "gen-41" (lilac-snapshot-known-good-gen ls))
+                (equal "gen-43" (lilac-snapshot-trial-gen ls))
+                (= 1 (lilac-snapshot-running-count ls))
+                (= 1 (lilac-snapshot-failed-count ls))
+                (= 2 (length (lilac-snapshot-services ls)))))
+    (check "m4-hw-snapshot-audio-parsed"
+           (and (hw-snapshot-lilac-os-p hw)
+                (= 75 (hw-snapshot-audio-pct hw))
+                (null (hw-snapshot-audio-muted hw))))
+    (let* ((app (make-instance 'cadrlet-app :store (make-instance 'side2-store)
+                               :grid (make-grid 128 35))))
+      (setf (app-hw app) hw
+            (app-lilac app) ls
+            (app-room app) :field)
+      (render-app-to-grid app)
+      (let ((cells (cell-grid-chars (app-grid app))))
+        (check "m4-field-renders-lilac-and-audio"
+               (and (field-showing-lilac-p app)
+                    (search "LILAC OS & HERBARIUM" cells)
+                    (search "gen-42" cells)
+                    (search "gen-43" cells)
+                    (search "1 running · 1 failed" cells)
+                    (search "hostd" cells)
+                    (search "Audio:" cells)
+                    (search "75%" cells))))
+      (handle-key app #\})
+      (check "m4-field-volume-up"
+             (and (= 80 (hw-snapshot-audio-pct (app-hw app)))
+                  (equal '("audio" "volume" "default" "80") (first calls))))
+      (handle-key app #\{)
+      (check "m4-field-volume-down"
+             (and (= 75 (hw-snapshot-audio-pct (app-hw app)))
+                  (equal '("audio" "volume" "default" "75") (first calls))))
+      (handle-key app #\m)
+      (check "m4-field-mute-toggle"
+             (and (hw-snapshot-audio-muted (app-hw app))
+                  (equal '("audio" "mute" "default" "toggle") (first calls))))
+      (handle-key app #\s)
+      (render-app-to-grid app)
+      (check "m4-field-toggle-to-serial"
+             (and (not (field-showing-lilac-p app))
+                  (search "USB-SERIAL" (cell-grid-chars (app-grid app)))
+                  (search "[s] LILAC" (cell-grid-chars (app-grid app)))))
+      (handle-key app #\s)
+      (render-app-to-grid app)
+      (check "m4-field-toggle-back-to-lilac"
+             (and (field-showing-lilac-p app)
+                  (search "LILAC OS & HERBARIUM" (cell-grid-chars (app-grid app))))))))
+
+;; Non-LILAC host degradation (Alpine/Eee PC)
+(let* ((*lilac-ctl-runner* :disabled)
+       (hw (read-hw-snapshot))
+       (ls (read-lilac-snapshot))
+       (app (make-instance 'cadrlet-app :store (make-instance 'side2-store)
+                           :grid (make-grid 128 35))))
+  (setf (app-hw app) hw
+        (app-lilac app) ls
+        (app-room app) :field)
+  (render-app-to-grid app)
+  (let ((cells (cell-grid-chars (app-grid app))))
+    (check "m4-non-lilac-degrades-to-serial"
+           (and (not (lilac-os-present-p))
+                (not (lilac-snapshot-available-p ls))
+                (not (field-showing-lilac-p app))
+                (null (hw-snapshot-audio-pct hw))
+                (search "USB-SERIAL" cells)
+                (not (search "LILAC OS & HERBARIUM" cells))))))
+
+;; 17b. Generix WM window switcher & app launcher in / fuzzy picker
+(let* ((rpc-log nil)
+       (*gx-rpc-override*
+         (lambda (method params)
+           (let* ((tname (and (hash-table-p params) (gethash "name" params)))
+                  (targs (and (hash-table-p params) (gethash "arguments" params))))
+             (push (list method tname targs) rpc-log)
+             (cond
+               ((string= tname "sys_list_windows")
+                (values (jhash "windows"
+                               (vector (jhash "id" 12 "title" "Mozilla Firefox"
+                                              "app_id" "firefox" "activity" "web" "focused" :false)
+                                       (jhash "id" 7 "title" "foot"
+                                              "app_id" "foot" "activity" "dev" "focused" :true)))
+                        nil))
+               (t (values (jhash "ok" :true) nil))))))
+       (st (make-instance 'side2-store))
+       (gx (make-instance 'gx-client :command '("mock-generix-mcp") :label "local"))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 35))))
+  (setf (app-gx app) gx)
+  (seed-demo-store st)
+  (multiple-value-bind (wins err) (gx-list-windows-data gx)
+    (check "m4-gx-list-windows-data"
+           (and (null err) (= 2 (length wins))
+                (= 12 (getf (first wins) :id))
+                (equal "firefox" (getf (first wins) :app-id)))))
+  (open-fuzzy-picker app)
+  (render-app-to-grid app)
+  (let ((matches (fuzzy-matches app))
+        (cells (cell-grid-chars (app-grid app))))
+    (check "m4-fuzzy-merges-agents-and-wm-windows"
+           (and (find-if (lambda (x) (and (fuzzy-item-p x) (eq (getf x :fuzzy-kind) :wm-window))) matches)
+                (find-if (lambda (x) (not (fuzzy-item-p x))) matches)
+                (search "◆ WIN" cells)
+                (search "Mozilla Firefox" cells))))
+  ;; Filter to Firefox window and press Enter -> sys_focus_window id=12
+  (dolist (ch (coerce "mozilla" 'list)) (handle-key app ch))
+  (handle-key app :enter)
+  (check "m4-fuzzy-enter-focuses-wm-window"
+         (and (not (app-fuzzy-open app))
+              (string= "sys_focus_window" (second (first rpc-log)))
+              (eql 12 (gethash "id" (third (first rpc-log))))))
+  ;; Switch Activity 2 via fuzzy picker -> sys_run_command switch-activity 2
+  (open-fuzzy-picker app)
+  (dolist (ch (coerce "activity 2" 'list)) (handle-key app ch))
+  (handle-key app :enter)
+  (check "m4-fuzzy-enter-switches-activity"
+         (and (string= "sys_run_command" (second (first rpc-log)))
+              (equal "switch-activity" (gethash "command" (third (first rpc-log))))
+              (eql 2 (gethash "argument" (third (first rpc-log))))))
+  ;; Dynamic !htop launch -> sys_meta_run input="!htop"
+  (open-fuzzy-picker app)
+  (dolist (ch (coerce "!htop" 'list)) (handle-key app ch))
+  (handle-key app :enter)
+  (check "m4-fuzzy-enter-dynamic-meta-run"
+         (and (string= "sys_meta_run" (second (first rpc-log)))
+              (equal "!htop" (gethash "input" (third (first rpc-log))))))
+  ;; Unconfigured Generix client produces no WM items
+  (let* ((*gx-rpc-override* nil)
+         (app-nogx (make-instance 'cadrlet-app :store st :grid (make-grid 80 24))))
+    (setf (app-gx app-nogx) (make-instance 'gx-client :command nil))
+    (check "m4-fuzzy-no-gx-keeps-side2-only"
+           (null (gx-fuzzy-items app-nogx)))))
+
+;; 17c. Local file browser & local editing in F5 NOTE
+(let* ((tmp-root (format nil "~Acadrlet-m4-files-~D-~36R"
+                         (namestring (uiop:temporary-directory))
+                         (sb-posix:getpid) (random (ash 1 40))))
+       (sub-dir (concatenate 'string tmp-root "/sub"))
+       (hello-path (concatenate 'string sub-dir "/hello.txt"))
+       (top-path (concatenate 'string tmp-root "/top.md"))
+       (dot-path (concatenate 'string tmp-root "/.secret"))
+       (created-path (concatenate 'string sub-dir "/created.txt")))
+  (unwind-protect
+       (progn
+         (ensure-directories-exist (concatenate 'string sub-dir "/"))
+         (with-open-file (out hello-path :direction :output :if-exists :supersede)
+           (format out "hello reform~%"))
+         (with-open-file (out top-path :direction :output :if-exists :supersede)
+           (format out "# top~%"))
+         (with-open-file (out dot-path :direction :output :if-exists :supersede)
+           (format out "hidden~%"))
+         (let* ((app (make-instance 'cadrlet-app :store (make-instance 'side2-store)
+                                    :grid (make-grid 128 35))))
+           (setf (app-room app) :notebook
+                 (app-note-focus app) :list
+                 (app-files-dir app) tmp-root)
+           ;; Press 'f' in F5 sidebar to toggle NOTES -> FILES
+           (handle-key app #\f)
+           (check "m4-files-toggle-and-hide-dotfiles"
+                  (and (eq :files (app-note-sidebar-mode app))
+                       (equal '(".." "sub" "top.md")
+                              (mapcar (lambda (e) (getf e :name)) (app-files-entries app)))))
+           ;; Render F5 FILES sidebar
+           (render-app-to-grid app)
+           (check "m4-files-renders-sidebar"
+                  (let ((cells (cell-grid-chars (app-grid app))))
+                    (and (search "FILES ·" cells) (search "sub/" cells) (search "top.md" cells))))
+           ;; Toggle dotfiles with '.'
+           (handle-key app #\.)
+           (check "m4-files-show-hidden-toggle"
+                  (member ".secret" (app-files-entries app)
+                          :key (lambda (e) (getf e :name)) :test #'equal))
+           (handle-key app #\.)
+           ;; Move down to 'sub' (index 1) and Enter -> descends into sub-dir
+           (handle-key app #\j)
+           (handle-key app :enter)
+           (check "m4-files-enter-subdir"
+                  (and (equal sub-dir (app-files-dir app))
+                       (equal '(".." "hello.txt")
+                              (mapcar (lambda (e) (getf e :name)) (app-files-entries app)))))
+           ;; Move to hello.txt (index 1) and Enter -> opens into F5 Vim editor
+           (handle-key app #\j)
+           (handle-key app :enter)
+           (check "m4-files-open-in-vim-editor"
+                  (and (eq :editor (app-note-focus app))
+                       (eq :local (app-note-source app))
+                       (equal '("hello reform") (app-note-lines app))))
+           ;; Edit line and save via :w
+           (setf (app-note-lines app) (list "hello reform edited")
+                 (app-note-dirty app) t)
+           (note-exec-ex-command! app "w")
+           (check "m4-files-save-writes-local-file"
+                  (and (not (app-note-dirty app))
+                       (search "hello reform edited" (uiop:read-file-string hello-path))))
+           ;; Open/create sibling file via :e created.txt and save via :w
+           (note-exec-ex-command! app "e created.txt")
+           (setf (app-note-lines app) (list "fresh file")
+                 (app-note-dirty app) t)
+           (note-exec-ex-command! app "w")
+           (check "m4-files-ex-edit-creates-and-saves"
+                  (and (probe-file created-path)
+                       (search "fresh file" (uiop:read-file-string created-path))))
+           ;; Backspace in FILES sidebar navigates to parent directory
+           (setf (app-note-focus app) :list)
+           (handle-key app :backspace)
+           (check "m4-files-backspace-parent-dir"
+                  (equal tmp-root (app-files-dir app)))))
+    (ignore-errors (uiop:delete-directory-tree (pathname (concatenate 'string tmp-root "/"))
+                                               :validate t :if-does-not-exist :ignore))))
+
 (format t "CADRLET TESTS: ~D passed, ~D failed~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))

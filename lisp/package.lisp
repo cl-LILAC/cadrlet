@@ -65,10 +65,21 @@
    #:gx-eval
    #:gx-status
    #:gx-windows
+   #:gx-list-windows-data
+   #:gx-focus-window
+   #:gx-switch-activity
+   #:gx-launch-app
    #:gx-bus
    #:gx-merge
    #:gx-notify
    #:gx-tools
+   ;; LILAC OS & Local Files API
+   #:lilac-os-present-p
+   #:read-lilac-snapshot
+   #:set-hardware-volume
+   #:toggle-hardware-mute
+   #:open-local-file-into-app
+   #:refresh-local-files!
    ;; Juice & Greeter API
    #:screensaver
    #:rgb-lerp

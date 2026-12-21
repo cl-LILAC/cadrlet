@@ -14,6 +14,8 @@
   (backlight-pct nil)
   (backlight-cur 0 :type fixnum)
   (backlight-max 0 :type fixnum)
+  (audio-pct nil)
+  (audio-muted nil)
   (mem-used-mb 0 :type fixnum)
   (mem-total-mb 0 :type fixnum)
   (swap-used-mb 0 :type fixnum)
@@ -27,7 +29,88 @@
   (wifi-up nil)
   (wifi-dbm nil)
   (pointer-speed 1.0)
-  (pointer-tap t))
+  (pointer-tap t)
+  (lilac-os-p nil))
+
+(defstruct lilac-snapshot
+  (available-p nil)
+  (desktop-gen nil)
+  (known-good-gen nil)
+  (trial-gen nil)
+  (session-profile nil)
+  (running-count 0 :type fixnum)
+  (failed-count 0 :type fixnum)
+  (services nil)
+  (error-text nil))
+
+(defvar *lilac-ctl-runner* nil
+  "Optional test override: function (lambda (args)) returning (values stdout exit-code), or :disabled to simulate a non-LILAC host.")
+
+(defun lilac-ctl-path ()
+  (let ((env (sb-ext:posix-getenv "LILAC_CTL_BIN")))
+    (dolist (cand (remove nil (list env "/usr/local/bin/lilac-ctl" "/usr/bin/lilac-ctl")))
+      (when (and (stringp cand) (plusp (length cand)) (probe-file cand))
+        (return cand)))))
+
+(defun lilac-os-present-p ()
+  (cond
+    ((eq *lilac-ctl-runner* :disabled) nil)
+    ((functionp *lilac-ctl-runner*) t)
+    (t (and (lilac-ctl-path)
+            (or (probe-file "/etc/lilac/session.sexp")
+                (probe-file "/etc/lilac/policy.sexp")
+                (sb-ext:posix-getenv "LILAC_DESKTOP_GENERATION")
+                (sb-ext:posix-getenv "LILAC_SESSION_PROFILE"))))))
+
+(defun %normalize-sexp-booleans (form)
+  (cond
+    ((eq form :nil) nil)
+    ((eq form :t) t)
+    ((consp form)
+     (cons (%normalize-sexp-booleans (car form))
+           (%normalize-sexp-booleans (cdr form))))
+    (t form)))
+
+(defun read-sexp-safe (str)
+  "Read a pure-data s-expression from STR with *READ-EVAL* NIL, returning NIL on error."
+  (when (and (stringp str) (plusp (length (string-trim '(#\Space #\Tab #\Return #\Newline) str))))
+    (ignore-errors
+      (with-standard-io-syntax
+        (let ((*read-eval* nil)
+              (*package* (find-package :keyword)))
+          (%normalize-sexp-booleans (read-from-string str nil nil)))))))
+
+(defun run-lilac-ctl (args)
+  "Run lilac-ctl with ARGS (list of strings). Returns (values stdout-string exit-code)."
+  (when (eq *lilac-ctl-runner* :disabled)
+    (return-from run-lilac-ctl (values nil -1)))
+  (when (functionp *lilac-ctl-runner*)
+    (return-from run-lilac-ctl (funcall *lilac-ctl-runner* args)))
+  (let ((bin (lilac-ctl-path)))
+    (unless bin
+      (return-from run-lilac-ctl (values nil -1)))
+    (handler-case
+        (let* ((out (make-string-output-stream))
+               (proc (sb-ext:run-program bin args :search nil :input nil :output out :error nil :wait t)))
+          (values (get-output-stream-string out) (sb-ext:process-exit-code proc)))
+      (error () (values nil -1)))))
+
+(defun lilac-ctl-sexp (&rest args)
+  "Invoke lilac-ctl --sexp ARGS... and return parsed pure-data form, or NIL."
+  (multiple-value-bind (out code) (run-lilac-ctl (cons "--sexp" args))
+    (when (and (eql code 0) (stringp out))
+      (read-sexp-safe out))))
+
+(defun list-sysfs-subdirs (parent)
+  "Return sorted list of immediate child paths under sysfs directory PARENT."
+  (ignore-errors
+    (let* ((dir-pn (sb-ext:parse-native-namestring
+                    (concatenate 'string (string-right-trim "/" parent) "/")
+                    nil *default-pathname-defaults* :as-directory t))
+           (pat (make-pathname :name :wild :type :wild :defaults dir-pn))
+           (entries (directory pat :resolve-symlinks nil)))
+      (sort (mapcar (lambda (p) (string-right-trim "/" (sb-ext:native-namestring p))) entries)
+            #'string<))))
 
 (defun read-file-line (path)
   (ignore-errors
@@ -41,11 +124,42 @@
     (when s (ignore-errors (parse-integer s :junk-allowed t)))))
 
 (defun find-backlight-dir ()
-  (dolist (p '("/sys/class/backlight/eeepc"
-               "/sys/class/backlight/intel_backlight"
-               "/sys/class/backlight/acpi_video0"))
-    (when (probe-file (concatenate 'string p "/max_brightness"))
-      (return p))))
+  (or (dolist (p '("/sys/class/backlight/eeepc"
+                   "/sys/class/backlight/intel_backlight"
+                   "/sys/class/backlight/amdgpu_bl0"
+                   "/sys/class/backlight/amdgpu_bl1"
+                   "/sys/class/backlight/pwm_backlight"
+                   "/sys/class/backlight/backlight"
+                   "/sys/class/backlight/edp-backlight"
+                   "/sys/class/backlight/acpi_video0"))
+        (when (probe-file (concatenate 'string p "/max_brightness"))
+          (return p)))
+      (dolist (p (list-sysfs-subdirs "/sys/class/backlight"))
+        (when (probe-file (concatenate 'string p "/max_brightness"))
+          (return p)))))
+
+(defun find-battery-dir ()
+  (or (dolist (p '("/sys/class/power_supply/BAT0"
+                   "/sys/class/power_supply/BAT1"
+                   "/sys/class/power_supply/reform-battery"))
+        (when (probe-file (concatenate 'string p "/capacity"))
+          (return p)))
+      (dolist (p (list-sysfs-subdirs "/sys/class/power_supply"))
+        (when (and (string-equal (or (read-file-line (concatenate 'string p "/type")) "") "Battery")
+                   (probe-file (concatenate 'string p "/capacity")))
+          (return p)))))
+
+(defun find-ac-dir ()
+  (or (dolist (p '("/sys/class/power_supply/AC0"
+                   "/sys/class/power_supply/AC"
+                   "/sys/class/power_supply/ACAD"))
+        (when (probe-file (concatenate 'string p "/online"))
+          (return p)))
+      (dolist (p (list-sysfs-subdirs "/sys/class/power_supply"))
+        (when (and (member (or (read-file-line (concatenate 'string p "/type")) "")
+                           '("Mains" "USB") :test #'string-equal)
+                   (probe-file (concatenate 'string p "/online")))
+          (return p)))))
 
 (declaim (ftype (function (t) t) split-whitespace)
          (ftype (function (&optional t) (values t t)) read-pointer-config))
@@ -66,22 +180,34 @@
     (error () nil)))
 
 (defun read-hw-snapshot ()
-  (let ((hw (make-hw-snapshot)))
-    ;; Battery (BAT0)
-    (let ((cap (read-file-int "/sys/class/power_supply/BAT0/capacity"))
-          (st  (read-file-line "/sys/class/power_supply/BAT0/status"))
-          (ac  (read-file-int "/sys/class/power_supply/AC0/online"))
-          (cur (read-file-int "/sys/class/power_supply/BAT0/current_now"))
-          (vol (read-file-int "/sys/class/power_supply/BAT0/voltage_now"))
-          (cnow (read-file-int "/sys/class/power_supply/BAT0/charge_now")))
+  (let ((hw (make-hw-snapshot))
+        (lilac-p (lilac-os-present-p)))
+    (setf (hw-snapshot-lilac-os-p hw) (not (null lilac-p)))
+    ;; Battery (BAT0 / Reform / generic power_supply Battery)
+    (let* ((bdir (find-battery-dir))
+           (adir (find-ac-dir))
+           (cap (when bdir (read-file-int (concatenate 'string bdir "/capacity"))))
+           (st  (when bdir (read-file-line (concatenate 'string bdir "/status"))))
+           (ac  (when adir (read-file-int (concatenate 'string adir "/online"))))
+           (pnow (when bdir (read-file-int (concatenate 'string bdir "/power_now"))))
+           (cur (when bdir (read-file-int (concatenate 'string bdir "/current_now"))))
+           (vol (when bdir (read-file-int (concatenate 'string bdir "/voltage_now"))))
+           (enow (when bdir (read-file-int (concatenate 'string bdir "/energy_now"))))
+           (cnow (when bdir (read-file-int (concatenate 'string bdir "/charge_now")))))
       (setf (hw-snapshot-bat-pct hw) cap
             (hw-snapshot-bat-status hw) (or st "AC")
             (hw-snapshot-ac-online hw) (and ac (= ac 1)))
-      (when (and cur vol (> cur 0) (> vol 0))
-        (let ((watts (/ (* (float cur) (float vol)) 1.0e12)))
-          (setf (hw-snapshot-bat-watts hw) watts)
-          (when (and cnow (> cnow 0) (string-equal (or st "") "Discharging"))
-            (setf (hw-snapshot-bat-hours hw) (/ (float cnow) (float cur)))))))
+      (cond
+        ((and pnow (> (abs pnow) 0))
+         (let ((watts (/ (float (abs pnow)) 1.0e6)))
+           (setf (hw-snapshot-bat-watts hw) watts)
+           (when (and enow (> enow 0) (string-equal (or st "") "Discharging"))
+             (setf (hw-snapshot-bat-hours hw) (/ (float enow) (float (abs pnow)))))))
+        ((and cur vol (> (abs cur) 0) (> vol 0))
+         (let ((watts (/ (* (float (abs cur)) (float vol)) 1.0e12)))
+           (setf (hw-snapshot-bat-watts hw) watts)
+           (when (and cnow (> cnow 0) (string-equal (or st "") "Discharging"))
+             (setf (hw-snapshot-bat-hours hw) (/ (float cnow) (float (abs cur)))))))))
     ;; Backlight
     (let ((bdir (find-backlight-dir)))
       (when bdir
@@ -91,6 +217,21 @@
                 (hw-snapshot-backlight-cur hw) cur
                 (hw-snapshot-backlight-max hw) mx
                 (hw-snapshot-backlight-pct hw) (round (* 100.0 (/ (float cur) (max 1.0 (float mx)))))))))
+    ;; LILAC OS audio & power fallback via lilac-ctl --sexp
+    (when lilac-p
+      (let ((audio (lilac-ctl-sexp "audio" "status")))
+        (when (and (consp audio) (keywordp (first audio)))
+          (let* ((nodes (getf audio :nodes))
+                 (def-id (getf audio :default-sink))
+                 (node (or (and def-id (find def-id nodes :key (lambda (n) (getf n :id)) :test #'equal))
+                           (find-if (lambda (n) (eq (getf n :kind) :sink)) nodes)
+                           (first nodes)))
+                 (vol (or (getf audio :volume) (and node (getf node :volume))))
+                 (muted (or (getf audio :muted) (and node (getf node :muted)))))
+            (when (numberp vol)
+              (setf (hw-snapshot-audio-pct hw)
+                    (if (<= vol 2.0) (round (* vol 100.0)) (round vol))
+                    (hw-snapshot-audio-muted hw) (not (null muted))))))))
     ;; Memory (/proc/meminfo)
     (ignore-errors
       (with-open-file (in "/proc/meminfo" :direction :input :if-does-not-exist nil)
@@ -172,21 +313,77 @@
     (when start (push (subseq s start) out))
     (nreverse out)))
 
+(defun read-lilac-snapshot ()
+  "Read LILAC OS generation, session profile, and service summary via lilac-ctl --sexp."
+  (let ((ls (make-lilac-snapshot
+             :desktop-gen (sb-ext:posix-getenv "LILAC_DESKTOP_GENERATION")
+             :session-profile (sb-ext:posix-getenv "LILAC_SESSION_PROFILE"))))
+    (unless (lilac-os-present-p)
+      (return-from read-lilac-snapshot ls))
+    (setf (lilac-snapshot-available-p ls) t)
+    (let ((world (lilac-ctl-sexp "world" "status")))
+      (when (and (consp world) (keywordp (first world)))
+        (let ((active (or (getf world :active) (getf world :running)))
+              (good (getf world :known-good))
+              (trial (getf world :trial)))
+          (when active (setf (lilac-snapshot-desktop-gen ls) (princ-to-string active)))
+          (when good (setf (lilac-snapshot-known-good-gen ls) (princ-to-string good)))
+          (when trial (setf (lilac-snapshot-trial-gen ls) (princ-to-string trial))))))
+    (let ((svcs (lilac-ctl-sexp "list")))
+      (when (listp svcs)
+        (let ((running 0) (failed 0) (summary nil))
+          (dolist (s svcs)
+            (when (and (consp s) (keywordp (first s)))
+              (let ((name (getf s :name))
+                    (state (getf s :state)))
+                (when name
+                  (cond
+                    ((eq state :running) (incf running))
+                    ((member state '(:failed :crashed :faulted)) (incf failed)))
+                  (push (cons (string-downcase (princ-to-string name))
+                              (string-downcase (princ-to-string (or state :unknown))))
+                        summary)))))
+          (setf (lilac-snapshot-running-count ls) running
+                (lilac-snapshot-failed-count ls) failed
+                (lilac-snapshot-services ls) (nreverse summary)))))
+    ls))
+
 (defun set-hardware-brightness (pct)
-  "Write percentage PCT (10..100) to Eee PC / Intel backlight if writable."
+  "Write percentage PCT (10..100) to sysfs backlight, falling back to lilac-ctl power backlight."
   (let* ((clamped (max 10 (min 100 pct)))
          (bdir (find-backlight-dir)))
-    (if bdir
-        (let* ((mx (or (read-file-int (concatenate 'string bdir "/max_brightness")) 15))
-               (val (max 1 (round (* mx (/ (float clamped) 100.0)))))
-               (path (concatenate 'string bdir "/brightness")))
-          (handler-case
-              (progn
-                (with-open-file (out path :direction :output :if-exists :overwrite)
-                  (format out "~D~%" val))
-                clamped)
-            (error () nil)))
-        nil)))
+    (or (when bdir
+          (let* ((mx (or (read-file-int (concatenate 'string bdir "/max_brightness")) 15))
+                 (val (max 1 (round (* mx (/ (float clamped) 100.0)))))
+                 (path (concatenate 'string bdir "/brightness")))
+            (handler-case
+                (progn
+                  (with-open-file (out path :direction :output :if-exists :overwrite)
+                    (format out "~D~%" val))
+                  clamped)
+              (error () nil))))
+        (when (lilac-os-present-p)
+          (multiple-value-bind (out code)
+              (run-lilac-ctl (list "power" "backlight" (format nil "~D" clamped)))
+            (declare (ignore out))
+            (when (eql code 0) clamped))))))
+
+(defun set-hardware-volume (pct)
+  "Set PipeWire default sink volume (0..150) via lilac-ctl audio volume."
+  (let ((clamped (max 0 (min 150 (round pct)))))
+    (when (lilac-os-present-p)
+      (multiple-value-bind (out code)
+          (run-lilac-ctl (list "audio" "volume" "default" (format nil "~D" clamped)))
+        (declare (ignore out))
+        (when (eql code 0) clamped)))))
+
+(defun toggle-hardware-mute ()
+  "Toggle PipeWire default sink mute via lilac-ctl audio mute."
+  (when (lilac-os-present-p)
+    (multiple-value-bind (out code)
+        (run-lilac-ctl '("audio" "mute" "default" "toggle"))
+      (declare (ignore out))
+      (eql code 0))))
 
 (defun default-pointer-config-path ()
   (or (sb-ext:posix-getenv "CADRLET_POINTER_CONF")
@@ -239,7 +436,7 @@
       (error () (values nil nil)))))
 
 (defun set-hardware-power-profile (mode)
-  "Apply Eee PC power profile (:COOL, :BALANCED, or :TURBO) via /usr/local/sbin/cadrlet-power-tune."
+  "Apply power profile (:COOL, :BALANCED, or :TURBO) via cadrlet-power-tune (Eee PC) or lilac-ctl (LILAC OS)."
   (let* ((key (cond ((keywordp mode) mode)
                     ((stringp mode)
                      (cond ((string-equal mode "cool") :cool)
@@ -249,15 +446,26 @@
          (arg (case key
                 (:cool "cool")
                 (:balanced "balanced")
-                (:turbo "turbo"))))
-    (when (and arg (probe-file "/usr/local/sbin/cadrlet-power-tune"))
-      (handler-case
-          (let ((proc (sb-ext:run-program "doas"
-                                          (list "/usr/local/sbin/cadrlet-power-tune" arg)
-                                          :search t :output nil :error nil :wait t)))
-            (when (zerop (sb-ext:process-exit-code proc))
-              key))
-        (error () nil)))))
+                (:turbo "turbo")))
+         (lilac-arg (case key
+                      (:cool "power-saver")
+                      (:balanced "balanced")
+                      (:turbo "performance"))))
+    (cond
+      ((and arg (probe-file "/usr/local/sbin/cadrlet-power-tune"))
+       (handler-case
+           (let ((proc (sb-ext:run-program "doas"
+                                           (list "/usr/local/sbin/cadrlet-power-tune" arg)
+                                           :search t :output nil :error nil :wait t)))
+             (when (zerop (sb-ext:process-exit-code proc))
+               key))
+         (error () nil)))
+      ((and lilac-arg (lilac-os-present-p))
+       (multiple-value-bind (out code)
+           (run-lilac-ctl (list "power" "profile" lilac-arg))
+         (declare (ignore out))
+         (when (eql code 0) key)))
+      (t nil))))
 
 (defun find-serial-device ()
   (dolist (p '("/dev/ttyUSB0" "/dev/ttyUSB1" "/dev/ttyACM0"))

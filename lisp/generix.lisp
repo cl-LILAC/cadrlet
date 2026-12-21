@@ -5,12 +5,26 @@
 ;;; ============================================================================
 
 (defvar *gx* nil)
+(defvar *gx-rpc-override* nil
+  "Optional test hook (lambda (method params)) returning (values payload err) without spawning a subprocess.")
 
 (defclass gx-client ()
   ((command    :initarg :command    :initform nil :accessor gx-client-command)
    (label      :initarg :label      :initform "generix" :accessor gx-client-label)
    (next-id    :initarg :next-id    :initform 1   :accessor gx-client-next-id)
    (last-error :initarg :last-error :initform nil :accessor gx-client-last-error)))
+
+(defun detect-local-generix-cmd ()
+  "Return a local generix-mcp argv list when running inside a Generix desktop session, else NIL."
+  (when (or (string-equal (or (sb-ext:posix-getenv "XDG_CURRENT_DESKTOP") "") "generix")
+            (sb-ext:posix-getenv "LILAC_DESKTOP_GENERATION")
+            (sb-ext:posix-getenv "GENERIX_MCP_BIN"))
+    (let ((env-bin (sb-ext:posix-getenv "GENERIX_MCP_BIN")))
+      (dolist (cand (remove nil (list env-bin
+                                      "/opt/generix/scripts/generix-mcp"
+                                      "/usr/local/bin/generix-mcp")))
+        (when (and (stringp cand) (plusp (length cand)) (probe-file cand))
+          (return (list cand)))))))
 
 (defmethod print-object ((g gx-client) stream)
   (print-unreadable-object (g stream :type t)
@@ -19,7 +33,8 @@
             (if (gx-client-command g) (first (gx-client-command g)) "unconfigured"))))
 
 (defun gx-configured-p (gx)
-  (and gx (consp (gx-client-command gx)) (stringp (first (gx-client-command gx)))))
+  (or (not (null *gx-rpc-override*))
+      (and gx (consp (gx-client-command gx)) (stringp (first (gx-client-command gx))))))
 
 (defun gx-args-to-hash (args)
   "Normalize hash-table, plist, or alist ARGS into a JSON-ready hash-table."
@@ -78,6 +93,10 @@
 
 (defun gx-rpc (gx method &optional params)
   "Send one JSON-RPC 2.0 call to GX's configured stdio/SSH command. Returns (values result err)."
+  (when *gx-rpc-override*
+    (multiple-value-bind (res err) (funcall *gx-rpc-override* method params)
+      (when gx (setf (gx-client-last-error gx) err))
+      (return-from gx-rpc (values res err))))
   (unless (gx-configured-p gx)
     (let ((msg "Generix bridge not configured (set :generix-cmd in ~/.config/cadrlet/config.lisp)"))
       (setf (gx-client-last-error gx) msg)
@@ -178,6 +197,62 @@
                   (and (hash-table-p o0) (jget o0 "height"))
                   (and (hash-table-p o0) (jget o0 "scale"))))
         (princ-to-string res))))
+
+(defun gx-list-windows-data (&optional (gx *gx*))
+  "Return a list of window plists (:id :title :app-id :activity :focused) from Generix sys_list_windows."
+  (multiple-value-bind (res err) (gx-call "sys_list_windows" nil gx)
+    (when err (return-from gx-list-windows-data (values nil err)))
+    (let ((wins (and (hash-table-p res) (jget res "windows")))
+          (out nil))
+      (when (vectorp wins)
+        (loop for w across wins do
+          (when (hash-table-p w)
+            (push (list :id (jget w "id")
+                        :title (or (jget w "title") (jget w "app_id") "window")
+                        :app-id (or (jget w "app_id") "")
+                        :activity (or (jget w "activity") (jget w "workspace") "-")
+                        :focused (truthy-json (jget w "focused")))
+                  out))))
+      (values (nreverse out) nil))))
+
+(defun gx-focus-window (id &optional (gx *gx*))
+  "Focus window ID on the connected Generix compositor via sys_focus_window."
+  (let ((args (make-hash-table :test #'equal)))
+    (setf (gethash "id" args) id)
+    (multiple-value-bind (res err) (gx-call "sys_focus_window" args gx)
+      (declare (ignore res))
+      (if err
+          (values nil err)
+          (values t nil)))))
+
+(defun gx-switch-activity (activity &optional (gx *gx*))
+  "Switch Generix active Activity (number 1..4 or keyword name) via sys_run_command."
+  (let ((args (make-hash-table :test #'equal)))
+    (setf (gethash "command" args) "switch-activity"
+          (gethash "argument" args) (if (integerp activity)
+                                        activity
+                                        (string-downcase (princ-to-string activity))))
+    (multiple-value-bind (res err) (gx-call "sys_run_command" args gx)
+      (declare (ignore res))
+      (if err
+          (values nil err)
+          (values t nil)))))
+
+(defun gx-launch-app (app-name &optional (gx *gx*))
+  "Launch a native or foreign app on Generix via sys_launch_app / sys_meta_run."
+  (let ((args (make-hash-table :test #'equal))
+        (name (string-trim '(#\Space #\Tab) (princ-to-string app-name))))
+    (cond
+      ((and (plusp (length name)) (char= (char name 0) #\!))
+       (setf (gethash "input" args) name)
+       (multiple-value-bind (res err) (gx-call "sys_meta_run" args gx)
+         (declare (ignore res))
+         (if err (values nil err) (values t nil))))
+      (t
+       (setf (gethash "app" args) name)
+       (multiple-value-bind (res err) (gx-call "sys_launch_app" args gx)
+         (declare (ignore res))
+         (if err (values nil err) (values t nil)))))))
 
 (defun gx-windows (&optional (gx *gx*))
   "List open windows on remote Generix desktop (sys_list_windows)."
