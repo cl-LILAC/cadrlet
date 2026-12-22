@@ -485,6 +485,16 @@ Returns empty string \"\" when 0 cells and cursor state changed (zero foot/cage 
 
 (defun decode-csi-sequence (bytes start len)
   "Decode CSI sequence starting right after ESC [. Returns (values key consumed)."
+  ;; Linux virtual console (TERM=linux) emits ESC [ [ A..E for F1..F5.
+  (when (and (< start len) (= (aref bytes start) 91))
+    (when (>= (1+ start) len)
+      (return-from decode-csi-sequence (values nil 0)))
+    (let ((ch (code-char (aref bytes (1+ start)))))
+      (return-from decode-csi-sequence
+        (values (case ch
+                  (#\A :f1) (#\B :f2) (#\C :f3) (#\D :f4) (#\E :f5)
+                  (t (list :csi "[" ch)))
+                2))))
   (let ((i start))
     (loop while (and (< i len) (<= #x30 (aref bytes i) #x3f)) do (incf i))
     (loop while (and (< i len) (<= #x20 (aref bytes i) #x2f)) do (incf i))

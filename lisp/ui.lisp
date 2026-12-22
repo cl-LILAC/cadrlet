@@ -47,6 +47,7 @@
    (fuzzy-open       :initform nil   :accessor app-fuzzy-open)
    (fuzzy-query      :initform ""    :accessor app-fuzzy-query)
    (fuzzy-sel        :initform 0     :accessor app-fuzzy-sel)
+   (gx-windows       :initform nil   :accessor app-gx-windows)
    (interactor-open  :initform nil   :accessor app-interactor-open)
    (interactor-buf   :initform ""    :accessor app-interactor-buf)
    (last-echo        :initform "(cadrlet:ready)" :accessor app-last-echo)
@@ -76,8 +77,13 @@
    (note-rev         :initform nil   :accessor app-note-rev)
    (note-title       :initform "cadrlet.md (local)" :accessor app-note-title)
    (note-sidebar     :initform t     :accessor app-note-sidebar)
+   (note-sidebar-mode :initform :notes :accessor app-note-sidebar-mode) ; :notes | :files
    (note-focus       :initform :editor :accessor app-note-focus)
    (note-list-idx    :initform 0     :accessor app-note-list-idx)
+   (files-dir        :initform nil   :accessor app-files-dir)
+   (files-entries    :initform nil   :accessor app-files-entries)
+   (files-idx        :initform 0     :accessor app-files-idx)
+   (files-show-hidden :initform nil  :accessor app-files-show-hidden)
    (note-status      :initform nil   :accessor app-note-status)
    (note-lines       :initform (list "# cadrlet field notes" "" "") :accessor app-note-lines)
    (note-row         :initform 2     :accessor app-note-row)
@@ -98,6 +104,8 @@
    (wifi-backend :initarg :wifi-backend :initform nil :accessor app-wifi-backend)
    (wifi :initform nil :accessor app-wifi)
    (hw               :initform (make-hw-snapshot) :accessor app-hw)
+   (lilac            :initform (make-lilac-snapshot) :accessor app-lilac)
+   (field-right-mode :initform :auto :accessor app-field-right-mode) ; :auto | :lilac | :serial
    (last-hw-ms       :initform 0     :accessor app-last-hw-ms)
    (last-wall-sec    :initform (get-universal-time) :accessor app-last-wall-sec)
    (view-revision :initform 0 :accessor app-view-revision)
@@ -1035,6 +1043,123 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
               (app-dirty app) t)
         (trigger-action-flash app)
         path)))
+
+(defun default-files-dir ()
+  (let ((home (sb-ext:posix-getenv "HOME")))
+    (string-right-trim "/" (or (and home (plusp (length home)) home)
+                               (namestring *default-pathname-defaults*)
+                               "/tmp"))))
+
+(defun parent-directory-path (dir)
+  (let* ((trimmed (string-right-trim "/" (or dir "/")))
+         (slash (position #\/ trimmed :from-end t)))
+    (cond
+      ((or (null slash) (zerop slash)) "/")
+      (t (subseq trimmed 0 slash)))))
+
+(defun %entry-basename (path-str)
+  (let* ((trimmed (string-right-trim "/" path-str))
+         (slash (position #\/ trimmed :from-end t)))
+    (if slash (subseq trimmed (1+ slash)) trimmed)))
+
+(defun refresh-local-files! (app &optional dir)
+  "Scan local directory DIR (defaulting to current app-files-dir or $HOME) for F5 FILES browser."
+  (let* ((target (string-right-trim "/" (or dir (app-files-dir app) (default-files-dir))))
+         (norm (if (zerop (length target)) "/" target))
+         (show-hidden (app-files-show-hidden app))
+         (dirs nil)
+         (files nil))
+    (ignore-errors
+      (let* ((dir-pn (sb-ext:parse-native-namestring
+                      (if (string= norm "/") "/" (concatenate 'string norm "/"))
+                      nil *default-pathname-defaults* :as-directory t))
+             (pat (make-pathname :name :wild :type :wild :defaults dir-pn))
+             (raw (directory pat :resolve-symlinks nil)))
+        (dolist (p raw)
+          (let* ((ns (sb-ext:native-namestring p))
+                 (dir-p (and (plusp (length ns)) (char= (char ns (1- (length ns))) #\/)))
+                 (full (string-right-trim "/" ns))
+                 (name (%entry-basename full)))
+            (when (and (plusp (length name))
+                       (or show-hidden (char/= (char name 0) #\.)))
+              (let ((item (list :name name :path full :dir-p dir-p)))
+                (if dir-p (push item dirs) (push item files))))))))
+    (setf dirs (sort dirs #'string-lessp :key (lambda (e) (getf e :name)))
+          files (sort files #'string-lessp :key (lambda (e) (getf e :name))))
+    (let ((entries (append (unless (string= norm "/")
+                             (list (list :name ".." :path (parent-directory-path norm) :dir-p t)))
+                           dirs
+                           files)))
+      (setf (app-files-dir app) norm
+            (app-files-entries app) entries
+            (app-files-idx app) (if entries (max 0 (min (1- (length entries)) (app-files-idx app))) 0)
+            (app-dirty app) t)
+      entries)))
+
+(defun open-local-file-into-app (app path)
+  "Open local file PATH into the F5 Vim modal editor (creating an empty buffer if PATH does not exist yet)."
+  (let* ((full (if (and (stringp path) (plusp (length path)) (char= (char path 0) #\/))
+                   path
+                   (let ((base (or (app-files-dir app) (default-files-dir))))
+                     (if (string= base "/")
+                         (concatenate 'string "/" (or path ""))
+                         (concatenate 'string (string-right-trim "/" base) "/" (or path ""))))))
+         (pn (pathname full))
+         (name (%entry-basename full))
+         (existed (probe-file pn))
+         (lines (handler-case
+                    (if existed
+                        (with-open-file (in pn :external-format :utf-8)
+                          (or (loop for ln = (read-line in nil nil) while ln collect ln)
+                              (list "")))
+                        (list ""))
+                  (error (err)
+                    (setf (app-note-status app) (format nil "Open failed: ~A" err)
+                          (app-last-echo app) (format nil "; open failed: ~A" err)
+                          (app-dirty app) t)
+                    (return-from open-local-file-into-app nil)))))
+    (setf (app-note-path app) pn
+          (app-note-source app) :local
+          (app-note-id app) nil
+          (app-note-rev app) nil
+          (app-note-title app) name
+          (app-note-lines app) lines
+          (app-note-row app) 0
+          (app-note-col app) 0
+          (app-note-dirty app) nil
+          (app-note-focus app) :editor
+          (app-note-vim-mode app) :normal
+          (app-note-pending-key app) nil
+          (app-note-ex-buf app) ""
+          (app-note-undo-stack app) nil
+          (app-note-status app) (if existed "local file" "new local file")
+          (app-last-echo app) (format nil "(open-local-file ~S)" full)
+          (app-dirty app) t)
+    t))
+
+(defun field-volume-set (app pct)
+  (let ((applied (set-hardware-volume pct)))
+    (when applied
+      (setf (hw-snapshot-audio-pct (app-hw app)) applied
+            (app-last-echo app) (format nil "(volume ~D%)" applied)
+            (app-dirty app) t)
+      (trigger-action-flash app))
+    applied))
+
+(defun field-mute-toggle (app)
+  (when (toggle-hardware-mute)
+    (setf (hw-snapshot-audio-muted (app-hw app)) (not (hw-snapshot-audio-muted (app-hw app)))
+          (app-last-echo app) (format nil "(mute ~A)" (if (hw-snapshot-audio-muted (app-hw app)) "on" "off"))
+          (app-dirty app) t)
+    (trigger-action-flash app)
+    t))
+
+(defun field-showing-lilac-p (app)
+  (case (app-field-right-mode app)
+    (:lilac t)
+    (:serial nil)
+    (otherwise (or (hw-snapshot-lilac-os-p (app-hw app))
+                   (lilac-snapshot-available-p (app-lilac app))))))
 
 ;;; ============================================================================
 ;;; Room Switching, Connection & Helpers
@@ -2887,6 +3012,13 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                (unless (app-note-dirty app) (note-leave-editor! app))))))
       ((or (string= cmd "wq") (string= cmd "x"))
        (save-notebook app (lambda () (note-leave-editor! app))))
+      ((or (and (>= (length cmd) 2) (string= cmd "e " :end1 2))
+           (and (>= (length cmd) 5) (string= cmd "edit " :end1 5)))
+       (let ((target (string-trim '(#\Space #\Tab)
+                                  (subseq cmd (if (string= cmd "e " :end1 2) 2 5)))))
+         (if (plusp (length target))
+             (open-local-file-into-app app target)
+             (setf (app-note-status app) "Usage: :e <path>"))))
       (t
        (setf (app-note-status app) (format nil "E492: Not an editor command: :~A" cmd)
              (app-last-echo app) (format nil "; unknown :~A" cmd))))))
@@ -3203,42 +3335,92 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
          (split (if show-side (max 26 (min 34 (floor (* cols 28) 100))) 0))
          (focus-list (and show-side (eq (app-note-focus app) :list)))
          (vmode (or (app-note-vim-mode app) :normal)))
-    ;; Left Switchyard Notes sidebar
+    ;; Left sidebar: Switchyard Notes OR Local File Browser ([f] toggle)
     (when show-side
-      (grid-vline g split 1 (1- rows) rule bg)
-      (grid-put g 1 2
-                (format nil "SWITCHYARD NOTES (~D)" (length notes))
-                (if focus-list cyan dim) bg +attr-bold+ (- split 3))
-      (grid-hline g 2 1 (1- split) rule bg)
-      (let* ((total (1+ (length notes)))
-             (avail (max 1 (- rows 5)))
-             (lidx (max 0 (min (1- total) (app-note-list-idx app))))
-             (start (max 0 (- lidx (max 0 (1- avail))))))
-        (setf (app-note-list-idx app) lidx)
-        (loop for i below avail
-              for abs-i = (+ start i)
-              for y = (+ 3 i)
-              while (< abs-i total) do
-                (let* ((is-sel (= abs-i lidx))
-                       (is-open (if (zerop abs-i)
-                                    (eq (app-note-source app) :local)
-                                    (and (eq (app-note-source app) :switchyard)
-                                         (string= (or (app-note-id app) "")
-                                                  (sy-note-id (nth (1- abs-i) notes))))))
-                       (rbg (if is-sel (if focus-list sel-bg bg2) bg))
-                       (lbl (if (zerop abs-i)
-                                "[local] cadrlet.md"
-                                (sy-note-title (nth (1- abs-i) notes)))))
-                  (grid-fill g y 1 (1- split) rbg fg)
-                  (add-hitbox! app y 1 split (list :note-idx abs-i))
-                  (grid-put g y 2 (if is-open "●" (if is-sel "▸" " "))
-                            (if is-open green (if is-sel cyan dim)) rbg +attr-bold+)
-                  (grid-put g y 4 lbl
-                            (if is-sel (if focus-list cyan fg-s) (if is-open fg-s fg))
-                            rbg (if (or is-sel is-open) +attr-bold+ 0) (- split 5)))))
-      (grid-put g (- rows 2) 2
-                (if focus-list "Enter open  n new  r sync  Tab edit" "Tab list  Ctrl+B hide")
-                dim bg 0 (- split 3)))
+      (let ((files-mode (eq (app-note-sidebar-mode app) :files)))
+        (grid-vline g split 1 (1- rows) rule bg)
+        (if files-mode
+            (progn
+              (unless (app-files-dir app) (refresh-local-files! app))
+              (grid-put g 1 2
+                        (format nil "FILES · ~A" (%entry-basename (or (app-files-dir app) "/")))
+                        (if focus-list cyan dim) bg +attr-bold+ (max 4 (- split 12)))
+              (grid-put g 1 (- split 9) "[f]Note" amber bg +attr-bold+)
+              (add-hitbox! app 1 (- split 9) (1- split) :note-sidebar-toggle))
+            (progn
+              (grid-put g 1 2
+                        (format nil "NOTES (~D)" (length notes))
+                        (if focus-list cyan dim) bg +attr-bold+ (max 4 (- split 12)))
+              (grid-put g 1 (- split 9) "[f]File" amber bg +attr-bold+)
+              (add-hitbox! app 1 (- split 9) (1- split) :note-sidebar-toggle)))
+        (grid-hline g 2 1 (1- split) rule bg)
+        (if files-mode
+            (let* ((entries (app-files-entries app))
+                   (total (length entries))
+                   (avail (max 1 (- rows 5)))
+                   (fidx (if (plusp total) (max 0 (min (1- total) (app-files-idx app))) 0))
+                   (start (max 0 (- fidx (max 0 (1- avail)))))
+                   (cur-path (when (and (eq (app-note-source app) :local) (app-note-path app))
+                               (string-right-trim "/" (namestring (app-note-path app))))))
+              (setf (app-files-idx app) fidx)
+              (if (zerop total)
+                  (grid-put g 3 2 "(empty directory)" dim bg 0 (- split 3))
+                  (loop for i below avail
+                        for abs-i = (+ start i)
+                        for y = (+ 3 i)
+                        while (< abs-i total) do
+                          (let* ((ent (nth abs-i entries))
+                                 (dir-p (getf ent :dir-p))
+                                 (epath (getf ent :path))
+                                 (is-sel (= abs-i fidx))
+                                 (is-open (and (not dir-p) cur-path (string= cur-path epath)))
+                                 (rbg (if is-sel (if focus-list sel-bg bg2) bg))
+                                 (lbl (if dir-p
+                                          (concatenate 'string (getf ent :name) "/")
+                                          (getf ent :name))))
+                            (grid-fill g y 1 (1- split) rbg fg)
+                            (add-hitbox! app y 1 split (list :file-idx abs-i))
+                            (grid-put g y 2 (if is-open "●" (if dir-p "▸" " "))
+                                      (if is-open green (if dir-p amber (if is-sel cyan dim))) rbg +attr-bold+)
+                            (grid-put g y 4 lbl
+                                      (cond
+                                        ((and is-sel focus-list) cyan)
+                                        (dir-p amber)
+                                        (is-open fg-s)
+                                        (t fg))
+                                      rbg (if (or is-sel is-open dir-p) +attr-bold+ 0) (- split 5)))))
+              (grid-put g (- rows 2) 2
+                        (if focus-list "Enter open  h up  . dot  f notes" "Tab list  Ctrl+B hide")
+                        dim bg 0 (- split 3)))
+            (let* ((total (1+ (length notes)))
+                   (avail (max 1 (- rows 5)))
+                   (lidx (max 0 (min (1- total) (app-note-list-idx app))))
+                   (start (max 0 (- lidx (max 0 (1- avail))))))
+              (setf (app-note-list-idx app) lidx)
+              (loop for i below avail
+                    for abs-i = (+ start i)
+                    for y = (+ 3 i)
+                    while (< abs-i total) do
+                      (let* ((is-sel (= abs-i lidx))
+                             (is-open (if (zerop abs-i)
+                                          (eq (app-note-source app) :local)
+                                          (and (eq (app-note-source app) :switchyard)
+                                               (string= (or (app-note-id app) "")
+                                                        (sy-note-id (nth (1- abs-i) notes))))))
+                             (rbg (if is-sel (if focus-list sel-bg bg2) bg))
+                             (lbl (if (zerop abs-i)
+                                      "[local] cadrlet.md"
+                                      (sy-note-title (nth (1- abs-i) notes)))))
+                        (grid-fill g y 1 (1- split) rbg fg)
+                        (add-hitbox! app y 1 split (list :note-idx abs-i))
+                        (grid-put g y 2 (if is-open "●" (if is-sel "▸" " "))
+                                  (if is-open green (if is-sel cyan dim)) rbg +attr-bold+)
+                        (grid-put g y 4 lbl
+                                  (if is-sel (if focus-list cyan fg-s) (if is-open fg-s fg))
+                                  rbg (if (or is-sel is-open) +attr-bold+ 0) (- split 5))))
+              (grid-put g (- rows 2) 2
+                        (if focus-list "Enter open  n new  f files  r sync" "Tab list  Ctrl+B hide")
+                        dim bg 0 (- split 3))))))
 
     ;; Right (or full-width) Vim Modal Markdown Editor pane
     (multiple-value-bind (badge-lbl badge-bg)
@@ -3410,6 +3592,19 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           (grid-put g y 2 (ascii-bar bl 28) amber bg)
           (add-hitbox! app y 2 30 (list :bright-bar 2 28)))
         (incf y 2))
+      ;; PipeWire Volume (LILAC OS via lilac-ctl audio)
+      (let ((vol (hw-snapshot-audio-pct hw))
+            (muted (hw-snapshot-audio-muted hw)))
+        (when vol
+          (grid-put g y 2 (format nil "Audio:     ~3D%~A" vol (if muted " [MUTE]" ""))
+                    (if muted amber fg) bg 0 (- split 3))
+          (grid-put g y 24 "[-]" amber bg +attr-bold+)
+          (add-hitbox! app y 24 27 (list :vol -5))
+          (grid-put g y 28 "[+]" green bg +attr-bold+)
+          (add-hitbox! app y 28 31 (list :vol 5))
+          (grid-put g y 32 "[m]" (if muted amber dim) bg +attr-bold+)
+          (add-hitbox! app y 32 35 :vol-mute)
+          (incf y 2)))
       ;; Live Touchpad / Mouse Sensitivity & Tap-to-Click (libcadrlet_input.so)
       (let* ((pspd (or (hw-snapshot-pointer-speed hw) 1.0))
              (ptap (hw-snapshot-pointer-tap hw))
@@ -3514,32 +3709,77 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
                      (grid-put g y 4 (sy-q-sub-summary q) dim bg 0 (- split 5))
                      (incf y))))))))))
 
-    ;; Right pane: USB-Serial Console
+    ;; Right pane: LILAC OS System & Herbarium OR USB-Serial Console ([s] toggle)
     (let* ((rx (+ split 2))
-           (rw (- cols rx 1)))
-      (grid-put g 1 rx
-                (if (>= (app-serial-fd app) 0)
-                    (format nil "USB-SERIAL · ~A (115200 8N1) [d] disc" (app-serial-dev app))
-                    (format nil "USB-SERIAL · ~A [c] connect"
-                            (or (find-serial-device) "no /dev/ttyUSB* detected")))
-                amber bg +attr-bold+ rw)
-      (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
-      (let* ((avail (max 1 (- rows 6)))
-             (all (app-serial-lines app))
-             (total (length all))
-             (max-scr (max 0 (- total avail)))
-             (scr (max 0 (min max-scr (app-serial-scroll app))))
-             (start (max 0 (- total avail scr)))
-             (slines (subseq all start (min total (+ start avail))))
-             (y 3))
-        (setf (app-serial-scroll app) scr)
-        (dolist (ln slines)
-          (grid-put g y rx ln fg bg 0 rw)
-          (incf y)))
-      (let ((iy (- rows 2)))
-        (grid-hline g (1- iy) (1+ split) (- cols split 1) rule bg)
-        (grid-put g iy rx "ser>" amber bg +attr-bold+)
-        (grid-put g iy (+ rx 5) (app-serial-input app) fg-s bg 0 (- rw 6))))))
+           (rw (- cols rx 1))
+           (show-lilac (field-showing-lilac-p app)))
+      (if show-lilac
+          (let ((ls (app-lilac app))
+                (red (theme-color th :red)))
+            (grid-put g 1 rx "LILAC OS & HERBARIUM" cyan bg +attr-bold+ (max 4 (- rw 12)))
+            (grid-put g 1 (- cols 11) "[s] Serial" amber bg +attr-bold+)
+            (add-hitbox! app 1 (- cols 11) (1- cols) :field-right-toggle)
+            (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
+            (let ((ry 4))
+              (grid-put g ry rx (format nil "Session:    ~A" (or (lilac-snapshot-session-profile ls) "standard"))
+                        fg-s bg +attr-bold+ rw)
+              (incf ry)
+              (grid-put g ry rx (format nil "Desktop:    ~A~@[  (known-good: ~A)~]"
+                                        (or (lilac-snapshot-desktop-gen ls) "n/a")
+                                        (lilac-snapshot-known-good-gen ls))
+                        cyan bg 0 rw)
+              (incf ry)
+              (when (lilac-snapshot-trial-gen ls)
+                (grid-put g ry rx (format nil "Trial:      ~A (unconfirmed)" (lilac-snapshot-trial-gen ls))
+                          amber bg +attr-bold+ rw)
+                (incf ry))
+              (incf ry)
+              (grid-put g ry rx (format nil "SERVICES    ~D running · ~D failed   [r] refresh"
+                                        (lilac-snapshot-running-count ls)
+                                        (lilac-snapshot-failed-count ls))
+                        (if (plusp (lilac-snapshot-failed-count ls)) red green) bg +attr-bold+ rw)
+              (incf ry)
+              (grid-hline g ry (1+ split) (- cols split 1) rule bg)
+              (incf ry)
+              (if (null (lilac-snapshot-services ls))
+                  (grid-put g ry rx "Press [r] to query lilac-ctl status." dim bg 0 rw)
+                  (dolist (svc (lilac-snapshot-services ls))
+                    (when (< ry (- rows 2))
+                      (let* ((sname (car svc))
+                             (sstate (cdr svc))
+                             (scol (cond
+                                     ((string-equal sstate "running") green)
+                                     ((member sstate '("failed" "crashed" "faulted") :test #'string-equal) red)
+                                     (t dim))))
+                        (grid-put g ry rx (format nil "● ~22A ~A" sname sstate) scol bg 0 rw)
+                        (incf ry)))))))
+          (progn
+            (grid-put g 1 rx
+                      (if (>= (app-serial-fd app) 0)
+                          (format nil "USB-SERIAL · ~A (115200 8N1) [d] disc" (app-serial-dev app))
+                          (format nil "USB-SERIAL · ~A [c] connect"
+                                  (or (find-serial-device) "no /dev/ttyUSB* detected")))
+                      amber bg +attr-bold+ (max 4 (- rw 11)))
+            (when (or (hw-snapshot-lilac-os-p hw) (lilac-snapshot-available-p (app-lilac app)))
+              (grid-put g 1 (- cols 10) "[s] LILAC" cyan bg +attr-bold+)
+              (add-hitbox! app 1 (- cols 10) (1- cols) :field-right-toggle))
+            (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
+            (let* ((avail (max 1 (- rows 6)))
+                   (all (app-serial-lines app))
+                   (total (length all))
+                   (max-scr (max 0 (- total avail)))
+                   (scr (max 0 (min max-scr (app-serial-scroll app))))
+                   (start (max 0 (- total avail scr)))
+                   (slines (subseq all start (min total (+ start avail))))
+                   (y 3))
+              (setf (app-serial-scroll app) scr)
+              (dolist (ln slines)
+                (grid-put g y rx ln fg bg 0 rw)
+                (incf y)))
+            (let ((iy (- rows 2)))
+              (grid-hline g (1- iy) (1+ split) (- cols split 1) rule bg)
+              (grid-put g iy rx "ser>" amber bg +attr-bold+)
+              (grid-put g iy (+ rx 5) (app-serial-input app) fg-s bg 0 (- rw 6))))))))
 
 ;;; ============================================================================
 ;;; Room F7: Document Examiner (Built-in Interactive Manual)
@@ -3872,24 +4112,109 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           (agent-title a) (agent-harness a)
           (agent-host a) (agent-session-id a) (agent-state a)))
 
+(defun gx-fuzzy-items (app)
+  "Build Generix WM window-switcher and app-launcher items for the / fuzzy picker when *gx* is configured."
+  (when (gx-configured-p (app-gx app))
+    (let ((items nil)
+          (q (string-trim '(#\Space #\Tab) (app-fuzzy-query app))))
+      ;; Live Generix Wayland windows
+      (dolist (w (app-gx-windows app))
+        (let* ((id (getf w :id))
+               (title (or (getf w :title) "window"))
+               (aid (or (getf w :app-id) ""))
+               (act (or (getf w :activity) "-")))
+          (push (list :fuzzy-kind :wm-window
+                      :id id
+                      :label (if (and (plusp (length aid)) (not (string-equal aid title)))
+                                 (format nil "~A · ~A" title aid)
+                                 title)
+                      :meta (format nil "[~A] #~A" act id)
+                      :search (format nil "win window ~A ~A ~A #~A" title aid act id))
+                items)))
+      ;; Quick WM launchers & Activity jumpers
+      (dolist (spec '(("Launch foot terminal" :launch "!foot" "run launch foot terminal shell")
+                      ("Launch Firefox" :launch "!firefox" "run launch firefox browser web")
+                      ("Activity 1 (:dev)" :activity 1 "activity 1 dev workspace")
+                      ("Activity 2 (:web)" :activity 2 "activity 2 web browser workspace")
+                      ("Activity 3 (:comms)" :activity 3 "activity 3 comms chat workspace")))
+        (push (list :fuzzy-kind :wm-launch
+                    :label (first spec)
+                    :action (second spec)
+                    :arg (third spec)
+                    :meta (if (eq (second spec) :activity) "ACT" "LAUNCH")
+                    :search (fourth spec))
+              items))
+      ;; Dynamic !command launcher when user types !cmd
+      (when (and (> (length q) 1) (char= (char q 0) #\!))
+        (push (list :fuzzy-kind :wm-launch
+                    :label (format nil "Run ~A" (subseq q 1))
+                    :action :launch
+                    :arg q
+                    :meta "EXEC"
+                    :search q)
+              items))
+      (nreverse items))))
+
+(defun fuzzy-item-p (item)
+  (and (consp item) (eq (first item) :fuzzy-kind)))
+
 (defun fuzzy-matches (app)
   (let* ((q (string-trim '(#\Space #\Tab) (app-fuzzy-query app)))
-         (ags (visible-desk-agents app :include-quiet t)))
+         (ags (visible-desk-agents app :include-quiet t))
+         (gx-items (gx-fuzzy-items app))
+         (all (append ags gx-items)))
     (if (zerop (length q))
-        ags
+        all
         (let ((scored nil))
-          (dolist (a ags)
-            (let ((sc (fuzzy-score q (agent-search-text a))))
-              (when sc (push (cons sc a) scored))))
+          (dolist (item all)
+            (let* ((hay (if (fuzzy-item-p item)
+                            (getf item :search)
+                            (agent-search-text item)))
+                   (sc (fuzzy-score q hay)))
+              (when sc (push (cons sc item) scored))))
           (mapcar #'cdr (stable-sort scored #'> :key #'car))))))
 
 (defun open-fuzzy-picker (app)
+  (when (gx-configured-p (app-gx app))
+    (multiple-value-bind (wins err) (gx-list-windows-data (app-gx app))
+      (unless err (setf (app-gx-windows app) wins))))
   (setf (app-fuzzy-open app) t
         (app-fuzzy-query app) ""
         (app-fuzzy-sel app) 0
         (app-f12-open app) nil
         (app-jump-mode app) nil
         (app-dirty app) t))
+
+(defun activate-fuzzy-item (app chosen)
+  "Execute ENTER on fuzzy picker item CHOSEN (Side2 agent or Generix WM window/launcher)."
+  (cond
+    ((fuzzy-item-p chosen)
+     (case (getf chosen :fuzzy-kind)
+       (:wm-window
+        (multiple-value-bind (ok err) (gx-focus-window (getf chosen :id) (app-gx app))
+          (setf (app-last-echo app)
+                (if ok
+                    (format nil "(gx-focus-window ~S)" (getf chosen :id))
+                    (format nil "; focus failed: ~A" err))
+                (app-dirty app) t)
+          (when ok (trigger-action-flash app))))
+       (:wm-launch
+        (let ((act (getf chosen :action))
+              (arg (getf chosen :arg)))
+          (multiple-value-bind (ok err)
+              (if (eq act :activity)
+                  (gx-switch-activity arg (app-gx app))
+                  (gx-launch-app arg (app-gx app)))
+            (setf (app-last-echo app)
+                  (if ok
+                      (format nil "(gx-~(~A~) ~S)" act arg)
+                      (format nil "; wm action failed: ~A" err))
+                  (app-dirty app) t)
+            (when ok (trigger-action-flash app)))))))
+    (t
+     (select-agent app chosen)
+     (setf (app-last-echo app) (format nil "(attach #~D)" (agent-session-id chosen)))
+     (switch-room app :terminal))))
 
 (defun render-fuzzy-overlay (app)
   (let* ((g (app-grid app))
@@ -3932,26 +4257,37 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
            (start (max 0 (- (app-fuzzy-sel app) (max 0 (1- list-h))))))
       (if (zerop n)
           (grid-put g list-y (+ x0 2) "No matching spaces, tabs, or agents." dim bg2 0 (- w 4))
-          (loop for a in (nthcdr start matches) for i from 0 below list-h
+          (loop for item in (nthcdr start matches) for i from 0 below list-h
                 for ry = (+ list-y i)
                 for abs-i = (+ start i)
                 for is-sel = (= abs-i (app-fuzzy-sel app))
                 for rbg = (if is-sel sel-bg bg2) do
-                  (multiple-value-bind (glyph badge scol sattr) (agent-status-style st a th)
-                    (grid-fill g ry (1+ x0) (- w 2) rbg fg)
-                    (add-hitbox! app ry (1+ x0) (+ x0 w -1) (list :fuzzy-idx abs-i))
-                    (grid-put g ry (+ x0 2) glyph scol rbg +attr-bold+)
-                    (grid-put g ry (+ x0 4) (agent-harness a) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) 8)
-                    (let* ((sp (if (> (length (agent-space-name a)) 0) (agent-space-name a) "-"))
-                           (tt (if (> (length (agent-title a)) 0) (agent-title a) ""))
-                           (lbl (if (and (> (length tt) 0) (not (string= tt sp)))
-                                    (format nil "~A · ~A" sp tt)
-                                    sp))
-                           (meta (format nil "@~A #~D ~A" (agent-host a) (agent-session-id a) badge)))
-                      (grid-put g ry (+ x0 13) lbl (if is-sel cyan fg-s) rbg (if is-sel +attr-bold+ 0)
-                                (max 8 (- w 16 (length meta))))
-                      (grid-put g ry (max (+ x0 14) (- (+ x0 w) (length meta) 2)) meta
-                                (if (string= badge "ASK") scol dim) rbg sattr))))))
+                  (grid-fill g ry (1+ x0) (- w 2) rbg fg)
+                  (add-hitbox! app ry (1+ x0) (+ x0 w -1) (list :fuzzy-idx abs-i))
+                  (if (fuzzy-item-p item)
+                      (let* ((kind (getf item :fuzzy-kind))
+                             (tag (if (eq kind :wm-window) "WIN" "RUN"))
+                             (tcol (if (eq kind :wm-window) cyan (theme-color th :green)))
+                             (lbl (or (getf item :label) ""))
+                             (meta (or (getf item :meta) "")))
+                        (grid-put g ry (+ x0 2) (if (eq kind :wm-window) "◆" "▶") tcol rbg +attr-bold+)
+                        (grid-put g ry (+ x0 4) tag (if is-sel fg-s tcol) rbg +attr-bold+ 8)
+                        (grid-put g ry (+ x0 13) lbl (if is-sel cyan fg-s) rbg (if is-sel +attr-bold+ 0)
+                                  (max 8 (- w 16 (length meta))))
+                        (grid-put g ry (max (+ x0 14) (- (+ x0 w) (length meta) 2)) meta dim rbg 0))
+                      (multiple-value-bind (glyph badge scol sattr) (agent-status-style st item th)
+                        (grid-put g ry (+ x0 2) glyph scol rbg +attr-bold+)
+                        (grid-put g ry (+ x0 4) (agent-harness item) (if is-sel fg-s fg) rbg (if is-sel +attr-bold+ 0) 8)
+                        (let* ((sp (if (> (length (agent-space-name item)) 0) (agent-space-name item) "-"))
+                               (tt (if (> (length (agent-title item)) 0) (agent-title item) ""))
+                               (lbl (if (and (> (length tt) 0) (not (string= tt sp)))
+                                        (format nil "~A · ~A" sp tt)
+                                        sp))
+                               (meta (format nil "@~A #~D ~A" (agent-host item) (agent-session-id item) badge)))
+                          (grid-put g ry (+ x0 13) lbl (if is-sel cyan fg-s) rbg (if is-sel +attr-bold+ 0)
+                                    (max 8 (- w 16 (length meta))))
+                          (grid-put g ry (max (+ x0 14) (- (+ x0 w) (length meta) 2)) meta
+                                    (if (string= badge "ASK") scol dim) rbg sattr)))))))
     (let ((fy (+ y0 h -2)))
       (grid-fill g fy (1+ x0) (- w 2) bar-bg dim)
       (grid-put g fy (+ x0 2) "[Enter] attach F2   [Tab] select F1   [Ctrl+T] log F3   [Esc] close"
@@ -5297,6 +5633,35 @@ on primary-screen sessions (agy, claude, codex, bash)."
            (when dbl (switch-room app :terminal))))
         ((and (consp hit) (eq (first hit) :answer))
          (answer-visible-option app hit))
+        ((eq hit :note-sidebar-toggle)
+         (setf (app-note-sidebar-mode app)
+               (if (eq (app-note-sidebar-mode app) :files) :notes :files)
+               (app-note-focus app) :list
+               (app-dirty app) t)
+         (when (eq (app-note-sidebar-mode app) :files)
+           (refresh-local-files! app)))
+        ((and (consp hit) (eq (first hit) :file-idx))
+         (let* ((idx (second hit))
+                (entries (app-files-entries app))
+                (ent (and (>= idx 0) (< idx (length entries)) (nth idx entries))))
+           (when ent
+             (setf (app-files-idx app) idx
+                   (app-note-focus app) :list
+                   (app-dirty app) t)
+             (if (getf ent :dir-p)
+                 (progn
+                   (setf (app-files-idx app) 0)
+                   (refresh-local-files! app (getf ent :path)))
+                 (open-local-file-into-app app (getf ent :path))))))
+        ((and (consp hit) (eq (first hit) :vol))
+         (let ((cur (or (hw-snapshot-audio-pct (app-hw app)) 50)))
+           (field-volume-set app (+ cur (second hit)))))
+        ((eq hit :vol-mute)
+         (field-mute-toggle app))
+        ((eq hit :field-right-toggle)
+         (setf (app-field-right-mode app)
+               (if (field-showing-lilac-p app) :serial :lilac)
+               (app-dirty app) t))
         ((and (consp hit) (eq (first hit) :note-idx))
          (let* ((idx (second hit))
                 (notes (sy-store-notes (app-sy app))))
@@ -5475,21 +5840,25 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (setf (app-fuzzy-open app) nil)
          (when (> n 0)
            (let ((chosen (nth (min (1- n) (app-fuzzy-sel app)) matches)))
-             (select-agent app chosen)
-             (setf (app-last-echo app) (format nil "(attach #~D)" (agent-session-id chosen)))
-             (switch-room app :terminal))))
+             (activate-fuzzy-item app chosen))))
         ((eq key :tab)
          (setf (app-fuzzy-open app) nil)
          (when (> n 0)
            (let ((chosen (nth (min (1- n) (app-fuzzy-sel app)) matches)))
-             (select-agent app chosen)
-             (switch-room app :desk))))
+             (if (fuzzy-item-p chosen)
+                 (activate-fuzzy-item app chosen)
+                 (progn
+                   (select-agent app chosen)
+                   (switch-room app :desk))))))
         ((equal key '(:ctrl #\t))
          (setf (app-fuzzy-open app) nil)
          (when (> n 0)
            (let ((chosen (nth (min (1- n) (app-fuzzy-sel app)) matches)))
-             (select-agent app chosen)
-             (switch-room app :transcript))))
+             (if (fuzzy-item-p chosen)
+                 (activate-fuzzy-item app chosen)
+                 (progn
+                   (select-agent app chosen)
+                   (switch-room app :transcript))))))
         ((eq key :backspace)
          (let ((q (app-fuzzy-query app)))
            (when (> (length q) 0)
@@ -5722,45 +6091,96 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (setf (app-dirty app) t)
          (return-from handle-key)))
 
-      ;; Sidebar list focus
+      ;; Sidebar list focus (:notes OR :files browser)
       (when (and (app-note-sidebar app) (eq (app-note-focus app) :list))
-        (let* ((notes (sy-store-notes (app-sy app)))
-               (total (1+ (length notes))))
-          (cond
-            ((eq key :esc)
-             (setf (app-note-focus app) :editor
-                   (app-note-vim-mode app) :normal
-                   (app-note-pending-key app) nil
-                   (app-dirty app) t))
-            ((or (eql key #\j) (eq key :down))
-             (setf (app-note-list-idx app) (mod (1+ (app-note-list-idx app)) total)
-                   (app-dirty app) t))
-            ((or (eql key #\k) (eq key :up))
-             (setf (app-note-list-idx app) (mod (+ (app-note-list-idx app) total -1) total)
-                   (app-dirty app) t))
-            ((eq key :pgdn)
-             (setf (app-note-list-idx app) (min (1- total) (+ (app-note-list-idx app) page))
-                   (app-dirty app) t))
-            ((eq key :pgup)
-             (setf (app-note-list-idx app) (max 0 (- (app-note-list-idx app) page))
-                   (app-dirty app) t))
-            ((eql key #\r)
-             (%refresh-view app :notes))
-            ((eql key #\n)
-             (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
-               (declare (ignore sec))
-               (let ((title (format nil "Field Note ~4,'0D-~2,'0D-~2,'0D ~2,'0D:~2,'0D" yr mon day hr min)))
-                 (sy-note-new title))))
-            ((eq key :enter)
-             (let ((idx (app-note-list-idx app)))
-               (if (zerop idx)
-                   (progn
-                     (load-notebook app)
-                     (setf (app-note-focus app) :editor
-                           (app-note-vim-mode app) :normal
-                           (app-dirty app) t))
-                   (let ((chosen (nth (1- idx) notes)))
-                     (when chosen (open-sy-note-into-app app (sy-note-id chosen)))))))))
+        (cond
+          ((eql key #\f)
+           (setf (app-note-sidebar-mode app)
+                 (if (eq (app-note-sidebar-mode app) :files) :notes :files)
+                 (app-dirty app) t)
+           (when (eq (app-note-sidebar-mode app) :files)
+             (refresh-local-files! app)))
+          ((eq (app-note-sidebar-mode app) :files)
+           (unless (app-files-dir app) (refresh-local-files! app))
+           (let* ((entries (app-files-entries app))
+                  (total (length entries)))
+             (cond
+               ((eq key :esc)
+                (setf (app-note-focus app) :editor
+                      (app-note-vim-mode app) :normal
+                      (app-note-pending-key app) nil
+                      (app-dirty app) t))
+               ((or (eql key #\j) (eq key :down))
+                (when (plusp total)
+                  (setf (app-files-idx app) (mod (1+ (app-files-idx app)) total)
+                        (app-dirty app) t)))
+               ((or (eql key #\k) (eq key :up))
+                (when (plusp total)
+                  (setf (app-files-idx app) (mod (+ (app-files-idx app) total -1) total)
+                        (app-dirty app) t)))
+               ((eq key :pgdn)
+                (when (plusp total)
+                  (setf (app-files-idx app) (min (1- total) (+ (app-files-idx app) page))
+                        (app-dirty app) t)))
+               ((eq key :pgup)
+                (when (plusp total)
+                  (setf (app-files-idx app) (max 0 (- (app-files-idx app) page))
+                        (app-dirty app) t)))
+               ((or (eq key :backspace) (eql key #\h) (eq key :left))
+                (setf (app-files-idx app) 0)
+                (refresh-local-files! app (parent-directory-path (app-files-dir app))))
+               ((eql key #\.)
+                (setf (app-files-show-hidden app) (not (app-files-show-hidden app))
+                      (app-files-idx app) 0)
+                (refresh-local-files! app))
+               ((eql key #\r)
+                (refresh-local-files! app))
+               ((or (eq key :enter) (eql key #\l) (eq key :right))
+                (when (plusp total)
+                  (let ((ent (nth (min (1- total) (app-files-idx app)) entries)))
+                    (if (getf ent :dir-p)
+                        (progn
+                          (setf (app-files-idx app) 0)
+                          (refresh-local-files! app (getf ent :path)))
+                        (open-local-file-into-app app (getf ent :path)))))))))
+          (t
+           (let* ((notes (sy-store-notes (app-sy app)))
+                  (total (1+ (length notes))))
+             (cond
+               ((eq key :esc)
+                (setf (app-note-focus app) :editor
+                      (app-note-vim-mode app) :normal
+                      (app-note-pending-key app) nil
+                      (app-dirty app) t))
+               ((or (eql key #\j) (eq key :down))
+                (setf (app-note-list-idx app) (mod (1+ (app-note-list-idx app)) total)
+                      (app-dirty app) t))
+               ((or (eql key #\k) (eq key :up))
+                (setf (app-note-list-idx app) (mod (+ (app-note-list-idx app) total -1) total)
+                      (app-dirty app) t))
+               ((eq key :pgdn)
+                (setf (app-note-list-idx app) (min (1- total) (+ (app-note-list-idx app) page))
+                      (app-dirty app) t))
+               ((eq key :pgup)
+                (setf (app-note-list-idx app) (max 0 (- (app-note-list-idx app) page))
+                      (app-dirty app) t))
+               ((eql key #\r)
+                (%refresh-view app :notes))
+               ((eql key #\n)
+                (multiple-value-bind (sec min hr day mon yr) (get-decoded-time)
+                  (declare (ignore sec))
+                  (let ((title (format nil "Field Note ~4,'0D-~2,'0D-~2,'0D ~2,'0D:~2,'0D" yr mon day hr min)))
+                    (sy-note-new title))))
+               ((eq key :enter)
+                (let ((idx (app-note-list-idx app)))
+                  (if (zerop idx)
+                      (progn
+                        (load-notebook app)
+                        (setf (app-note-focus app) :editor
+                              (app-note-vim-mode app) :normal
+                              (app-dirty app) t))
+                      (let ((chosen (nth (1- idx) notes)))
+                        (when chosen (open-sy-note-into-app app (sy-note-id chosen)))))))))))
         (return-from handle-key))
 
       ;; Editor focus (Vim modal editing)
@@ -5998,12 +6418,25 @@ on primary-screen sessions (agy, claude, codex, bash)."
           (setf (app-serial-scroll app) (max 0 (- (app-serial-scroll app) page)) (app-dirty app) t))
          ((eql key #\w) (open-wifi app))
          ((eql key #\r)
-          (setf (app-hw app) (read-hw-snapshot))
+          (setf (app-hw app) (read-hw-snapshot)
+                (app-lilac app) (read-lilac-snapshot))
           (record-hw-sample! app)
           (if (sy-configured-p (app-sy app))
               (%refresh-view app :quota)
               (setf (app-last-echo app) "(hw-refresh)"))
           (setf (app-dirty app) t))
+         ((eql key #\s)
+          (setf (app-field-right-mode app)
+                (if (field-showing-lilac-p app) :serial :lilac)
+                (app-dirty app) t))
+         ((eql key #\{)
+          (let ((cur (or (hw-snapshot-audio-pct (app-hw app)) 50)))
+            (field-volume-set app (- cur 5))))
+         ((eql key #\})
+          (let ((cur (or (hw-snapshot-audio-pct (app-hw app)) 50)))
+            (field-volume-set app (+ cur 5))))
+         ((eql key #\m)
+          (field-mute-toggle app))
          ((eql key #\p)
           (power-profile (next-power-profile (hw-snapshot-power-profile (app-hw app)))))
          ((eql key #\1) (power-profile :cool))
