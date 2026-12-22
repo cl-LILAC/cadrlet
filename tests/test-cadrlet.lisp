@@ -3079,10 +3079,18 @@
          ;; Multi-chunk read larger than the 4096-byte C bounce buffer
          (let ((big (make-array 9000 :element-type '(unsigned-byte 8))))
            (dotimes (i 9000) (setf (aref big i) (mod (* i 31) 251)))
-           (fd-write-octets wfd big)
-           (let ((got (fd-read-exact rfd 9000)))
-             (check "ffi-read-exact-multi-chunk"
-                    (and got (= (length got) 9000) (equalp got big)))))
+           ;; Some builders have 8 KiB pipes. A synchronous 9,000-byte
+           ;; write would block before the first read. The nonblocking
+           ;; writer also has a bounded poll if the reader fails.
+           (%cadrlet-set-nonblock wfd 1)
+           (let ((writer (sb-thread:make-thread
+                          (lambda () (fd-write-octets wfd big))
+                          :name "cadrlet multi-chunk pipe writer")))
+             (unwind-protect
+                  (let ((got (sb-ext:with-timeout 5 (fd-read-exact rfd (length big)))))
+                    (check "ffi-read-exact-multi-chunk" (equalp got big)))
+               (check "ffi-write-all-multi-chunk"
+                      (eql (length big) (sb-thread:join-thread writer :timeout 4 :default nil))))))
          (%cadrlet-close-fd wfd)
          (setf wfd -1)
          (let ((buf (make-array 64 :element-type '(unsigned-byte 8))))
