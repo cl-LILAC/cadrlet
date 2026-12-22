@@ -31,6 +31,9 @@
    (desk-scroll      :initform 0     :accessor app-desk-scroll)
    ;; F1 Desk Create / Delete (with confirm) modal state
    (dialog-mode      :initform nil   :accessor app-dialog-mode)      ; nil | :create | :delete | :rename
+   ;; Global Prompt V2 (side2_ask_user) modal state + minimized-draft cache
+   (prompt-modal     :initform nil   :accessor app-prompt-modal)
+   (prompt-drafts    :initform (make-hash-table :test #'equal) :accessor app-prompt-drafts)
    (dlg-kind         :initform :tab  :accessor app-dlg-kind)         ; :space | :tab | :shell
    (dlg-field        :initform 0     :accessor app-dlg-field)
    (dlg-host         :initform ""    :accessor app-dlg-host)
@@ -236,7 +239,11 @@
 ;;; ============================================================================
 
 (declaim (ftype (function (t) t) attempt-connect toggle-sizing write-notebook render-screensaver
-                                 render-app-to-grid snapshot-grid-cells)
+                                 render-app-to-grid snapshot-grid-cells sync-prompt-modal!
+                                 render-prompt-modal)
+         (ftype (function (t &optional t) t) open-prompt-modal)
+         (ftype (function (t t) t) handle-prompt-modal-key)
+         (ftype (function (t t t t) t) handle-prompt-modal-mouse)
          (ftype (function (t) *) open-wifi close-wifi render-wifi)
          (ftype (function (t t) *) handle-wifi-key)
          (ftype (function (t &optional t) *) save-notebook)
@@ -754,8 +761,21 @@
           (app-dirty *app*) t))
   :tty-shell)
 
+(defstruct prompt-draft
+  (selected nil)
+  (custom-text "")
+  (use-custom nil))
+
+(defstruct prompt-modal
+  question
+  (step 0)
+  (cursor 0)
+  (scroll 0)
+  (editing-custom nil)
+  (drafts #()))
+
 (defun answer (option-index &optional question)
-  "Queue an answer only for the selected session's current question."
+  "Queue a single-select answer for the selected session's current question."
   (when *app*
     (let* ((st (app-store *app*))
            (agent (current-agent *app*))
@@ -768,8 +788,42 @@
            (error (err)
              (setf (app-last-echo *app*) (format nil "Answer failed: ~A" err))
              nil))
+         (remhash (question-key q) (app-prompt-drafts *app*))
+         (when (and (app-prompt-modal *app*)
+                    (equal (question-key (prompt-modal-question (app-prompt-modal *app*)))
+                           (question-key q)))
+           (setf (app-prompt-modal *app*) nil))
          (setf (app-dirty *app*) t)
          (list :queued (question-prompt-id q) option-index))
+        (t (setf (app-dirty *app*) t) :not-sent)))))
+
+(defun open-prompt (&optional question)
+  "Open the interactive Prompt V2 modal for QUESTION, current agent's prompt, or first pending prompt."
+  (when *app*
+    (open-prompt-modal *app* question)))
+
+(defun cancel-prompt (&optional question)
+  "Cancel QUESTION (or the selected agent's pending prompt) cleanly."
+  (when *app*
+    (let* ((st (app-store *app*))
+           (a (current-agent *app*))
+           (q (or question
+                  (and (app-prompt-modal *app*) (prompt-modal-question (app-prompt-modal *app*)))
+                  (and a (agent-question st a))
+                  (first (store-questions st)))))
+      (cond
+        ((null q) :no-matching-question)
+        ((handler-case (send-question-answer st q nil :cancel t)
+           (error (err)
+             (setf (app-last-echo *app*) (format nil "Cancel failed: ~A" err))
+             nil))
+         (remhash (question-key q) (app-prompt-drafts *app*))
+         (when (and (app-prompt-modal *app*)
+                    (equal (question-key (prompt-modal-question (app-prompt-modal *app*)))
+                           (question-key q)))
+           (setf (app-prompt-modal *app*) nil))
+         (setf (app-dirty *app*) t)
+         (list :queued (question-prompt-id q) :cancel))
         (t (setf (app-dirty *app*) t) :not-sent)))))
 
 (defun attach (&optional agent)
@@ -1556,13 +1610,17 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
               (grid-put g 0 (1+ lx) "◂" (if rx-on green rule-c) bar-bg (if rx-on +attr-bold+ 0) 1)
               (setf sx lx))))
         (let ((st (app-store app))
+              (q-n 0) (q-first nil)
               (bl-n 0) (bl-first nil)
               (att-n 0) (att-first nil)
               (unr-n 0) (unr-first nil))
-          (declare (type fixnum bl-n att-n unr-n))
+          (declare (type fixnum q-n bl-n att-n unr-n))
           (dolist (a (store-agents st))
             (let ((has-q (not (null (agent-question st a))))
                   (is-blk (string= (agent-state a) "blocked")))
+              (when has-q
+                (unless q-first (setf q-first a))
+                (incf q-n))
               (when (or has-q is-blk)
                 (unless bl-first (setf bl-first a))
                 (incf bl-n))
@@ -1572,10 +1630,18 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
               (when (and (agent-alive a) (agent-done-unread-p st a))
                 (unless unr-first (setf unr-first a))
                 (incf unr-n))))
+          (when (and (zerop q-n) (store-questions st))
+            (setf q-n (length (store-questions st))))
           (multiple-value-bind (wstr wcol)
               (cond
                 ((and (app-prev-room app) (member (app-room app) '(:desk :docs)))
                  (values (format nil "↩ ~A [Alt+;]" (symbol-name (app-prev-room app))) cyan))
+                ((> q-n 0)
+                 (values (if q-first
+                             (format nil "▲ ~D ASK: ~A@~A [Alt+Q]"
+                                     q-n (agent-harness q-first) (agent-host q-first))
+                             (format nil "▲ ~D ASK [Alt+Q]" q-n))
+                         (whisper-pulse-color th (app-anim-tick app))))
                 ((> bl-n 0)
                  (values (format nil "▲ ~D BLOCKED: ~A@~A [Alt+A]"
                                  bl-n (agent-harness bl-first) (agent-host bl-first))
@@ -2130,26 +2196,65 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
            (grid-hline g 2 (1+ split) (- cols split 1) rule bg)
            (let ((ry 4))
              (when q
-               (let ((qlines (wrap-text (question-text q) (- rw 4))))
+               (let* ((items (question-effective-items q))
+                      (n-items (length items))
+                      (it0 (first items))
+                      (opts0 (cl-side2:prompt-question-options it0))
+                      (multi0 (cl-side2:prompt-question-multi-select-p it0))
+                      (custom0 (cl-side2:prompt-question-allow-custom-p it0))
+                      (simple-quick (and (= n-items 1) (not multi0) (plusp (length (question-options q)))))
+                      (qtext (if (> (length (cl-side2:prompt-question-text it0)) 0)
+                                 (cl-side2:prompt-question-text it0)
+                                 (question-text q)))
+                      (qlines (wrap-text qtext (- rw 4))))
                  (grid-fill-rect g ry rx (+ 2 (min 5 (length qlines))) rw bg2 fg-s)
-                 (grid-put g ry (+ rx 2)
-                           (format nil "side2_ask_user (prompt #~D · epoch ~D)"
-                                   (question-prompt-id q) (question-prompt-epoch q))
-                           amber bg2 +attr-bold+ (- rw 3))
+                 (let ((phdr (format nil "side2_ask_user (#~D~A~A) [Alt+Q]"
+                                     (question-prompt-id q)
+                                     (if (> n-items 1) (format nil " · ~D Qs" n-items) "")
+                                     (cond (multi0 " · MULTI")
+                                           ((null opts0) " · FREE-FORM")
+                                           (t "")))))
+                   (grid-put g ry (+ rx 2) phdr amber bg2 +attr-bold+ (- rw 3))
+                   (add-hitbox! app ry rx (+ rx rw) (list :open-prompt q)))
                  (incf ry)
                  (loop for ln in qlines for li below 5 do
                    (grid-put g ry (+ rx 2) ln fg-s bg2 0 (- rw 3))
                    (incf ry))
                  (incf ry 2)
-                 (loop for opt in (question-options q) for oi from 0
-                       while (< ry (- rows 8)) do
-                         (let ((obg (if (zerop oi) sel-bg bg)))
-                           (grid-fill g ry rx rw obg fg)
-                           (grid-put g ry (+ rx 1) (format nil "[~D]" (1+ oi))
-                                     (if (zerop oi) cyan amber) obg +attr-bold+)
-                           (grid-put g ry (+ rx 5) opt (if (zerop oi) fg-s fg) obg 0 (- rw 6))
-                           (add-hitbox! app ry rx (+ rx rw) (list :answer oi q (question-key q) (copy-seq opt))))
-                         (incf ry 2))))
+                 (if simple-quick
+                     (loop for opt in (question-options q) for oi from 0
+                           for popt = (nth oi opts0)
+                           for rec = (and popt (cl-side2:prompt-option-recommended-p popt))
+                           while (< ry (- rows 8)) do
+                             (let ((obg (if (zerop oi) sel-bg bg))
+                                   (olbl (if rec (format nil "~A (Recommended)" opt) opt)))
+                               (grid-fill g ry rx rw obg fg)
+                               (grid-put g ry (+ rx 1) (format nil "[~D]" (1+ oi))
+                                         (if (zerop oi) cyan amber) obg +attr-bold+)
+                               (grid-put g ry (+ rx 5) olbl (if (zerop oi) fg-s fg) obg 0 (- rw 6))
+                               (add-hitbox! app ry rx (+ rx rw) (list :answer oi q (question-key q) (copy-seq opt))))
+                             (incf ry 2))
+                     (loop for popt in opts0 for oi from 0
+                           while (< ry (- rows 9)) do
+                             (let ((obg (if (zerop oi) sel-bg bg))
+                                   (olbl (format nil "~A ~A~A"
+                                                 (if multi0 "[ ]" "( )")
+                                                 (cl-side2:prompt-option-label popt)
+                                                 (if (cl-side2:prompt-option-recommended-p popt)
+                                                     " ★" ""))))
+                               (grid-fill g ry rx rw obg fg)
+                               (grid-put g ry (+ rx 2) olbl (if (zerop oi) fg-s fg) obg 0 (- rw 3))
+                               (add-hitbox! app ry rx (+ rx rw) (list :open-prompt q)))
+                             (incf ry 1)))
+                 (when (and (or custom0 (not simple-quick)) (< ry (- rows 6)))
+                   (grid-fill g ry rx rw sel-bg cyan)
+                   (grid-put g ry (+ rx 2)
+                             (if (null opts0)
+                                 "✎ [Alt+Q / o] Type custom answer or cancel"
+                                 "✎ [Alt+Q / o] Open Prompt V2 sheet (Other / Multi / Batch / Cancel)")
+                             cyan sel-bg +attr-bold+ (- rw 3))
+                   (add-hitbox! app ry rx (+ rx rw) (list :open-prompt q))
+                   (incf ry 2))))
              (when tui-blocked
                (let* ((dtxt (if (> (length (agent-detail sel)) 0)
                                 (agent-detail sel)
@@ -2334,6 +2439,12 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
                (left (format nil "~A @ ~A :: ~A~A"
                              (agent-harness a) (agent-host a)
                              (agent-header-label a) sib-tag))
+               (pq (agent-question st a))
+               (pbadge (when pq
+                         (let ((nq (length (question-effective-items pq))))
+                           (if (> nq 1)
+                               (format nil " ▲ ASK (~D Qs) [Alt+Q] " nq)
+                               " ▲ ASK [Alt+Q] "))))
                (right (cond
                         (scrolling
                          (if (agent-sb-pending a)
@@ -2348,9 +2459,15 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
                                  cols view-rows (agent-cols a) (agent-rows a)
                                  (if alt-scr " · ALT wheel" "")
                                  (app-pan-x app) (app-pan-y app))))))
-          (grid-put g 1 1 left fg-s bg2 +attr-bold+ (max 10 (- cols (length right) 4)))
-          (grid-put g 1 (max 1 (- cols (length right) 1)) right
-                    (if scrolling amber cyan) bg2 +attr-bold+)
+          (let* ((rx (max 1 (- cols (length right) 1)))
+                 (pb-w (if pbadge (length pbadge) 0))
+                 (pb-x (when (and pbadge (> (- rx pb-w 2) 14)) (- rx pb-w 1)))
+                 (left-max (max 10 (- (or pb-x rx) 3))))
+            (grid-put g 1 1 left fg-s bg2 +attr-bold+ left-max)
+            (when pb-x
+              (grid-put g 1 pb-x pbadge bg amber +attr-bold+ pb-w)
+              (add-hitbox! app 1 pb-x (+ pb-x pb-w) (list :open-prompt pq)))
+            (grid-put g 1 rx right (if scrolling amber cyan) bg2 +attr-bold+))
           ;; Paint live rows directly from cl-side2:side2-grid in v2 mode (zero GC churn),
           ;; falling back cleanly to agent-screen-rows for v1 and primary-screen scrollback.
           (let* ((v2g (agent-v2-grid a))
@@ -2397,9 +2514,10 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
                                 (if use-v2
                                     (paint-v2-grid-row g gy v2g sy pan cols fg bg)
                                     (paint-terminal-runs g gy (aref srows sy) pan cols fg bg)))))))
-            ;; Position cursor when visible, at live tail, and not obscured by F12 overlay
+            ;; Position cursor when visible, at live tail, and not obscured by overlays
             (when (and (not scrolling) (agent-cursor-vis a) (> live-len 0)
-                       (not (app-f12-open app)) (not (app-interactor-open app)))
+                       (not (app-f12-open app)) (not (app-interactor-open app))
+                       (not (app-prompt-modal app)))
               (let* ((max-py (if follow 0 (max 0 (- live-len view-rows))))
                      (py (max 0 (min max-py (app-pan-y app))))
                      (scroll-y (max 0 (- live-len view-rows py)))
@@ -2414,7 +2532,10 @@ Zero intermediate run hash-tables, hex strings, or adjustable char buffers."
             (let ((oy (- rows 3)))
               (grid-fill g oy 2 (- cols 4) (theme-color th :bar) fg-s)
               (grid-put g oy 4 "F12 COCKPIT ESCAPE" cyan (theme-color th :bar) +attr-bold+)
-              (grid-put g oy 25 "[F1] Desk  [+] +Shell  [[/]] Shell  [F8] Sizing  [F9] Theme  [Esc] Resume"
+              (grid-put g oy 25
+                        (if (agent-question st a)
+                            "[q] Prompt  [F1] Desk  [+] +Shell  [[/]] Shell  [F8] Sizing  [F9] Theme  [Esc] Resume"
+                            "[F1] Desk  [+] +Shell  [[/]] Shell  [F8] Sizing  [F9] Theme  [Esc] Resume")
                         amber (theme-color th :bar) 0 (- cols 27))))))))
 
 ;;; ============================================================================
@@ -3805,10 +3926,12 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           ""
           "INTERRUPT-AND-RETURN WORKFLOW:"
           "  When you are reading or writing in F3/F4/F5, the top Whisper Bar flags any"
-          "  blocked agent (e.g. '▲ 1 BLOCKED: claude@workstation-01 [Alt+A]')."
-          "  1. Press Alt+A       -> jumps straight to the pending prompt in F1 Desk"
-          "  2. Press 1..9        -> answers the current prompt"
-          "  3. Press Alt+;       -> bounces right back to your previous room"
+          "  blocked agent (e.g. '▲ 1 ASK: claude@workstation-01 [Alt+Q]')."
+          "  1. Press Alt+Q       -> opens the full Prompt V2 sheet from ANY room (incl. F2 Term)"
+          "  2. Press Alt+A       -> jumps straight to the pending prompt in F1 Desk"
+          "  3. Press 1..9 / Enter -> answers options, Space toggles multi-select, o types Other…"
+          "  4. Press Esc         -> minimizes the sheet without cancelling (Ctrl+X cancels)"
+          "  5. Press Alt+;       -> bounces right back to your previous room"
           ""
           "CAPSLOCK = LEFT CTRL:"
           "  Inside cadrlet-term, CapsLock is mapped to Left Control (XKB ctrl:nocaps)"
@@ -3829,6 +3952,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           "  F12        In F2: toggle Cockpit Escape overlay; elsewhere: toggle Interactor"
           ""
           "GLOBAL CHORDS & NAVIGATION:"
+          "  Alt+Q      Open full Prompt V2 sheet for pending side2_ask_user (works everywhere!)"
           "  Alt+A      Jump to next agent needing attention (saves return room)"
           "  Alt+U      Jump to next done-unread agent (saves return room)"
           "  Alt+;      Return to previous room (after Alt+A, Alt+U, or ? Docs)"
@@ -3862,6 +3986,7 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
           "  e          Toggle showing exited / dead sessions (hidden by default)"
           "  Tab        Switch between Tree View and Flat Urgency List"
           "  g <key>    Jump directly to any visible agent by its highlighted tag"
+          "  Alt+Q / o  Open full Prompt V2 sheet (multi-select, Other…, batched Qs, Cancel)"
           "  1..9       Answer the selected agent's pending side2_ask_user option"
           "  Enter      Attach F2 Term on an agent, expand or collapse a group"
           "  u          Jump to the next unread agent, also available on the UNREAD count"
@@ -5196,8 +5321,740 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
             (:name (setf (app-dlg-name app) (concatenate 'string (app-dlg-name app) (string key)) (app-dirty app) t))
             (:cwd  (setf (app-dlg-cwd app)  (concatenate 'string (app-dlg-cwd app)  (string key)) (app-dirty app) t)))))))))
 
+;;; ============================================================================
+;;; Global Prompt V2 Interactive Modal (side2_ask_user)
+;;; ============================================================================
+
+(defun %prompt-trim (s)
+  (string-trim '(#\Space #\Tab #\Return #\Newline) (or s "")))
+
+(defun %prompt-step-item (pm &optional (step (prompt-modal-step pm)))
+  (let* ((items (question-effective-items (prompt-modal-question pm)))
+         (idx (max 0 (min (1- (length items)) step))))
+    (nth idx items)))
+
+(defun %prompt-step-draft (pm &optional (step (prompt-modal-step pm)))
+  (let* ((ds (prompt-modal-drafts pm))
+         (idx (max 0 (min (1- (length ds)) step))))
+    (aref ds idx)))
+
+(defun %prompt-step-allows-custom-p (item)
+  (or (cl-side2:prompt-question-allow-custom-p item)
+      (null (cl-side2:prompt-question-options item))))
+
+(defun %prompt-step-row-count (item)
+  (+ (length (cl-side2:prompt-question-options item))
+     (if (%prompt-step-allows-custom-p item) 1 0)))
+
+(defun %prompt-step-answered-p (item draft)
+  (let ((multi (cl-side2:prompt-question-multi-select-p item))
+        (sel (prompt-draft-selected draft))
+        (ctxt (%prompt-trim (prompt-draft-custom-text draft))))
+    (if multi
+        (or (plusp (length sel)) (plusp (length ctxt)))
+        (or (and (prompt-draft-use-custom draft) (plusp (length ctxt)))
+            (plusp (length sel))
+            (and (null (cl-side2:prompt-question-options item))
+                 (plusp (length ctxt)))))))
+
+(defun %prompt-default-cursor (item draft)
+  (let* ((opts (cl-side2:prompt-question-options item))
+         (n-opts (length opts)))
+    (cond
+      ((zerop n-opts) 0)
+      ((and (prompt-draft-use-custom draft) (%prompt-step-allows-custom-p item)) n-opts)
+      ((prompt-draft-selected draft) (first (prompt-draft-selected draft)))
+      (t (or (position-if #'cl-side2:prompt-option-recommended-p opts) 0)))))
+
+(defun %prompt-save-draft! (app pm)
+  (when pm
+    (setf (gethash (question-key (prompt-modal-question pm)) (app-prompt-drafts app))
+          (list (prompt-modal-step pm)
+                (prompt-modal-cursor pm)
+                (prompt-modal-scroll pm)
+                (prompt-modal-drafts pm)))))
+
+(defun sync-prompt-modal! (app)
+  "Rebind open prompt modal to the live question object in store, or close if resolved externally."
+  (let ((pm (app-prompt-modal app)))
+    (when pm
+      (let* ((st (app-store app))
+             (qkey (question-key (prompt-modal-question pm)))
+             (live (find qkey (store-questions st) :key #'question-key :test #'equal)))
+        (if live
+            (setf (prompt-modal-question pm) live)
+            (progn
+              (remhash qkey (app-prompt-drafts app))
+              (setf (app-prompt-modal app) nil
+                    (app-last-echo app) "; prompt resolved"
+                    (app-dirty app) t)))))))
+
+(defun open-prompt-modal (app &optional question)
+  "Open (or focus) the global Prompt V2 interactive modal for QUESTION or current/first pending prompt."
+  (sync-globals app)
+  (let* ((st (app-store app))
+         (cur (current-agent app))
+         (q (or question
+                (and cur (agent-question st cur))
+                (first (store-questions st)))))
+    (unless q
+      (setf (app-last-echo app) "; no pending side2_ask_user prompts"
+            (app-dirty app) t)
+      (return-from open-prompt-modal nil))
+    ;; Ensure Q is the live instance in store-questions
+    (let ((live (find (question-key q) (store-questions st) :key #'question-key :test #'equal)))
+      (when live (setf q live)))
+    (let* ((items (question-effective-items q))
+           (n (length items))
+           (saved (gethash (question-key q) (app-prompt-drafts app)))
+           (drafts (if (and saved (= (length (fourth saved)) n))
+                       (fourth saved)
+                       (let ((v (make-array n)))
+                         (dotimes (i n v)
+                           (setf (aref v i) (make-prompt-draft))))))
+           (step (if saved (max 0 (min (1- n) (first saved))) 0))
+           (it0 (nth step items))
+           (d0 (aref drafts step))
+           (cursor (if saved
+                       (max 0 (min (max 0 (1- (%prompt-step-row-count it0))) (second saved)))
+                       (%prompt-default-cursor it0 d0)))
+           (auto-edit (null (cl-side2:prompt-question-options it0))))
+      (setf (app-prompt-modal app)
+            (make-prompt-modal :question q
+                               :step step
+                               :cursor cursor
+                               :scroll (if saved (third saved) 0)
+                               :editing-custom auto-edit
+                               :drafts drafts)
+            (app-f12-open app) nil
+            (app-fuzzy-open app) nil
+            (app-interactor-open app) nil
+            (app-jump-mode app) nil
+            (app-dirty app) t)
+      (app-prompt-modal app))))
+
+(defun minimize-prompt-modal! (app)
+  (let ((pm (app-prompt-modal app)))
+    (when pm
+      (%prompt-save-draft! app pm)
+      (setf (app-prompt-modal app) nil
+            (app-last-echo app) "; prompt minimized (Alt+Q to resume)"
+            (app-dirty app) t))))
+
+(defun %prompt-set-step! (pm new-step)
+  (let* ((items (question-effective-items (prompt-modal-question pm)))
+         (n (length items))
+         (idx (max 0 (min (1- n) new-step)))
+         (it (nth idx items))
+         (dr (aref (prompt-modal-drafts pm) idx)))
+    (setf (prompt-modal-step pm) idx
+          (prompt-modal-cursor pm) (%prompt-default-cursor it dr)
+          (prompt-modal-scroll pm) 0
+          (prompt-modal-editing-custom pm) (null (cl-side2:prompt-question-options it)))))
+
+(defun submit-prompt-modal! (app)
+  "Validate all steps in the open Prompt V2 modal and submit the answer to side2d."
+  (sync-prompt-modal! app)
+  (let ((pm (app-prompt-modal app)))
+    (unless pm (return-from submit-prompt-modal! nil))
+    (let* ((st (app-store app))
+           (q (prompt-modal-question pm))
+           (items (question-effective-items q))
+           (n (length items))
+           (drafts (prompt-modal-drafts pm)))
+      ;; Check every step has an answer
+      (loop for it in items for i from 0
+            for dr = (aref drafts i)
+            unless (%prompt-step-answered-p it dr) do
+              (%prompt-set-step! pm i)
+              (setf (app-last-echo app)
+                    (if (> n 1)
+                        (format nil "; please answer question ~D/~D before submitting" (1+ i) n)
+                        "; select an option or type a custom answer first")
+                    (app-dirty app) t)
+              (return-from submit-prompt-modal! nil))
+      (let ((ok
+              (handler-case
+                  (if (= n 1)
+                      (let* ((it (first items))
+                             (dr (aref drafts 0))
+                             (multi (cl-side2:prompt-question-multi-select-p it))
+                             (sel (sort (copy-list (prompt-draft-selected dr)) #'<))
+                             (ctxt (%prompt-trim (prompt-draft-custom-text dr))))
+                        (cond
+                          (multi
+                           (send-question-answer st q nil
+                                                 :selected-indices (when sel sel)
+                                                 :custom-text (when (plusp (length ctxt)) ctxt)))
+                          ((and (plusp (length ctxt))
+                                (or (prompt-draft-use-custom dr) (null sel)))
+                           (send-question-answer st q nil :custom-text ctxt))
+                          (t
+                           (send-question-answer st q (first sel)))))
+                      ;; Batched multi-question submission
+                      (let ((batch
+                              (loop for it in items for i from 0
+                                    for dr = (aref drafts i)
+                                    for multi = (cl-side2:prompt-question-multi-select-p it)
+                                    for sel = (sort (copy-list (prompt-draft-selected dr)) #'<)
+                                    for ctxt = (%prompt-trim (prompt-draft-custom-text dr))
+                                    for qid = (cl-side2:prompt-question-id it)
+                                    collect
+                                    (let ((entry (list :question-index i)))
+                                      (when (plusp (length qid))
+                                        (setf entry (append (list :id qid) entry)))
+                                      (cond
+                                        (multi
+                                         (when sel
+                                           (setf entry (append entry (list :selected-indices sel))))
+                                         (when (plusp (length ctxt))
+                                           (setf entry (append entry (list :custom-text ctxt)))))
+                                        ((and (plusp (length ctxt))
+                                              (or (prompt-draft-use-custom dr) (null sel)))
+                                         (setf entry (append entry (list :custom-text ctxt))))
+                                        (t
+                                         (setf entry (append entry (list :option-index (first sel))))))
+                                      entry))))
+                        (send-question-answer st q nil :answers batch)))
+                (error (err)
+                  (setf (app-last-echo app) (format nil "; prompt submit failed: ~A" err)
+                        (app-dirty app) t)
+                  nil))))
+        (if ok
+            (progn
+              (remhash (question-key q) (app-prompt-drafts app))
+              (setf (app-prompt-modal app) nil
+                    (app-last-echo app)
+                    (format nil "(prompt.answer #~D~A)"
+                            (question-prompt-id q)
+                            (if (> n 1) (format nil " ~D answers" n) ""))
+                    (app-dirty app) t)
+              (pulse-tx-led app)
+              (trigger-action-flash app)
+              t)
+            (when (store-send-problem st)
+              (setf (app-last-echo app) (store-send-problem st)
+                    (app-dirty app) t)
+              nil))))))
+
+(defun cancel-prompt-modal! (app)
+  "Cancel the active Prompt V2 question (sends :cancel t to side2d)."
+  (sync-prompt-modal! app)
+  (let ((pm (app-prompt-modal app)))
+    (when pm
+      (let* ((st (app-store app))
+             (q (prompt-modal-question pm))
+             (ok (handler-case (send-question-answer st q nil :cancel t)
+                   (error (err)
+                     (setf (app-last-echo app) (format nil "; cancel failed: ~A" err)
+                           (app-dirty app) t)
+                     nil))))
+        (if ok
+            (progn
+              (remhash (question-key q) (app-prompt-drafts app))
+              (setf (app-prompt-modal app) nil
+                    (app-last-echo app) (format nil "(prompt.cancel #~D)" (question-prompt-id q))
+                    (app-dirty app) t)
+              (pulse-tx-led app)
+              (trigger-action-flash app)
+              t)
+            (when (store-send-problem st)
+              (setf (app-last-echo app) (store-send-problem st)
+                    (app-dirty app) t)
+              nil))))))
+
+(defun %prompt-advance-or-submit! (app pm)
+  (let* ((items (question-effective-items (prompt-modal-question pm)))
+         (n (length items))
+         (step (prompt-modal-step pm))
+         (drafts (prompt-modal-drafts pm)))
+    (if (= n 1)
+        (submit-prompt-modal! app)
+        (let ((next-unanswered
+                (or (loop for i from (1+ step) below n
+                          unless (%prompt-step-answered-p (nth i items) (aref drafts i))
+                            return i)
+                    (loop for i from 0 below step
+                          unless (%prompt-step-answered-p (nth i items) (aref drafts i))
+                            return i))))
+          (if next-unanswered
+              (progn
+                (%prompt-set-step! pm next-unanswered)
+                (setf (app-dirty app) t))
+              (if (< step (1- n))
+                  (progn
+                    (%prompt-set-step! pm (1+ step))
+                    (setf (app-dirty app) t))
+                  (submit-prompt-modal! app)))))))
+
+(defun %prompt-build-body-rows (pm inner-w)
+  "Build virtual display rows for the active step of PM.
+Returns (values rows-vector cursor-row-start cursor-row-end)."
+  (let* ((q (prompt-modal-question pm))
+         (it (%prompt-step-item pm))
+         (dr (%prompt-step-draft pm))
+         (opts (cl-side2:prompt-question-options it))
+         (n-opts (length opts))
+         (multi (cl-side2:prompt-question-multi-select-p it))
+         (allow-custom (%prompt-step-allows-custom-p it))
+         (cur (prompt-modal-cursor pm))
+         (editing (prompt-modal-editing-custom pm))
+         (sel-list (prompt-draft-selected dr))
+         (ctxt (prompt-draft-custom-text dr))
+         (use-custom (prompt-draft-use-custom dr))
+         (qhdr (cl-side2:prompt-question-header it))
+         (qtitle (question-title q))
+         (qtext (if (plusp (length (cl-side2:prompt-question-text it)))
+                    (cl-side2:prompt-question-text it)
+                    (question-text q)))
+         (rows nil)
+         (cur-start nil)
+         (cur-end nil))
+    (flet ((emit (row) (push row rows)))
+      (when (and (plusp (length qtitle)) (not (string= qtitle qhdr)))
+        (emit (list :title qtitle)))
+      (when (plusp (length qhdr))
+        (emit (list :header qhdr)))
+      (dolist (ln (wrap-text qtext (max 20 (- inner-w 2))))
+        (emit (list :qline ln)))
+      (emit (list :blank))
+      (loop for opt in opts for oi from 0
+            for label = (cl-side2:prompt-option-label opt)
+            for desc = (cl-side2:prompt-option-description opt)
+            for rec = (cl-side2:prompt-option-recommended-p opt)
+            for is-sel = (and (not (and (not multi) use-custom))
+                              (not (null (member oi sel-list))))
+            for is-cur = (and (not editing) (= cur oi))
+            for start-idx = (length rows) do
+              (let* ((prefix-w 9)
+                     (lbl-w (max 16 (- inner-w prefix-w (if rec 14 2))))
+                     (wrapped (wrap-text label lbl-w)))
+                (emit (list :opt-first oi (first wrapped) rec is-sel is-cur multi))
+                (dolist (cln (rest wrapped))
+                  (emit (list :opt-cont oi cln is-sel is-cur))))
+              (when (plusp (length desc))
+                (dolist (dln (wrap-text desc (max 16 (- inner-w 10))))
+                  (emit (list :opt-desc oi dln is-sel is-cur))))
+              (when is-cur
+                (setf cur-start start-idx
+                      cur-end (1- (length rows)))))
+      (when allow-custom
+        (when (plusp n-opts) (emit (list :blank)))
+        (let* ((start-idx (length rows))
+               (is-cur (or editing (= cur n-opts)))
+               (has-txt (plusp (length (%prompt-trim ctxt))))
+               (is-sel (or (and multi has-txt) (and (not multi) use-custom has-txt)))
+               (ph (if (plusp (length (cl-side2:prompt-question-custom-placeholder it)))
+                       (cl-side2:prompt-question-custom-placeholder it)
+                       "Type your custom answer…")))
+          (emit (list :custom-hdr editing is-cur is-sel (zerop n-opts)))
+          (let ((disp (if (plusp (length ctxt))
+                          (if editing (concatenate 'string ctxt "█") ctxt)
+                          (if editing "█" ph))))
+            (dolist (ln (wrap-text disp (max 18 (- inner-w 6))))
+              (emit (list :custom-line ln editing is-cur (and (zerop (length ctxt)) (not editing))))))
+          (when is-cur
+            (setf cur-start start-idx
+                  cur-end (1- (length rows)))))))
+    (let ((vec (coerce (nreverse rows) 'vector)))
+      (values vec (or cur-start 0) (or cur-end 0)))))
+
+(defun render-prompt-modal (app)
+  (sync-prompt-modal! app)
+  (let ((pm (app-prompt-modal app)))
+    (unless pm (return-from render-prompt-modal nil))
+    (let* ((g (app-grid app))
+           (cols (cell-grid-cols g))
+           (rows (cell-grid-rows g))
+           (th (app-theme app))
+           (bg (theme-color th :bg))
+           (bg2 (theme-color th :bg2))
+           (bar-bg (theme-color th :bar))
+           (sel-bg (theme-color th :sel))
+           (err-bg (theme-color th :err-bg))
+           (fg (theme-color th :fg))
+           (fg-s (theme-color th :fg-strong))
+           (dim (theme-color th :dim))
+           (rule (theme-color th :rule))
+           (cyan (theme-color th :cyan))
+           (amber (theme-color th :amber))
+           (green (theme-color th :green))
+           (red (theme-color th :red))
+           (st (app-store app))
+           (q (prompt-modal-question pm))
+           (ag (find-agent st (question-host q) (question-session-id q)))
+           (items (question-effective-items q))
+           (n-items (length items))
+           (step (prompt-modal-step pm))
+           (it (%prompt-step-item pm))
+           (multi (cl-side2:prompt-question-multi-select-p it))
+           (editing (prompt-modal-editing-custom pm))
+           (w (max 56 (min 96 (- cols 6))))
+           (inner-w (- w 4)))
+      (setf (cell-grid-cursor-visible g) nil)
+      (multiple-value-bind (body-vec cur-start cur-end)
+          (%prompt-build-body-rows pm inner-w)
+        (let* ((has-steps (> n-items 1))
+               (chrome-h (+ (if has-steps 5 4) 3)) ; top border+hdr+(steps)+rule + bottom rule+buttons+border
+               (max-h (max 12 (- rows 4)))
+               (want-h (+ chrome-h (length body-vec)))
+               (h (max 12 (min max-h want-h)))
+               (body-h (max 3 (- h chrome-h)))
+               (x0 (floor (- cols w) 2))
+               (y0 (max 1 (floor (- rows h) 2)))
+               (total-rows (length body-vec))
+               (max-scroll (max 0 (- total-rows body-h)))
+               (scr (max 0 (min max-scroll (prompt-modal-scroll pm)))))
+          ;; Keep active cursor row visible inside viewport
+          (when (< cur-start scr) (setf scr cur-start))
+          (when (>= cur-end (+ scr body-h))
+            (setf scr (min max-scroll (max 0 (- cur-end body-h -1)))))
+          (setf (prompt-modal-scroll pm) scr)
+          ;; Draw modal box + base hitbox covering modal body
+          (grid-fill-rect g y0 x0 h w bg2 fg)
+          (grid-draw-box g y0 x0 h w amber bg2 :double t :shadow-bg bg)
+          (loop for ry from y0 below (+ y0 h) do
+            (add-hitbox! app ry x0 (+ x0 w) :prompt-body))
+          ;; Header row
+          (let* ((src-lbl (if ag
+                              (format nil "~A @ ~A :: ~A"
+                                      (agent-harness ag) (agent-host ag) (agent-header-label ag))
+                              (format nil "~A #~D" (question-host q) (question-session-id q))))
+                 (mode-tag (cond (multi " [MULTI-SELECT]")
+                                 ((null (cl-side2:prompt-question-options it)) " [FREE-FORM]")
+                                 (t "")))
+                 (hdr (format nil "▲ PROMPT #~D~A · ~A~A"
+                              (question-prompt-id q)
+                              (if has-steps (format nil " [~D/~D]" (1+ step) n-items) "")
+                              src-lbl mode-tag)))
+            (grid-put g (1+ y0) (+ x0 2) hdr amber bg2 +attr-bold+ (- w 4)))
+          ;; Optional multi-question stepper bar
+          (let ((body-y0 (+ y0 3)))
+            (when has-steps
+              (let ((sx (+ x0 2))
+                    (srow (+ y0 2)))
+                (grid-fill g srow (1+ x0) (- w 2) bar-bg fg)
+                (loop for sit in items for si from 0
+                      for sdr = (aref (prompt-modal-drafts pm) si)
+                      for done = (%prompt-step-answered-p sit sdr)
+                      for act = (= si step)
+                      for shdr = (let ((sh (cl-side2:prompt-question-header sit)))
+                                   (if (plusp (length sh))
+                                       (if (> (length sh) 14) (subseq sh 0 14) sh)
+                                       (format nil "Q~D" (1+ si))))
+                      for pill = (format nil " ~A~D:~A "
+                                         (cond (act "▸") (done "✓") (t " "))
+                                         (1+ si) shdr)
+                      while (< (+ sx (length pill)) (+ x0 w -2)) do
+                        (grid-put g srow sx pill
+                                  (cond (act bg) (done green) (t fg))
+                                  (if act amber bar-bg)
+                                  (if act +attr-bold+ 0))
+                        (add-hitbox! app srow sx (+ sx (length pill)) (list :prompt-step si))
+                        (incf sx (1+ (length pill)))))
+              (grid-hline g (+ y0 3) (1+ x0) (- w 2) rule bg2)
+              (setf body-y0 (+ y0 4)))
+            (unless has-steps
+              (grid-hline g (+ y0 2) (1+ x0) (- w 2) rule bg2))
+            ;; Scrollable body
+            (loop for vy below body-h
+                  for ri = (+ scr vy)
+                  for gy = (+ body-y0 vy)
+                  while (< ri total-rows) do
+                    (let ((row (aref body-vec ri)))
+                      (case (first row)
+                        (:title
+                         (grid-put g gy (+ x0 2) (second row) cyan bg2 +attr-bold+ inner-w))
+                        (:header
+                         (grid-put g gy (+ x0 2) (string-upcase (second row)) amber bg2 +attr-bold+ inner-w))
+                        (:qline
+                         (grid-put g gy (+ x0 2) (second row) fg-s bg2 0 inner-w))
+                        (:blank nil)
+                        (:opt-first
+                         (destructuring-bind (tag oi text rec is-sel is-cur is-multi) row
+                           (declare (ignore tag))
+                           (let* ((rbg (if is-cur sel-bg bg2))
+                                  (mark (if is-multi
+                                            (if is-sel "[x]" "[ ]")
+                                            (if is-sel "(●)" "( )")))
+                                  (num (if (< oi 9) (format nil "[~D]" (1+ oi)) "   "))
+                                  (mcol (cond (is-sel green) (is-cur cyan) (t dim))))
+                             (grid-fill g gy (+ x0 2) inner-w rbg fg)
+                             (grid-put g gy (+ x0 2) mark mcol rbg +attr-bold+ 3)
+                             (grid-put g gy (+ x0 6) num (if is-cur cyan amber) rbg +attr-bold+ 3)
+                             (grid-put g gy (+ x0 10) text (if (or is-cur is-sel) fg-s fg) rbg
+                                       (if is-cur +attr-bold+ 0) (- inner-w (if rec 22 9)))
+                             (when rec
+                               (let ((rx (min (+ x0 11 (length text)) (+ x0 w -16))))
+                                 (grid-put g gy rx "★ Recommended" green rbg +attr-bold+ 13)))
+                             (add-hitbox! app gy (+ x0 2) (+ x0 w -2) (list :prompt-opt oi)))))
+                        (:opt-cont
+                         (destructuring-bind (tag oi text is-sel is-cur) row
+                           (declare (ignore tag))
+                           (let ((rbg (if is-cur sel-bg bg2)))
+                             (grid-fill g gy (+ x0 2) inner-w rbg fg)
+                             (grid-put g gy (+ x0 10) text (if (or is-cur is-sel) fg-s fg) rbg 0 (- inner-w 9))
+                             (add-hitbox! app gy (+ x0 2) (+ x0 w -2) (list :prompt-opt oi)))))
+                        (:opt-desc
+                         (destructuring-bind (tag oi text is-sel is-cur) row
+                           (declare (ignore tag))
+                           (let ((rbg (if is-cur sel-bg bg2)))
+                             (grid-fill g gy (+ x0 2) inner-w rbg fg)
+                             (grid-put g gy (+ x0 10) text (if is-sel fg dim) rbg 0 (- inner-w 9))
+                             (add-hitbox! app gy (+ x0 2) (+ x0 w -2) (list :prompt-opt oi)))))
+                        (:custom-hdr
+                         (destructuring-bind (tag ed is-cur is-sel free-only) row
+                           (declare (ignore tag))
+                           (let ((rbg (if is-cur sel-bg bg2))
+                                 (lbl (cond (ed "✎ TYPING CUSTOM ANSWER (Enter=confirm · Ctrl+J=newline · Esc=back):")
+                                            (free-only "✎ ANSWER (press Enter or start typing):")
+                                            (t "✎ Other / custom answer [o]:"))))
+                             (grid-fill g gy (+ x0 2) inner-w rbg fg)
+                             (grid-put g gy (+ x0 2) lbl
+                                       (cond (ed cyan) (is-sel green) (is-cur amber) (t dim))
+                                       rbg +attr-bold+ inner-w)
+                             (add-hitbox! app gy (+ x0 2) (+ x0 w -2) :prompt-custom))))
+                        (:custom-line
+                         (destructuring-bind (tag text ed is-cur ph-p) row
+                           (declare (ignore tag))
+                           (let ((rbg (if ed bg (if is-cur sel-bg bg2))))
+                             (grid-fill g gy (+ x0 3) (- inner-w 2) rbg fg)
+                             (grid-put g gy (+ x0 4) text
+                                       (cond (ph-p dim) (ed fg-s) (t fg))
+                                       rbg 0 (- inner-w 4))
+                             (add-hitbox! app gy (+ x0 2) (+ x0 w -2) :prompt-custom)))))))
+            ;; Scroll indicator on right border
+            (when (> total-rows body-h)
+              (when (> scr 0)
+                (grid-put g body-y0 (+ x0 w -2) "▲" amber bg2 +attr-bold+ 1))
+              (when (< (+ scr body-h) total-rows)
+                (grid-put g (+ body-y0 body-h -1) (+ x0 w -2) "▼" amber bg2 +attr-bold+ 1))))
+          ;; Bottom rule + clickable action bar
+          (let ((ry-rule (+ y0 h -3))
+                (ry-btn  (+ y0 h -2)))
+            (grid-hline g ry-rule (1+ x0) (- w 2) rule bg2)
+            (grid-fill g ry-btn (1+ x0) (- w 2) bar-bg fg)
+            (let* ((bx (+ x0 2))
+                   (sub-lbl (cond
+                              (editing " [Enter] Confirm ")
+                              ((and has-steps (< step (1- n-items))) " [Enter] Next → ")
+                              (t " [Enter] Submit ")))
+                   (min-lbl " [Esc] Minimize ")
+                   (can-lbl " [Ctrl+X] Cancel Prompt "))
+              (grid-put g ry-btn bx sub-lbl bg green +attr-bold+)
+              (add-hitbox! app ry-btn bx (+ bx (length sub-lbl)) :prompt-submit)
+              (incf bx (1+ (length sub-lbl)))
+              (when (and (not editing) multi)
+                (let ((ml " [Space] Toggle "))
+                  (grid-put g ry-btn bx ml cyan bar-bg +attr-bold+)
+                  (incf bx (1+ (length ml)))))
+              (when (and (not editing) has-steps)
+                (let ((tl " [Tab] Step "))
+                  (grid-put g ry-btn bx tl fg-s bar-bg 0)
+                  (incf bx (1+ (length tl)))))
+              (grid-put g ry-btn bx min-lbl fg-s sel-bg 0)
+              (add-hitbox! app ry-btn bx (+ bx (length min-lbl)) :prompt-minimize)
+              (let ((cx (- (+ x0 w -2) (length can-lbl))))
+                (when (> cx (+ bx (length min-lbl) 1))
+                  (grid-put g ry-btn cx can-lbl red err-bg +attr-bold+)
+                  (add-hitbox! app ry-btn cx (+ cx (length can-lbl)) :prompt-cancel))))))))))
+
+(defun handle-prompt-modal-key (app key)
+  (sync-prompt-modal! app)
+  (let ((pm (app-prompt-modal app)))
+    (unless pm (return-from handle-prompt-modal-key nil))
+    (let* ((items (question-effective-items (prompt-modal-question pm)))
+           (n-items (length items))
+           (it (%prompt-step-item pm))
+           (dr (%prompt-step-draft pm))
+           (opts (cl-side2:prompt-question-options it))
+           (n-opts (length opts))
+           (multi (cl-side2:prompt-question-multi-select-p it))
+           (allow-custom (%prompt-step-allows-custom-p it))
+           (n-rows (%prompt-step-row-count it))
+           (editing (prompt-modal-editing-custom pm)))
+      ;; Universal prompt modal actions
+      (cond
+        ((equal key '(:ctrl #\x))
+         (cancel-prompt-modal! app)
+         (return-from handle-prompt-modal-key t))
+        ((equal key '(:ctrl #\s))
+         (submit-prompt-modal! app)
+         (return-from handle-prompt-modal-key t))
+        ((and (> n-items 1) (eq key :tab))
+         (%prompt-set-step! pm (mod (1+ (prompt-modal-step pm)) n-items))
+         (setf (app-dirty app) t)
+         (return-from handle-prompt-modal-key t))
+        ((and (> n-items 1) (eq key :shift-tab))
+         (%prompt-set-step! pm (mod (+ (prompt-modal-step pm) n-items -1) n-items))
+         (setf (app-dirty app) t)
+         (return-from handle-prompt-modal-key t)))
+      (if editing
+          ;; Typing inside custom / free-form answer input
+          (cond
+            ((eq key :esc)
+             (if (plusp n-opts)
+                 (setf (prompt-modal-editing-custom pm) nil (app-dirty app) t)
+                 (minimize-prompt-modal! app)))
+            ((eq key :enter)
+             (let ((ctxt (%prompt-trim (prompt-draft-custom-text dr))))
+               (cond
+                 ((plusp (length ctxt))
+                  (setf (prompt-draft-use-custom dr) t
+                        (prompt-modal-editing-custom pm) nil)
+                  (unless multi (setf (prompt-draft-selected dr) nil))
+                  (%prompt-advance-or-submit! app pm))
+                 ((plusp n-opts)
+                  (setf (prompt-modal-editing-custom pm) nil (app-dirty app) t))
+                 (t
+                  (setf (app-last-echo app) "; type an answer, press Esc to minimize, or Ctrl+X to cancel"
+                        (app-dirty app) t)))))
+            ((or (equal key '(:ctrl #\j)) (equal key '(:alt :enter)))
+             (setf (prompt-draft-custom-text dr)
+                   (concatenate 'string (prompt-draft-custom-text dr) (string #\Newline))
+                   (prompt-draft-use-custom dr) t
+                   (app-dirty app) t))
+            ((eq key :backspace)
+             (let ((s (prompt-draft-custom-text dr)))
+               (when (plusp (length s))
+                 (setf (prompt-draft-custom-text dr) (subseq s 0 (1- (length s)))
+                       (app-dirty app) t))))
+            ((equal key '(:ctrl #\u))
+             (setf (prompt-draft-custom-text dr) "" (app-dirty app) t))
+            ((characterp key)
+             (setf (prompt-draft-custom-text dr)
+                   (concatenate 'string (prompt-draft-custom-text dr) (string key))
+                   (prompt-draft-use-custom dr) t
+                   (app-dirty app) t)))
+          ;; Option / step navigation mode
+          (cond
+            ((eq key :esc)
+             (minimize-prompt-modal! app))
+            ((or (eq key :down) (eql key #\j) (equal key '(:ctrl #\n)))
+             (when (plusp n-rows)
+               (setf (prompt-modal-cursor pm) (mod (1+ (prompt-modal-cursor pm)) n-rows)
+                     (app-dirty app) t)))
+            ((or (eq key :up) (eql key #\k) (equal key '(:ctrl #\p)))
+             (when (plusp n-rows)
+               (setf (prompt-modal-cursor pm) (mod (+ (prompt-modal-cursor pm) n-rows -1) n-rows)
+                     (app-dirty app) t)))
+            ((eq key :pgdn)
+             (incf (prompt-modal-scroll pm) 6) (setf (app-dirty app) t))
+            ((eq key :pgup)
+             (setf (prompt-modal-scroll pm) (max 0 (- (prompt-modal-scroll pm) 6))
+                   (app-dirty app) t))
+            ((and (> n-items 1) (or (eq key :right) (eql key #\l)))
+             (%prompt-set-step! pm (mod (1+ (prompt-modal-step pm)) n-items))
+             (setf (app-dirty app) t))
+            ((and (> n-items 1) (or (eq key :left) (eql key #\h)))
+             (%prompt-set-step! pm (mod (+ (prompt-modal-step pm) n-items -1) n-items))
+             (setf (app-dirty app) t))
+            ((and allow-custom (or (eql key #\o) (eql key #\i)))
+             (setf (prompt-modal-cursor pm) n-opts
+                   (prompt-modal-editing-custom pm) t
+                   (app-dirty app) t))
+            ((and (characterp key) (char<= #\1 key #\9))
+             (let ((idx (1- (digit-char-p key))))
+               (when (< idx n-opts)
+                 (setf (prompt-modal-cursor pm) idx)
+                 (if multi
+                     (progn
+                       (setf (prompt-draft-selected dr)
+                             (if (member idx (prompt-draft-selected dr))
+                                 (remove idx (prompt-draft-selected dr))
+                                 (sort (cons idx (copy-list (prompt-draft-selected dr))) #'<))
+                             (app-dirty app) t))
+                     (progn
+                       (setf (prompt-draft-selected dr) (list idx)
+                             (prompt-draft-use-custom dr) nil)
+                       (%prompt-advance-or-submit! app pm))))))
+            ((eql key #\Space)
+             (let ((cur (prompt-modal-cursor pm)))
+               (cond
+                 ((and allow-custom (= cur n-opts))
+                  (setf (prompt-modal-editing-custom pm) t (app-dirty app) t))
+                 ((< cur n-opts)
+                  (if multi
+                      (setf (prompt-draft-selected dr)
+                            (if (member cur (prompt-draft-selected dr))
+                                (remove cur (prompt-draft-selected dr))
+                                (sort (cons cur (copy-list (prompt-draft-selected dr))) #'<))
+                            (app-dirty app) t)
+                      (setf (prompt-draft-selected dr) (list cur)
+                            (prompt-draft-use-custom dr) nil
+                            (app-dirty app) t))))))
+            ((eq key :enter)
+             (let ((cur (prompt-modal-cursor pm)))
+               (cond
+                 ((and allow-custom (= cur n-opts))
+                  (if (plusp (length (%prompt-trim (prompt-draft-custom-text dr))))
+                      (progn
+                        (setf (prompt-draft-use-custom dr) t)
+                        (unless multi (setf (prompt-draft-selected dr) nil))
+                        (%prompt-advance-or-submit! app pm))
+                      (setf (prompt-modal-editing-custom pm) t (app-dirty app) t)))
+                 (multi
+                  (if (%prompt-step-answered-p it dr)
+                      (%prompt-advance-or-submit! app pm)
+                      (when (< cur n-opts)
+                        (setf (prompt-draft-selected dr) (list cur))
+                        (%prompt-advance-or-submit! app pm))))
+                 ((< cur n-opts)
+                  (setf (prompt-draft-selected dr) (list cur)
+                        (prompt-draft-use-custom dr) nil)
+                  (%prompt-advance-or-submit! app pm))))))))))
+
+(defun handle-prompt-modal-mouse (app hit button dbl)
+  (sync-prompt-modal! app)
+  (let ((pm (app-prompt-modal app)))
+    (unless pm (return-from handle-prompt-modal-mouse nil))
+    (cond
+      ((eq button :wheel-up)
+       (setf (prompt-modal-scroll pm) (max 0 (- (prompt-modal-scroll pm) 3))
+             (app-dirty app) t))
+      ((eq button :wheel-down)
+       (incf (prompt-modal-scroll pm) 3)
+       (setf (app-dirty app) t))
+      ((not (eq button :left)) nil)
+      ((eq hit :prompt-minimize) (minimize-prompt-modal! app))
+      ((eq hit :prompt-cancel)   (cancel-prompt-modal! app))
+      ((eq hit :prompt-submit)
+       (if (prompt-modal-editing-custom pm)
+           (handle-prompt-modal-key app :enter)
+           (%prompt-advance-or-submit! app pm)))
+      ((eq hit :prompt-custom)
+       (let* ((it (%prompt-step-item pm))
+              (n-opts (length (cl-side2:prompt-question-options it))))
+         (setf (prompt-modal-cursor pm) n-opts
+               (prompt-modal-editing-custom pm) t
+               (app-dirty app) t)))
+      ((and (consp hit) (eq (first hit) :prompt-step))
+       (%prompt-set-step! pm (second hit))
+       (setf (app-dirty app) t))
+      ((and (consp hit) (eq (first hit) :prompt-opt))
+       (let* ((oi (second hit))
+              (it (%prompt-step-item pm))
+              (dr (%prompt-step-draft pm))
+              (multi (cl-side2:prompt-question-multi-select-p it)))
+         (setf (prompt-modal-cursor pm) oi
+               (prompt-modal-editing-custom pm) nil)
+         (if multi
+             (setf (prompt-draft-selected dr)
+                   (if (member oi (prompt-draft-selected dr))
+                       (remove oi (prompt-draft-selected dr))
+                       (sort (cons oi (copy-list (prompt-draft-selected dr))) #'<))
+                   (app-dirty app) t)
+             (progn
+               (setf (prompt-draft-selected dr) (list oi)
+                     (prompt-draft-use-custom dr) nil
+                     (app-dirty app) t)
+               (when dbl (%prompt-advance-or-submit! app pm))))))
+      ((eq hit :prompt-body) nil)
+      (t (minimize-prompt-modal! app)))))
+
 (defun render-app-to-grid (app)
   (sync-globals app)
+  (sync-prompt-modal! app)
   (setf (app-ui-hitboxes app) nil)
   (let* ((g (app-grid app))
          (th (app-theme app)))
@@ -5220,6 +6077,8 @@ shell / hybrid glish commands (ls, cd, pipes, ,(agents), etc.) run in-process vi
             (render-desk-dialog app))
           (when (app-fuzzy-open app)
             (render-fuzzy-overlay app))
+          (when (app-prompt-modal app)
+            (render-prompt-modal app))
           (when (app-wifi app)
             (render-wifi app))))))
 
@@ -5490,6 +6349,17 @@ on primary-screen sessions (agy, claude, codex, bash)."
   ;; Never dispatch individual bytes as shortcuts, commands or Enter.
   (let ((text (second key)))
     (cond
+      ((app-prompt-modal app)
+       (let* ((pm (app-prompt-modal app))
+              (it (%prompt-step-item pm))
+              (dr (%prompt-step-draft pm)))
+         (if (%prompt-step-allows-custom-p it)
+             (setf (prompt-modal-cursor pm) (length (cl-side2:prompt-question-options it))
+                   (prompt-modal-editing-custom pm) t
+                   (prompt-draft-custom-text dr)
+                   (concatenate 'string (prompt-draft-custom-text dr) text)
+                   (prompt-draft-use-custom dr) t)
+             (%input-notice app "This prompt does not accept custom text."))))
       ((or (app-dialog-mode app) (app-fuzzy-open app) (app-f12-open app))
        (%input-notice app "Paste ignored while a menu is open."))
       ((app-interactor-open app)
@@ -5536,6 +6406,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
       (return-from handle-mouse))
     ;; 1. Scroll wheel (works everywhere!)
     (when (member button '(:wheel-up :wheel-down))
+      (when (app-prompt-modal app)
+        (handle-prompt-modal-mouse app nil button nil)
+        (return-from handle-mouse))
       (let ((up (eq button :wheel-up)))
         (cond
           ((app-fuzzy-open app)
@@ -5576,6 +6449,10 @@ on primary-screen sessions (agy, claude, codex, bash)."
                      (< (- now (app-last-click-ms app)) 450))))
       (setf (app-last-click-ms app) now
             (app-last-click-key app) ckey)
+      ;; Prompt V2 modal captures all clicks when open
+      (when (app-prompt-modal app)
+        (handle-prompt-modal-mouse app hit button dbl)
+        (return-from handle-mouse))
       ;; Dismiss fuzzy picker or dialog if clicking outside its rows
       (when (app-fuzzy-open app)
         (if (and (consp hit) (eq (first hit) :fuzzy-idx))
@@ -5601,11 +6478,15 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (cond
            ((and (app-prev-room app) (member (app-room app) '(:desk :docs)))
             (return-from-interrupt app))
+           ((store-questions (app-store app))
+            (open-prompt-modal app))
            ((> (count-blocked-agents (app-store app)) 0)
             (jump-next-blocked app))
            ((unread-agents)
             (jump-next-unread app))
            (t (jump-next-blocked app))))
+        ((and (consp hit) (eq (first hit) :open-prompt))
+         (open-prompt-modal app (second hit)))
         ((and (consp hit) (eq (first hit) :room))
          (switch-room app (second hit)))
         ((and (consp hit) (eq (first hit) :desk-node))
@@ -5771,6 +6652,7 @@ on primary-screen sessions (agy, claude, codex, bash)."
     (return-from handle-key (%handle-paste app key)))
   (when (and (eq (app-room app) :terminal) (not (app-f12-open app))
              (not (app-fuzzy-open app)) (not (app-dialog-mode app))
+             (not (app-prompt-modal app))
              (not (app-interactor-open app)))
     (when (shiftf (app-quote-next-key app) nil)
       (setf (app-dirty app) t)
@@ -5798,6 +6680,12 @@ on primary-screen sessions (agy, claude, codex, bash)."
          (setf (app-f12-open app) (not (app-f12-open app)) (app-dirty app) t)
          (setf (app-interactor-open app) (not (app-interactor-open app)) (app-dirty app) t))
      (return-from handle-key))
+    ((or (and (consp key) (eq (first key) :alt) (member (second key) '(#\q #\Q)))
+         (equal key '(:ctrl #\Q)))
+     (if (app-prompt-modal app)
+         (minimize-prompt-modal! app)
+         (open-prompt-modal app))
+     (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (member (second key) '(#\a #\A)))
      (jump-next-blocked app) (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (member (second key) '(#\u #\U)))
@@ -5810,6 +6698,11 @@ on primary-screen sessions (agy, claude, codex, bash)."
      (cycle-tab-shell app -1) (return-from handle-key))
     ((and (consp key) (eq (first key) :alt) (char= (second key) #\]))
      (cycle-tab-shell app 1) (return-from handle-key)))
+
+  ;; 1z. Global Prompt V2 interactive modal capture
+  (when (app-prompt-modal app)
+    (handle-prompt-modal-key app key)
+    (return-from handle-key))
 
   ;; 1a. F1 Desk Create / Delete modal capture
   (when (app-dialog-mode app)
@@ -5925,6 +6818,9 @@ on primary-screen sessions (agy, claude, codex, bash)."
                 (forward-key-to-side2 app nil :retry t)
                 (setf (app-unsent-key app) nil (app-input-notice app) "Unsent input discarded.")))
            ((eq key :esc) (setf (app-f12-open app) nil (app-dirty app) t))
+           ((eql key #\q)
+            (setf (app-f12-open app) nil)
+            (open-prompt-modal app))
            ((or (eql key #\/) (eql key #\p)) (open-fuzzy-picker app))
            ((eql key #\+)
             (setf (app-f12-open app) nil)
@@ -6326,6 +7222,8 @@ on primary-screen sessions (agy, claude, codex, bash)."
          ((eql key #\i)   (setf (app-inspector-open app) t) (switch-room app :listener))
          ((eql key #\R)
           (open-rename-dialog app))
+         ((eql key #\o)
+          (open-prompt-modal app))
          ((eql key #\r)
           (refresh-all-fleet-hosts! (app-store app)))
          ((and (characterp key) (char<= #\1 key #\9))

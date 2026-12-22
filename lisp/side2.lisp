@@ -23,12 +23,48 @@
    (cwd      :initarg :cwd      :initform "" :accessor space-cwd)))
 
 (defclass side2-question ()
-  ((host         :initarg :host         :initform ""  :accessor question-host)
-   (prompt-id    :initarg :prompt-id    :initform 0   :accessor question-prompt-id)
-   (prompt-epoch :initarg :prompt-epoch :initform 0   :accessor question-prompt-epoch)
-   (session-id   :initarg :session-id   :initform 0   :accessor question-session-id)
-   (text         :initarg :text         :initform ""  :accessor question-text)
-   (options      :initarg :options      :initform nil :accessor question-options)))
+  ((host               :initarg :host               :initform ""  :accessor question-host)
+   (prompt-id          :initarg :prompt-id          :initform 0   :accessor question-prompt-id)
+   (prompt-epoch       :initarg :prompt-epoch       :initform 0   :accessor question-prompt-epoch)
+   (session-id         :initarg :session-id         :initform 0   :accessor question-session-id)
+   (text               :initarg :text               :initform ""  :accessor question-text)
+   (options            :initarg :options            :initform nil :accessor question-options)
+   (schema-version     :initarg :schema-version     :initform 1   :accessor question-schema-version)
+   (title              :initarg :title              :initform ""  :accessor question-title)
+   (multi-select-p     :initarg :multi-select-p     :initform nil :accessor question-multi-select-p)
+   (allow-custom-p     :initarg :allow-custom-p     :initform t   :accessor question-allow-custom-p)
+   (custom-placeholder :initarg :custom-placeholder :initform ""  :accessor question-custom-placeholder)
+   (items              :initarg :items              :initform nil :accessor question-items)))
+
+(defun question-effective-items (q)
+  "Return the non-empty ordered list of cl-side2:side2-prompt-question items for Q."
+  (or (question-items q)
+      (list (make-instance 'cl-side2:side2-prompt-question
+                           :id ""
+                           :header (or (question-title q) "")
+                           :text (or (question-text q) "")
+                           :options (loop for opt in (question-options q)
+                                          collect (if (typep opt 'cl-side2:side2-prompt-option)
+                                                      opt
+                                                      (make-instance 'cl-side2:side2-prompt-option
+                                                                     :label (princ-to-string opt))))
+                           :multi-select-p (question-multi-select-p q)
+                           :allow-custom-p (question-allow-custom-p q)
+                           :custom-placeholder (or (question-custom-placeholder q) "")))))
+
+(defun question-rich-v2-p (q)
+  "True when Q uses Prompt V2 features (multi-question, multi-select, descriptions, or free-form)."
+  (let ((items (question-effective-items q)))
+    (or (> (length items) 1)
+        (question-multi-select-p q)
+        (some (lambda (it)
+                (or (cl-side2:prompt-question-multi-select-p it)
+                    (null (cl-side2:prompt-question-options it))
+                    (some (lambda (opt)
+                            (or (> (length (cl-side2:prompt-option-description opt)) 0)
+                                (cl-side2:prompt-option-recommended-p opt)))
+                          (cl-side2:prompt-question-options it))))
+              items))))
 
 (defclass side2-agent ()
   ((host         :initarg :host         :initform "" :accessor agent-host)
@@ -312,7 +348,13 @@
                  :prompt-epoch (cl-side2:question-prompt-epoch q)
                  :session-id (cl-side2:question-session-id q)
                  :text (cl-side2:question-text q)
-                 :options (copy-list (cl-side2:question-options q))))
+                 :options (copy-list (cl-side2:question-options q))
+                 :schema-version (cl-side2:question-schema-version q)
+                 :title (cl-side2:question-title q)
+                 :multi-select-p (cl-side2:question-multi-select-p q)
+                 :allow-custom-p (cl-side2:question-allow-custom-p q)
+                 :custom-placeholder (cl-side2:question-custom-placeholder q)
+                 :items (copy-list (cl-side2:question-items q))))
 
 (defun %sync-hosts-from-fleet! (store)
   (let ((fleet (cl-side2:client-fleet (store-client store))))
@@ -1328,28 +1370,39 @@ In v1 mode, preserves legacy agent-screen-rows run-list projection."
   (let ((clean (string-trim '(#\Space #\Tab #\Return #\Newline) (or string ""))))
     (when (plusp (length clean)) clean)))
 
-(defun send-question-answer (store question option-index)
-  (when (and (member question (store-questions store))
-             (not (question-pending-p store question))
-             (%request store question #'cl-side2:answer-question
-                       (question-prompt-id question) (question-prompt-epoch question)
-                       :option-index option-index :cancel (minusp option-index)
-                       :request-id
-                       (when (eq (store-protocol store) :v2)
-                         (let* ((ids (store-answer-ids store))
-                                (key (cons option-index (question-key question))))
-                           (or (gethash key ids)
-                               (setf (gethash key ids)
-                                     (format nil "cad-~36R-~36R" (get-universal-time)
-                                             (random (ash 1 96)))))))
-                       :peer-id (when (store-is-fleet store) (question-host question))))
+(defun send-question-answer (store question option-index
+                             &key selected-indices custom-text answers cancel)
+  "Submit a Prompt v1/v2 answer or cancellation for QUESTION.
+When OPTION-INDEX is a non-negative integer, sends single-select :option-index.
+Supports Prompt V2 :selected-indices, :custom-text, batched :answers, and :cancel."
+  (let* ((eff-cancel (or cancel (and (integerp option-index) (minusp option-index))))
+         (eff-opt (when (and (integerp option-index) (>= option-index 0)) option-index))
+         (dedup-sig (list eff-opt selected-indices custom-text answers eff-cancel)))
+    (when (and (member question (store-questions store))
+               (not (question-pending-p store question))
+               (%request store question #'cl-side2:answer-question
+                         (question-prompt-id question) (question-prompt-epoch question)
+                         :option-index eff-opt
+                         :selected-indices selected-indices
+                         :custom-text custom-text
+                         :answers answers
+                         :cancel eff-cancel
+                         :request-id
+                         (when (eq (store-protocol store) :v2)
+                           (let* ((ids (store-answer-ids store))
+                                  (key (cons dedup-sig (question-key question))))
+                             (or (gethash key ids)
+                                 (setf (gethash key ids)
+                                       (format nil "cad-~36R-~36R" (get-universal-time)
+                                               (random (ash 1 96)))))))
+                         :peer-id (when (store-is-fleet store) (question-host question))))
       ;; Optimistically clear local question card
       (setf (store-questions store) (remove question (store-questions store)))
       (let ((a (find-agent store (question-host question) (question-session-id question))))
         (when a
           (setf (agent-attention a) nil
                 (agent-state a) "working")))
-      t))
+      t)))
 
 (defun send-terminal-attach (store agent cols rows &optional (policy (store-sizing-policy store)))
   (when agent
