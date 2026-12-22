@@ -1871,7 +1871,9 @@ Pass \"\", NIL, or :clear to clear the custom pane name."
                                           ((and (numberp x) (numberp y)) (< x y))
                                           (t (string< (princ-to-string x) (princ-to-string y)))))))
                       (dolist (tbid tb-ids)
-                        (let* ((tb-ags (sort (remove-if-not (lambda (a) (equal (or (agent-tab-id a) :none) tbid)) sp-ags)
+                        (let* ((tb-ags (sort (loop for a in sp-ags
+                                                   when (equal (or (agent-tab-id a) :none) tbid)
+                                                     collect a)
                                              #'< :key #'agent-session-id))
                                (tb-key (desk-tab-key hid spid tbid))
                                (tb-col (not (null (gethash tb-key collapsed))))

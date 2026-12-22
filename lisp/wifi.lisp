@@ -22,7 +22,7 @@
   ;; Keep the winning BSS intact. In particular, never copy a saved PSK
   ;; profile to an open network advertising the same name.
   (let ((seen (make-hash-table :test 'equal)))
-    (loop for net in (stable-sort networks #'>
+    (loop for net in (stable-sort (copy-list networks) #'>
                                  :key (lambda (n) (+ (* 101 (wifi-priority n))
                                                      (wifi-network-strength n))))
           for ssid = (wifi-network-ssid net)

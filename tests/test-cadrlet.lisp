@@ -3528,5 +3528,40 @@
                       (handle-mouse small-app (list :mouse :left (second min-box) (first min-box) :press))
                       (null (app-prompt-modal small-app)))))))))
 
+;;; ============================================================================
+;;; 19. Regression: build-desk-tree must never corrupt store-agents via sort
+;;; ============================================================================
+;; Regression for SBCL remove-if-not tail sharing: when a working agent with a
+;; higher session-id sorts ahead of another host, while an idle sibling in the
+;; same (host, space, tab) sits at the tail of store-agents, remove-if-not can
+;; share the tail cons cell. Calling destructive SORT without copying spliced
+;; duplicate copies of the working agent onto store-agents on every Desk frame.
+(let* ((st (make-instance 'side2-store :protocol :v2))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 35)))
+       (a19 (make-instance 'side2-agent :host "chungus2" :session-id 19
+                           :space-id 2 :tab-id 2 :harness "nanocoder"
+                           :state "working" :alive t))
+       (other (make-instance 'side2-agent :host "z13-lilac" :session-id 3
+                             :space-id 1 :tab-id 1 :harness "shell"
+                             :state "idle" :alive t))
+       (a5 (make-instance 'side2-agent :host "chungus2" :session-id 5
+                          :space-id 2 :tab-id 2 :harness "shell"
+                          :state "idle" :alive t)))
+  (setf (store-hosts st) (list (make-instance 'side2-host :id "chungus2")
+                               (make-instance 'side2-host :id "z13-lilac"))
+        (store-agents st) (list a19 other a5)
+        (app-room app) :desk)
+  (loop repeat 10 do
+    (build-desk-tree app)
+    (render-app-to-grid app))
+  (let* ((ags (store-agents st))
+         (c19 (count-if (lambda (a) (and (string= (agent-host a) "chungus2")
+                                         (= (agent-session-id a) 19)))
+                        ags)))
+    (check "desk-tree-sort-does-not-duplicate-working-agent"
+           (and (= (length ags) 3)
+                (= c19 1)
+                (equal (mapcar #'agent-session-id ags) '(19 3 5))))))
+
 (format t "CADRLET TESTS: ~D passed, ~D failed~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
