@@ -39,7 +39,7 @@ LISP_SRCS := \
 	lisp/greeter.lisp \
 	lisp/main.lisp
 
-.PHONY: all shim test test-128m build-image build-alpine-x86 clean
+.PHONY: all shim test test-128m build-image build-alpine-x86 build-debian-arm64 clean
 
 all: build-image
 
@@ -104,6 +104,29 @@ build-alpine-x86:
 			--eval "(let ((s (and (find-package \"GLISH.POSIX\") (find-symbol \"*SHIM-LOADED-P*\" \"GLISH.POSIX\")))) (when s (setf (symbol-value s) nil)))" \
 			--eval "(sb-ext:save-lisp-and-die \"build/alpine-x86/cadrlet\" :toplevel (function cadrlet::toplevel-entry) :executable t :compression t :save-runtime-options t)"; \
 		ls -lh build/alpine-x86/cadrlet build/alpine-x86/libcadrlet_tty.so'
+
+ARM64_BUILDER_IMAGE ?= localhost/lilac-arm64-builder
+
+build-debian-arm64:
+	@test -f "$(CL_SIDE2_DIR)/src/client.lisp" || { echo "ERROR: CL_SIDE2_DIR=$(CL_SIDE2_DIR) missing src/client.lisp" >&2; exit 1; }
+	@mkdir -p build/debian-arm64
+	podman run --rm --arch arm64 --memory=2g --memory-swap=2g --cpus=4 -v "$(CURDIR):/src:Z" -v "$(CL_SIDE2_DIR):/cl-side2:ro" $(if $(HAS_GLISH),-v "$(GLISH_DIR):/glish:ro") "$(ARM64_BUILDER_IMAGE)" bash -euo pipefail -c '\
+		cd /src; \
+		gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -o build/debian-arm64/libcadrlet_tty.so c/cadrlet_tty.c; \
+		gcc -std=c11 -O2 -Wall -Wextra -Werror -fPIC -shared -o build/debian-arm64/libcadrlet_input.so c/cadrlet_input.c -ldl; \
+		if [ -f /glish/c/glish_spawn.c ]; then \
+			gcc -std=c11 -O2 -Wall -Wextra -Werror -D_GNU_SOURCE -fPIC -shared -o /tmp/libglish_spawn.so /glish/c/glish_spawn.c; \
+			cp /tmp/libglish_spawn.so build/debian-arm64/libglish_spawn.so; \
+		fi; \
+		CADRLET_SHIM=/src/build/debian-arm64/libcadrlet_tty.so CL_SIDE2_DIR=/cl-side2 GLISH_SHIM_PATH=/tmp/libglish_spawn.so sbcl --dynamic-space-size 384 \
+			--noinform --non-interactive --disable-debugger \
+			--eval "(require :asdf)" \
+			--eval "(when (probe-file \"/glish/glish.asd\") (asdf:load-asd (truename \"/glish/glish.asd\")) (asdf:load-system \"glish\"))" \
+			--eval "(dolist (f (list $(foreach f,$(CL_SIDE2_CORE_FILES),\"/cl-side2/$(f)\") $(foreach f,$(LISP_SRCS),\"$(f)\"))) (load f))" \
+			--eval "(setf cadrlet::*tty-shim-loaded* nil)" \
+			--eval "(let ((s (and (find-package \"GLISH.POSIX\") (find-symbol \"*SHIM-LOADED-P*\" \"GLISH.POSIX\")))) (when s (setf (symbol-value s) nil)))" \
+			--eval "(sb-ext:save-lisp-and-die \"build/debian-arm64/cadrlet\" :toplevel (function cadrlet::toplevel-entry) :executable t :compression t :save-runtime-options t)"; \
+		ls -lh build/debian-arm64/cadrlet build/debian-arm64/libcadrlet_tty.so build/debian-arm64/libcadrlet_input.so'
 
 clean:
 	rm -rf build
