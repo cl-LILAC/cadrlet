@@ -28,6 +28,8 @@
    #:hosts
    #:agents
    #:answer
+   #:open-prompt
+   #:cancel-prompt
    #:set-theme
    #:brightness
    #:power-profile

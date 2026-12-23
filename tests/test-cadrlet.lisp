@@ -3343,5 +3343,230 @@
     (ignore-errors (uiop:delete-directory-tree (pathname (concatenate 'string tmp-root "/"))
                                                :validate t :if-does-not-exist :ignore))))
 
+;; 18. Prompt V2 Interactive Modal (single-select, custom Other, free-form, multi-select, batch, minimize/cancel)
+(let* ((tr (cl-side2:make-mock-transport :subprotocol cl-side2:+ws-subprotocol-v2+))
+       (st (make-instance 'side2-store :protocol :v2 :transport tr))
+       (cl (store-client st))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 35))))
+  (flet ((last-sent-json ()
+           (let ((msgs (cl-side2:mock-transport-sent-messages tr)))
+             (when msgs (json-parse (cdr (car (last msgs)))))))
+         (row-str (g y)
+           (let ((cols (cell-grid-cols g)))
+             (subseq (cell-grid-chars g) (* y cols) (* (1+ y) cols)))))
+    (cl-side2:client-connect cl)
+    (cl-side2:client-poll cl 100)
+    ;; Seed connected v2 daemon with one agent (#101)
+    (handle-side2-raw-message
+     st
+     "{\"type\":\"welcome\",\"protocol\":\"side2.v2\",\"daemon_id\":\"42\",\"host_id\":\"reform-lilac\",
+       \"hosts\":[{\"id\":\"reform-lilac\",\"daemon_id\":\"42\",\"status\":\"connected\"}]}")
+    (handle-side2-raw-message
+     st
+     "{\"type\":\"event\",\"event\":\"terminal.created\",\"host\":\"reform-lilac\",
+       \"payload\":{\"session_id\":\"101\",\"title\":\"codex\",\"harness\":\"codex\",\"cols\":120,\"rows\":32,\"alive\":true}}")
+    (cl-side2:mock-transport-clear-sent tr)
+
+    ;; 18a. Rich Prompt V2 batched multi-question event (single + multi + free-form)
+    (handle-side2-raw-message
+     st
+     "{\"type\":\"event\",\"event\":\"prompt.created\",\"host\":\"reform-lilac\",
+       \"payload\":{\"prompt_id\":\"55\",\"prompt_epoch\":\"3\",\"session_id\":\"101\",
+         \"schema_version\":2,\"title\":\"Release Setup\",
+         \"questions\":[
+           {\"id\":\"arch\",\"header\":\"Target\",\"question\":\"Which architecture?\",
+            \"options\":[
+              {\"label\":\"aarch64\",\"description\":\"MNT Reform 2 ARM64\",\"recommended\":true},
+              {\"label\":\"x86_64\",\"description\":\"Workstation\"}],
+            \"multi_select\":false,\"allow_custom\":true,\"custom_placeholder\":\"Custom triple...\"},
+           {\"id\":\"checks\",\"header\":\"Checks\",\"question\":\"Which checks to run?\",
+            \"options\":[
+              {\"label\":\"Unit tests\",\"description\":\"Fast suite\"},
+              {\"label\":\"TLS verify\",\"description\":\"Pin CA check\"},
+              {\"label\":\"Smoke bench\",\"description\":\"0 B idle\"}],
+            \"multi_select\":true,\"allow_custom\":true},
+           {\"id\":\"note\",\"header\":\"Note\",\"question\":\"Release note text?\",
+            \"options\":[],\"multi_select\":false,\"allow_custom\":true,\"custom_placeholder\":\"Enter summary...\"}]}}")
+
+    (check "pv2-projected-rich-question"
+           (let ((q (first (store-questions st))))
+             (and q
+                  (= 55 (question-prompt-id q))
+                  (= 2 (question-schema-version q))
+                  (string= "Release Setup" (question-title q))
+                  (= 3 (length (question-effective-items q))))))
+
+    ;; F2 Term displays ▲ ASK badge and opens modal on Alt+Q
+    (select-agent app (first (store-agents st)))
+    (setf (app-room app) :terminal)
+    (render-app-to-grid app)
+    (check "pv2-f2-term-shows-ask-badge"
+           (not (null (search "ASK (3 Qs) [Alt+Q]" (row-str (app-grid app) 1)))))
+    (handle-key app '(:alt #\q))
+    (check "pv2-alt-q-opens-modal-from-f2"
+           (and (app-prompt-modal app)
+                (= 0 (prompt-modal-step (app-prompt-modal app)))))
+    (render-app-to-grid app)
+    (let ((cells (cell-grid-chars (app-grid app))))
+      (check "pv2-modal-renders-batch-and-recommended"
+             (and (search "PROMPT #55 [1/3]" cells)
+                  (search "Recommended" cells)
+                  (search "MNT Reform 2 ARM64" cells))))
+
+    ;; Answer Q1 with '1' (auto-advances to Q2)
+    (handle-key app #\1)
+    (check "pv2-q1-advances-to-q2"
+           (and (app-prompt-modal app)
+                (= 1 (prompt-modal-step (app-prompt-modal app)))))
+    ;; Q2 is multi-select: toggle option 1 ('1') and option 3 ('3')
+    (handle-key app #\1)
+    (handle-key app #\3)
+    (check "pv2-q2-multi-select-toggles"
+           (equal '(0 2) (prompt-draft-selected (aref (prompt-modal-drafts (app-prompt-modal app)) 1))))
+    ;; Minimize with Esc (must NOT send cancel, must preserve drafts!)
+    (handle-key app :esc)
+    (check "pv2-esc-minimizes-without-cancel"
+           (and (null (app-prompt-modal app))
+                (null (cl-side2:mock-transport-sent-messages tr))
+                (= 1 (length (store-questions st)))))
+    ;; Reopen with Ctrl+Shift+Q (:ctrl #\Q) -> restores step 1 and selections!
+    (handle-key app '(:ctrl #\Q))
+    (check "pv2-reopen-restores-draft"
+           (and (app-prompt-modal app)
+                (= 1 (prompt-modal-step (app-prompt-modal app)))
+                (equal '(0 2) (prompt-draft-selected (aref (prompt-modal-drafts (app-prompt-modal app)) 1)))))
+    ;; Press Enter on Q2 -> advances to Q3 (free-form, auto-enters custom editing!)
+    (handle-key app :enter)
+    (check "pv2-q3-freeform-auto-edits"
+           (and (= 2 (prompt-modal-step (app-prompt-modal app)))
+                (prompt-modal-editing-custom (app-prompt-modal app))))
+    ;; Type + paste custom text on Q3, then Enter -> submits complete 3-answer batch!
+    (dolist (ch (coerce "ship " 'list)) (handle-key app ch))
+    (handle-key app '(:paste "now"))
+    (handle-key app :enter)
+    (check "pv2-batch-submits-all-three-answers"
+           (let* ((req (last-sent-json))
+                  (ans (and req (jget req "answers"))))
+             (and (null (app-prompt-modal app))
+                  (null (store-questions st))
+                  req
+                  (string= "prompt.answer" (jget req "type"))
+                  (vectorp ans) (= 3 (length ans))
+                  (string= "arch" (jget (aref ans 0) "id"))
+                  (eql 0 (jget (aref ans 0) "option_index"))
+                  (string= "checks" (jget (aref ans 1) "id"))
+                  (equal '(0 2) (coerce (jget (aref ans 1) "selected_indices") 'list))
+                  (string= "note" (jget (aref ans 2) "id"))
+                  (string= "ship now" (jget (aref ans 2) "custom_text")))))
+
+    ;; 18b. Single-question "Other..." custom text + Ctrl+X cancel + external resolution
+    (cl-side2:mock-transport-clear-sent tr)
+    (handle-side2-raw-message
+     st
+     "{\"type\":\"event\",\"event\":\"prompt.created\",\"host\":\"reform-lilac\",
+       \"payload\":{\"prompt_id\":\"56\",\"prompt_epoch\":\"1\",\"session_id\":\"101\",
+         \"schema_version\":2,\"question\":\"Pick mode\",
+         \"options\":[{\"label\":\"Fast\"},{\"label\":\"Safe\"}],
+         \"allow_custom\":true}}")
+    (handle-key app '(:alt #\q))
+    (handle-key app #\o)
+    (dolist (ch (coerce "balanced" 'list)) (handle-key app ch))
+    (handle-key app :enter)
+    (check "pv2-single-other-sends-custom-text"
+           (let ((req (last-sent-json)))
+             (and req
+                  (string= "prompt.answer" (jget req "type"))
+                  (string= "balanced" (jget req "custom_text"))
+                  (null (jget req "option_index")))))
+
+    ;; Cancel via Ctrl+X
+    (cl-side2:mock-transport-clear-sent tr)
+    (handle-side2-raw-message
+     st
+     "{\"type\":\"event\",\"event\":\"prompt.created\",\"host\":\"reform-lilac\",
+       \"payload\":{\"prompt_id\":\"57\",\"prompt_epoch\":\"1\",\"session_id\":\"101\",
+         \"schema_version\":2,\"question\":\"Cancel me?\",\"options\":[\"Yes\",\"No\"]}}")
+    (handle-key app '(:alt #\q))
+    (handle-key app '(:ctrl #\x))
+    (check "pv2-ctrl-x-cancels-prompt"
+           (let ((req (last-sent-json)))
+             (and (null (app-prompt-modal app))
+                  req
+                  (string= "prompt.answer" (jget req "type"))
+                  (cl-side2:jtruthy (jget req "cancel")))))
+
+    ;; External prompt.resolved closes open modal cleanly
+    (cl-side2:mock-transport-clear-sent tr)
+    (handle-side2-raw-message
+     st
+     "{\"type\":\"event\",\"event\":\"prompt.created\",\"host\":\"reform-lilac\",
+       \"payload\":{\"prompt_id\":\"58\",\"prompt_epoch\":\"1\",\"session_id\":\"101\",
+         \"schema_version\":2,\"question\":\"Resolved elsewhere?\",\"options\":[\"Yes\"]}}")
+    (handle-key app '(:alt #\q))
+    (check "pv2-modal-open-before-external-resolve" (not (null (app-prompt-modal app))))
+    (handle-side2-raw-message
+     st
+     "{\"type\":\"event\",\"event\":\"prompt.resolved\",\"host\":\"reform-lilac\",
+       \"payload\":{\"prompt_id\":\"58\",\"prompt_epoch\":\"1\",\"status\":\"answered\"}}")
+    (render-app-to-grid app)
+    (check "pv2-external-resolve-auto-closes-modal"
+           (null (app-prompt-modal app)))
+
+    ;; Small 80x24 grid render check + mouse hitbox minimize/outside-click
+    (let ((small-app (make-instance 'cadrlet-app :store st :grid (make-grid 80 24))))
+      (handle-side2-raw-message
+       st
+       "{\"type\":\"event\",\"event\":\"prompt.created\",\"host\":\"reform-lilac\",
+         \"payload\":{\"prompt_id\":\"59\",\"prompt_epoch\":\"1\",\"session_id\":\"101\",
+           \"schema_version\":2,\"question\":\"Small viewport check with a longer question prompt?\",
+           \"options\":[{\"label\":\"Alpha\",\"description\":\"First choice\"},
+                        {\"label\":\"Beta\",\"description\":\"Second choice\"}],
+           \"multi_select\":true,\"allow_custom\":true}}")
+      (open-prompt-modal small-app)
+      (render-app-to-grid small-app)
+      (check "pv2-small-80x24-renders-cleanly"
+             (not (null (search "PROMPT #59" (cell-grid-chars (app-grid small-app))))))
+      (let ((min-box (find :prompt-minimize (app-ui-hitboxes small-app) :key #'fourth)))
+        (check "pv2-mouse-minimize-hitbox-works"
+               (and min-box
+                    (progn
+                      (handle-mouse small-app (list :mouse :left (second min-box) (first min-box) :press))
+                      (null (app-prompt-modal small-app)))))))))
+
+;;; ============================================================================
+;;; 19. Regression: build-desk-tree must never corrupt store-agents via sort
+;;; ============================================================================
+;; Regression for SBCL remove-if-not tail sharing: when a working agent with a
+;; higher session-id sorts ahead of another host, while an idle sibling in the
+;; same (host, space, tab) sits at the tail of store-agents, remove-if-not can
+;; share the tail cons cell. Calling destructive SORT without copying spliced
+;; duplicate copies of the working agent onto store-agents on every Desk frame.
+(let* ((st (make-instance 'side2-store :protocol :v2))
+       (app (make-instance 'cadrlet-app :store st :grid (make-grid 128 35)))
+       (a19 (make-instance 'side2-agent :host "chungus2" :session-id 19
+                           :space-id 2 :tab-id 2 :harness "nanocoder"
+                           :state "working" :alive t))
+       (other (make-instance 'side2-agent :host "z13-lilac" :session-id 3
+                             :space-id 1 :tab-id 1 :harness "shell"
+                             :state "idle" :alive t))
+       (a5 (make-instance 'side2-agent :host "chungus2" :session-id 5
+                          :space-id 2 :tab-id 2 :harness "shell"
+                          :state "idle" :alive t)))
+  (setf (store-hosts st) (list (make-instance 'side2-host :id "chungus2")
+                               (make-instance 'side2-host :id "z13-lilac"))
+        (store-agents st) (list a19 other a5)
+        (app-room app) :desk)
+  (loop repeat 10 do
+    (build-desk-tree app)
+    (render-app-to-grid app))
+  (let* ((ags (store-agents st))
+         (c19 (count-if (lambda (a) (and (string= (agent-host a) "chungus2")
+                                         (= (agent-session-id a) 19)))
+                        ags)))
+    (check "desk-tree-sort-does-not-duplicate-working-agent"
+           (and (= (length ags) 3)
+                (= c19 1)
+                (equal (mapcar #'agent-session-id ags) '(19 3 5))))))
+
 (format t "CADRLET TESTS: ~D passed, ~D failed~%" *pass* *fail*)
 (sb-ext:exit :code (if (zerop *fail*) 0 1))
